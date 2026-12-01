@@ -823,6 +823,8 @@ type certificateHTTPCertStore struct {
 	events            []certdomain.Event
 	listParams        certdomain.ListCertificatesParams
 	countParams       certdomain.ListCertificatesParams
+	summaryParams     *certdomain.ListCertificatesParams
+	summary           certdomain.Summary
 	deleteParams      certdomain.DeleteCertificateParams
 	deleteErr         error
 }
@@ -853,6 +855,11 @@ func (s *certificateHTTPCertStore) List(_ context.Context, params certdomain.Lis
 func (s *certificateHTTPCertStore) Count(_ context.Context, params certdomain.ListCertificatesParams) (int64, error) {
 	s.countParams = params
 	return 1, nil
+}
+
+func (s *certificateHTTPCertStore) Summary(_ context.Context, params certdomain.ListCertificatesParams) (certdomain.Summary, error) {
+	s.summaryParams = &params
+	return s.summary, nil
 }
 
 func (s *certificateHTTPCertStore) LatestValidVersion(context.Context, string) (certdomain.CertificateVersion, error) {
@@ -1043,6 +1050,10 @@ func (s *certificateHTTPAppStore) DeleteGrant(context.Context, string, string) (
 
 func (s *certificateHTTPAppStore) DeleteApplication(context.Context, string) (appdomain.DeleteApplicationResult, error) {
 	return appdomain.DeleteApplicationResult{}, errors.New("not implemented")
+}
+
+func (s *certificateHTTPAppStore) CountAttentionCertificates(context.Context, []string) (map[string]int64, error) {
+	return map[string]int64{}, nil
 }
 
 type certificateHTTPIssuerStore struct {

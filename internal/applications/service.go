@@ -85,6 +85,7 @@ type Store interface {
 	GetGrant(context.Context, string, string) (UserGrant, error)
 	DeleteGrant(context.Context, string, string) (bool, error)
 	DeleteApplication(context.Context, string) (DeleteApplicationResult, error)
+	CountAttentionCertificates(context.Context, []string) (map[string]int64, error)
 }
 
 type UserReader interface {
@@ -250,6 +251,9 @@ func (s *Service) ListApplications(ctx context.Context, actor Actor, params List
 	if err != nil {
 		return ListApplicationsResult{}, classifyReadError(err)
 	}
+	if err := s.attachAttentionCounts(ctx, apps); err != nil {
+		return ListApplicationsResult{}, err
+	}
 	out := make([]ApplicationWithRole, 0, len(apps))
 	for _, app := range apps {
 		role := string(users.GlobalRoleAdmin)
@@ -307,7 +311,31 @@ func (s *Service) GetApplication(ctx context.Context, actor Actor, applicationID
 	if err != nil {
 		return ApplicationWithRole{}, err
 	}
-	return ApplicationWithRole{Application: app, CurrentRole: role}, nil
+	apps := []Application{app}
+	if err := s.attachAttentionCounts(ctx, apps); err != nil {
+		return ApplicationWithRole{}, err
+	}
+	return ApplicationWithRole{Application: apps[0], CurrentRole: role}, nil
+}
+
+// attachAttentionCounts sets AttentionCertificateCount of each application
+// with one query.
+func (s *Service) attachAttentionCounts(ctx context.Context, apps []Application) error {
+	if len(apps) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(apps))
+	for _, app := range apps {
+		ids = append(ids, app.ID)
+	}
+	counts, err := s.repo.CountAttentionCertificates(ctx, ids)
+	if err != nil {
+		return classifyReadError(err)
+	}
+	for i := range apps {
+		apps[i].AttentionCertificateCount = counts[apps[i].ID]
+	}
+	return nil
 }
 
 func (s *Service) UpdateApplication(ctx context.Context, actor Actor, applicationID string, params UpdateApplicationParams, auditCtx AuditContext) (ApplicationWithRole, error) {
@@ -370,7 +398,11 @@ func (s *Service) updateApplication(ctx context.Context, actor Actor, applicatio
 	}); err != nil {
 		return ApplicationWithRole{}, err
 	}
-	return ApplicationWithRole{Application: updated, CurrentRole: string(users.GlobalRoleAdmin)}, nil
+	apps := []Application{updated}
+	if err := s.attachAttentionCounts(ctx, apps); err != nil {
+		return ApplicationWithRole{}, err
+	}
+	return ApplicationWithRole{Application: apps[0], CurrentRole: string(users.GlobalRoleAdmin)}, nil
 }
 
 func (s *Service) ListTokens(ctx context.Context, actor Actor, applicationID string, params ListTokensParams) (ListTokensResult, error) {

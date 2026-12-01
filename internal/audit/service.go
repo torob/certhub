@@ -61,6 +61,8 @@ func (s *Service) ListEvents(ctx context.Context, actor Actor, params ListEvents
 	if err := validateList(params); err != nil {
 		return ListEventsResult{}, ErrInvalidRequest
 	}
+	params.Actions = dedupeStrings(params.Actions)
+	params.IncludeUserLabels = actor.admin()
 	if !actor.admin() {
 		if s.visibility == nil {
 			return ListEventsResult{}, ErrAuditServiceUnavailable
@@ -97,6 +99,16 @@ func (s *Service) ready() error {
 
 func (a Actor) admin() bool {
 	return a.GlobalRole == "admin"
+}
+
+func dedupeStrings(values []string) []string {
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		if !containsString(out, value) {
+			out = append(out, value)
+		}
+	}
+	return out
 }
 
 func containsString(values []string, target string) bool {

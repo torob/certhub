@@ -126,6 +126,12 @@ type Certificate struct {
 	LatestVersion         *CertificateVersion
 	HasActiveValidVersion bool
 	HasIssuingVersion     bool
+	// RenewalNotBefore is the start of the renewal window of the newest
+	// active valid version. It is nil when no active valid version exists.
+	RenewalNotBefore *time.Time
+	// AttentionReasons lists the certsql attention reasons that apply, in
+	// their fixed order. It is empty when the certificate needs no operator.
+	AttentionReasons []string
 }
 
 type CertificateVersion struct {

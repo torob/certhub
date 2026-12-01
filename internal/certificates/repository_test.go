@@ -365,6 +365,8 @@ func certificateRowValues(now time.Time, sans []string, status string, failureCo
 		int64(0),
 		false,
 		false,
+		nil,
+		[]string{},
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/torob/certhub/internal/certificates/certsql"
 	"github.com/torob/certhub/internal/storage"
 )
 
@@ -59,6 +60,12 @@ type Application struct {
 	UserGrantCount         int64
 	CertificateCount       int64
 	TrustedSourceCIDRCount int64
+	// IssuerCount is the number of issuers on the issuer allowlist.
+	IssuerCount int64
+	// AttentionCertificateCount is the number of certificates that need an
+	// operator. Only the service fills it (CountAttentionCertificates); the
+	// row columns do not, so token lookup and other hot paths stay cheap.
+	AttentionCertificateCount int64
 }
 
 type ApplicationToken struct {
@@ -405,6 +412,44 @@ func (r Repository) Count(ctx context.Context, params ListApplicationsParams) (i
 		return 0, fmt.Errorf("count applications: %w", err)
 	}
 	return total, nil
+}
+
+// CountAttentionCertificates returns, for each of the applications, the
+// number of certificates that need an operator (certsql.NeedsAttention).
+// Applications without such certificates are not in the map.
+func (r Repository) CountAttentionCertificates(ctx context.Context, applicationIDs []string) (map[string]int64, error) {
+	out := map[string]int64{}
+	if len(applicationIDs) == 0 {
+		return out, nil
+	}
+	for _, id := range applicationIDs {
+		if err := storage.ValidateUUID(id, "application_id"); err != nil {
+			return nil, err
+		}
+	}
+	rows, err := r.db.Query(ctx, `
+select c.application_id::text, count(*)::bigint
+from certificates c
+where c.application_id = any($1::uuid[])
+  and c.deleted_at is null
+  and `+certsql.NeedsAttention("c")+`
+group by c.application_id`, applicationIDs)
+	if err != nil {
+		return nil, fmt.Errorf("count attention certificates: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var count int64
+		if err := rows.Scan(&id, &count); err != nil {
+			return nil, fmt.Errorf("count attention certificates: %w", err)
+		}
+		out[id] = count
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("count attention certificates: %w", err)
+	}
+	return out, nil
 }
 
 func (r Repository) ListVisible(ctx context.Context, userID string, params ListApplicationsParams) ([]Application, error) {
@@ -992,7 +1037,8 @@ func applicationSelectColumnsSQL() string {
     (select count(*) from application_tokens where application_id = a.id)::bigint,
     (select count(*) from application_user_grants where application_id = a.id)::bigint,
     (select count(*) from certificates where application_id = a.id and deleted_at is null)::bigint,
-    cardinality(a.trusted_source_cidrs)::bigint`
+    cardinality(a.trusted_source_cidrs)::bigint,
+    (select count(*) from application_issuers where application_id = a.id)::bigint`
 }
 
 func applicationReturningSQL() string {
@@ -1003,7 +1049,8 @@ func applicationReturningSQL() string {
     (select count(*) from application_tokens where application_id = applications.id)::bigint,
     (select count(*) from application_user_grants where application_id = applications.id)::bigint,
     (select count(*) from certificates where application_id = applications.id and deleted_at is null)::bigint,
-    cardinality(trusted_source_cidrs)::bigint`
+    cardinality(trusted_source_cidrs)::bigint,
+    (select count(*) from application_issuers where application_id = applications.id)::bigint`
 }
 
 func tokenReturningSQL() string {
@@ -1038,6 +1085,7 @@ func scanApplication(row scanner) (Application, error) {
 		&app.UserGrantCount,
 		&app.CertificateCount,
 		&app.TrustedSourceCIDRCount,
+		&app.IssuerCount,
 	); err != nil {
 		return Application{}, err
 	}
@@ -1107,6 +1155,7 @@ func scanTokenIdentity(row scanner) (ApplicationToken, Application, error) {
 		&app.UserGrantCount,
 		&app.CertificateCount,
 		&app.TrustedSourceCIDRCount,
+		&app.IssuerCount,
 	); err != nil {
 		return ApplicationToken{}, Application{}, err
 	}

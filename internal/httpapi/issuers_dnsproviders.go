@@ -50,6 +50,7 @@ type apiIssuer struct {
 	RenewalWindowSeconds int             `json:"renewal_window_seconds"`
 	ContactEmail         string          `json:"contact_email,omitempty"`
 	ACMEAccountStatus    string          `json:"acme_account_status,omitempty"`
+	CertificateCount     int64           `json:"certificate_count"`
 	Vault                *apiIssuerVault `json:"vault,omitempty"`
 	CreatedAt            time.Time       `json:"created_at"`
 	UpdatedAt            time.Time       `json:"updated_at"`
@@ -91,6 +92,7 @@ type apiDNSProvider struct {
 	ZoneRefreshFailureCode    *string    `json:"zone_refresh_failure_code,omitempty"`
 	ZoneRefreshFailureMessage *string    `json:"zone_refresh_failure_message,omitempty"`
 	Status                    string     `json:"status"`
+	ZoneCount                 int64      `json:"zone_count"`
 	CreatedAt                 time.Time  `json:"created_at"`
 	UpdatedAt                 time.Time  `json:"updated_at"`
 }
@@ -696,6 +698,7 @@ func serializeIssuer(issuer issuerdomain.Issuer) apiIssuer {
 		RenewalWindowSeconds: issuer.RenewalWindowSeconds,
 		ContactEmail:         issuer.ContactEmail,
 		ACMEAccountStatus:    status,
+		CertificateCount:     issuer.CertificateCount,
 		CreatedAt:            issuer.CreatedAt,
 		UpdatedAt:            issuer.UpdatedAt,
 	}
@@ -721,6 +724,7 @@ func serializeDNSProvider(provider dnsdomain.Provider) apiDNSProvider {
 		ZoneRefreshFailureCode:    provider.ZoneRefreshFailureCode,
 		ZoneRefreshFailureMessage: provider.ZoneRefreshFailureMessage,
 		Status:                    string(provider.Status),
+		ZoneCount:                 provider.ZoneCount,
 		CreatedAt:                 provider.CreatedAt,
 		UpdatedAt:                 provider.UpdatedAt,
 	}

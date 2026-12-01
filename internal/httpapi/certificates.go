@@ -53,6 +53,8 @@ type apiCertificate struct {
 	DeletedAt             *time.Time             `json:"deleted_at,omitempty"`
 	HasActiveValidVersion bool                   `json:"has_active_valid_version"`
 	HasIssuingVersion     bool                   `json:"has_issuing_version"`
+	RenewalNotBefore      *time.Time             `json:"renewal_not_before"`
+	AttentionReasons      []string               `json:"attention_reasons"`
 }
 
 type apiCertificateVersion struct {
@@ -121,6 +123,9 @@ func (s *Server) serveCertificates(w http.ResponseWriter, r *http.Request, reqct
 		return s.handleSyncMaterial(w, r, reqctx, true)
 	case r.Method == http.MethodGet && r.URL.Path == "/v1/certificates":
 		return s.handleListCertificates(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == "/v1/certificates/summary":
+		// Certificate IDs are UUIDs, so this path cannot be a certificate.
+		return s.handleCertificateSummary(w, r)
 	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/applications/"):
 		return s.handleCreateApplicationCertificate(w, r, reqctx)
 	default:
@@ -237,6 +242,54 @@ func (s *Server) handleListCertificates(w http.ResponseWriter, r *http.Request) 
 	noStoreHeaders(w.Header())
 	writeJSON(w, http.StatusOK, map[string]any{"certificates": certs, "pagination": pageMeta(result.Limit, result.Offset, result.Total)})
 	return http.StatusOK, ""
+}
+
+func (s *Server) handleCertificateSummary(w http.ResponseWriter, r *http.Request) (int, string) {
+	current, status, code, ok := s.authenticateCertificateUser(w, r)
+	if !ok {
+		return status, code
+	}
+	summary, err := s.certs.CertificateSummary(r.Context(), certificateActor(current), certdomain.SummaryParams{Application: r.URL.Query().Get("application")})
+	if err != nil {
+		return writeCertificateError(w, err)
+	}
+	noStoreHeaders(w.Header())
+	writeJSON(w, http.StatusOK, serializeCertificateSummary(summary))
+	return http.StatusOK, ""
+}
+
+type apiCertificateSummary struct {
+	Total                int64                       `json:"total"`
+	ByStatus             map[string]int64            `json:"by_status"`
+	Disabled             int64                       `json:"disabled"`
+	ExpiringWithin7Days  int64                       `json:"expiring_within_7d"`
+	ExpiringWithin30Days int64                       `json:"expiring_within_30d"`
+	NeedsAttention       int64                       `json:"needs_attention"`
+	ExpiryWeeks          []apiCertificateSummaryWeek `json:"expiry_weeks"`
+}
+
+type apiCertificateSummaryWeek struct {
+	StartsAt time.Time `json:"starts_at"`
+	Count    int64     `json:"count"`
+}
+
+func serializeCertificateSummary(summary certdomain.Summary) apiCertificateSummary {
+	out := apiCertificateSummary{
+		Total:                summary.Total,
+		ByStatus:             make(map[string]int64, len(summary.ByStatus)),
+		Disabled:             summary.Disabled,
+		ExpiringWithin7Days:  summary.ExpiringWithin7Days,
+		ExpiringWithin30Days: summary.ExpiringWithin30Days,
+		NeedsAttention:       summary.NeedsAttention,
+		ExpiryWeeks:          make([]apiCertificateSummaryWeek, 0, len(summary.ExpiryWeeks)),
+	}
+	for status, count := range summary.ByStatus {
+		out.ByStatus[string(status)] = count
+	}
+	for _, week := range summary.ExpiryWeeks {
+		out.ExpiryWeeks = append(out.ExpiryWeeks, apiCertificateSummaryWeek{StartsAt: week.StartsAt, Count: week.Count})
+	}
+	return out
 }
 
 func (s *Server) handleCertificateByID(w http.ResponseWriter, r *http.Request, reqctx RequestContext) (int, string) {
@@ -499,10 +552,21 @@ func parseCertificateListParams(r *http.Request) (certdomain.ListParams, error) 
 	if raw := query.Get("application_id"); raw != "" {
 		params.ApplicationID = &raw
 	}
-	if raw := query.Get("status"); raw != "" {
-		status := certdomain.Status(raw)
-		params.Status = &status
+	params.Search = query.Get("search")
+	for _, raw := range query["status"] {
+		if raw == "" {
+			return certdomain.ListParams{}, errors.New("status is empty")
+		}
+		params.Statuses = append(params.Statuses, certdomain.Status(raw))
 	}
+	if raw := query.Get("needs_attention"); raw != "" {
+		needsAttention, err := strconv.ParseBool(raw)
+		if err != nil {
+			return certdomain.ListParams{}, err
+		}
+		params.NeedsAttention = &needsAttention
+	}
+	params.Sort = certdomain.ListSort(query.Get("sort"))
 	if raw := query.Get("enabled"); raw != "" {
 		enabled, err := strconv.ParseBool(raw)
 		if err != nil {
@@ -745,6 +809,11 @@ func serializeCertificate(cert certdomain.Certificate) apiCertificate {
 		DeletedAt:             cert.DeletedAt,
 		HasActiveValidVersion: cert.HasActiveValidVersion,
 		HasIssuingVersion:     cert.HasIssuingVersion,
+		RenewalNotBefore:      cert.RenewalNotBefore,
+		AttentionReasons:      cert.AttentionReasons,
+	}
+	if out.AttentionReasons == nil {
+		out.AttentionReasons = []string{}
 	}
 	if cert.IssuerName != "" {
 		out.IssuerName = &cert.IssuerName

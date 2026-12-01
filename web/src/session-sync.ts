@@ -305,7 +305,7 @@ export function createSessionSync<S extends SyncedSession>(store: SessionStore<S
     refresh(session, steps) {
       // The token to replace. Keep a copy: while this tab waits for the lock,
       // the caller can copy an adopted token into the session object
-      // (app.ts copyLatestSession), and then that token would be rotated again.
+      // (lib/session.ts copyLatestSession), and then that token would be rotated again.
       const tokenToReplace = session.accessToken;
       return exclusive(async (): Promise<RefreshOutcome<S>> => {
         // The stored session of this tab has the newest token and generation.

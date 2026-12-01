@@ -68,6 +68,7 @@ type Store interface {
 	UpdateEnabled(context.Context, UpdateCertificateEnabledParams) (Certificate, bool, error)
 	List(context.Context, ListCertificatesParams) ([]Certificate, error)
 	Count(context.Context, ListCertificatesParams) (int64, error)
+	Summary(context.Context, ListCertificatesParams) (Summary, error)
 	LatestValidVersion(context.Context, string) (CertificateVersion, error)
 	ListVersions(context.Context, ListVersionsParams) ([]CertificateVersion, error)
 	CountVersions(context.Context, string) (int64, error)
@@ -150,15 +151,24 @@ type Criteria struct {
 
 type ListParams struct {
 	storage.ListOptions
-	ApplicationID *string
-	Application   string
-	Domain        string
-	Status        *Status
-	Enabled       *bool
-	KeyType       *KeyType
-	Issuer        string
-	IssuerID      *string
-	ExpiresBefore *time.Time
+	ApplicationID  *string
+	Application    string
+	Domain         string
+	Search         string
+	Statuses       []Status
+	Enabled        *bool
+	KeyType        *KeyType
+	Issuer         string
+	IssuerID       *string
+	ExpiresBefore  *time.Time
+	NeedsAttention *bool
+	Sort           ListSort
+}
+
+// SummaryParams selects the certificates of a summary. Application is an
+// application ID or name, the same as the list filter.
+type SummaryParams struct {
+	Application string
 }
 
 type EnsureResult struct {
@@ -335,6 +345,52 @@ func (s *Service) ListCertificates(ctx context.Context, actor Actor, params List
 		return ListResult{}, err
 	}
 	return ListResult{Certificates: certs, Limit: opts.Limit, Offset: opts.Offset, Total: total}, nil
+}
+
+// CertificateSummary counts the certificates that the actor can see, with the
+// same visibility as ListCertificates.
+func (s *Service) CertificateSummary(ctx context.Context, actor Actor, params SummaryParams) (Summary, error) {
+	if err := s.ready(); err != nil {
+		return Summary{}, err
+	}
+	base, err := s.listParams(ctx, ListParams{Application: params.Application})
+	if err != nil {
+		return Summary{}, err
+	}
+	if !actor.admin() {
+		ids, err := s.apps.ListAccessibleApplicationIDs(ctx, actor.ID)
+		if err != nil {
+			return Summary{}, classifyReadError(err)
+		}
+		if base.ApplicationID != nil {
+			if !slices.Contains(ids, *base.ApplicationID) {
+				return emptySummary(), nil
+			}
+		} else {
+			if len(ids) == 0 {
+				return emptySummary(), nil
+			}
+			base.ApplicationIDs = ids
+		}
+	}
+	summary, err := s.repo.Summary(ctx, base)
+	if err != nil {
+		return Summary{}, classifyReadError(err)
+	}
+	return summary, nil
+}
+
+// emptySummary is the summary of no certificates.
+func emptySummary() Summary {
+	out := Summary{ByStatus: map[Status]int64{}, ExpiryWeeks: make([]SummaryWeek, SummaryExpiryWeeks)}
+	for _, status := range summaryStatuses() {
+		out.ByStatus[status] = 0
+	}
+	now := time.Now().UTC()
+	for i := range out.ExpiryWeeks {
+		out.ExpiryWeeks[i] = SummaryWeek{StartsAt: now.Add(time.Duration(i) * 7 * 24 * time.Hour)}
+	}
+	return out
 }
 
 func (s *Service) GetCertificate(ctx context.Context, actor Actor, id string) (Certificate, error) {
@@ -1060,9 +1116,12 @@ func (s *Service) selectIssuer(ctx context.Context, name string) (issuerdomain.I
 }
 
 func (s *Service) listParams(ctx context.Context, params ListParams) (ListCertificatesParams, error) {
-	out := ListCertificatesParams{ListOptions: params.ListOptions}
-	if params.Status != nil {
-		out.Status = params.Status
+	out := ListCertificatesParams{
+		ListOptions:    params.ListOptions,
+		Statuses:       params.Statuses,
+		Search:         params.Search,
+		NeedsAttention: params.NeedsAttention,
+		Sort:           params.Sort,
 	}
 	if params.Enabled != nil {
 		out.Enabled = params.Enabled
@@ -1099,6 +1158,11 @@ func (s *Service) listParams(ctx context.Context, params ListParams) (ListCertif
 			return ListCertificatesParams{}, ErrInvalidRequest
 		}
 		out.NormalizedSANs = []string{normalized}
+	}
+	// The repository validates again; this check maps every invalid filter
+	// to ErrInvalidRequest (400) before a query runs.
+	if err := validateList(&out); err != nil {
+		return ListCertificatesParams{}, ErrInvalidRequest
 	}
 	return out, nil
 }

@@ -338,6 +338,13 @@ type serviceFakeStore struct {
 	deleteResult    DeleteApplicationResult
 	deleteErr       error
 	deletedAppID    string
+	attentionCounts map[string]int64
+	attentionIDs    []string
+}
+
+func (f *serviceFakeStore) CountAttentionCertificates(_ context.Context, ids []string) (map[string]int64, error) {
+	f.attentionIDs = append([]string(nil), ids...)
+	return f.attentionCounts, nil
 }
 
 func (f *serviceFakeStore) Create(context.Context, CreateApplicationParams) (Application, error) {

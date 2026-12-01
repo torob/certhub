@@ -86,10 +86,28 @@ func validateList(params *ListCertificatesParams) error {
 			return err
 		}
 	}
-	if params.Status != nil {
-		if err := validateCertificateStatus(*params.Status); err != nil {
+	if len(params.Statuses) > MaxListStatuses {
+		return errors.New("status filter is invalid: too many values")
+	}
+	statuses := make([]Status, 0, len(params.Statuses))
+	for _, status := range params.Statuses {
+		if err := validateCertificateStatus(status); err != nil {
 			return err
 		}
+		if !slices.Contains(statuses, status) {
+			statuses = append(statuses, status)
+		}
+	}
+	params.Statuses = statuses
+	if params.Search != "" {
+		if err := storage.ValidateHumanString(params.Search, "search", 1, 255); err != nil {
+			return err
+		}
+	}
+	switch params.Sort {
+	case "", ListSortCreatedDesc, ListSortExpiresAsc, ListSortExpiresDesc:
+	default:
+		return errors.New("sort is invalid")
 	}
 	if params.KeyType != nil {
 		if err := validateKeyType(*params.KeyType); err != nil {

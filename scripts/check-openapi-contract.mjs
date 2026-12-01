@@ -30,6 +30,7 @@ const expectedOperations = new Set([
   'POST /v1/sync/certificates/tls-material',
   'POST /v1/sync/certificates/tls-archive',
   'GET /v1/certificates',
+  'GET /v1/certificates/summary',
   'GET /v1/certificates/{certificate_id}',
   'PATCH /v1/certificates/{certificate_id}',
   'DELETE /v1/certificates/{certificate_id}',

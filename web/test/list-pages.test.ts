@@ -29,7 +29,7 @@ function page(total: number, limit: number, offset = 0): ListPage<Row> {
   return { rows: rows(Math.max(0, Math.min(limit, total - offset)), offset), pagination: { limit, offset, total } };
 }
 
-// A model of one usePagedList call (src/app.ts). The view is computed in the
+// A model of one usePagedList call (src/lib/hooks.ts). The view is computed in the
 // render. After the render, React runs the reset effect when an item of the
 // effect deps changed (Object.is), like the useAsync request effect.
 class PagedListHook {
@@ -232,7 +232,7 @@ test("a failed next page request keeps the rows and can be sent again", () => {
 });
 
 test("choice lists load all pages with the maximum page size", () => {
-  // useAllPages (src/app.ts): the first request keeps its path, then the
+  // useAllPages (src/lib/hooks.ts): the first request keeps its path, then the
   // next pages are requested until all rows are loaded.
   const hook = new PagedListHook();
   const path = "/v1/applications?limit=100";

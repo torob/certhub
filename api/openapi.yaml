@@ -746,16 +746,42 @@ paths:
             type: string
             minLength: 1
             maxLength: 64
+        - name: search
+          in: query
+          required: false
+          description: Case-insensitive substring match on any SAN. `%`, `_`, and `\` match only themselves.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 255
         - name: status
           in: query
           required: false
+          description: Repeat the parameter to match one of several statuses, for example `status=pending&status=issuing`.
+          style: form
+          explode: true
           schema:
-            $ref: '#/components/schemas/CertificateStatus'
+            type: array
+            maxItems: 10
+            items:
+              $ref: '#/components/schemas/CertificateStatus'
         - name: enabled
           in: query
           required: false
           schema:
             type: boolean
+        - name: needs_attention
+          in: query
+          required: false
+          description: true returns only certificates with at least one attention reason; false returns only certificates without one.
+          schema:
+            type: boolean
+        - name: sort
+          in: query
+          required: false
+          description: created_desc sorts newest first. expires_asc and expires_desc sort by not_after of the newest valid version and put certificates without one last.
+          schema:
+            $ref: '#/components/schemas/CertificateListSort'
         - name: expires_before
           in: query
           required: false
@@ -795,6 +821,51 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+
+  /v1/certificates/summary:
+    parameters:
+      - $ref: '#/components/parameters/XRequestID'
+    get:
+      tags: [Certificates]
+      operationId: getCertificateSummary
+      summary: Count the visible certificates by status, expiry, and attention.
+      description: Uses the same visibility as GET /v1/certificates. Admins count every certificate; other users count the certificates of their granted applications. Deleted certificates are not counted.
+      security:
+        - UserBearerAuth: []
+      parameters:
+        - name: application
+          in: query
+          required: false
+          description: Application ID or name, the same as the list filter.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+      responses:
+        '200':
+          description: Certificate counts.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            Pragma:
+              $ref: '#/components/headers/PragmaNoCache'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CertificateSummaryResponse'
+              examples:
+                summary:
+                  $ref: '#/components/examples/CertificateSummaryResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
 
   /v1/certificates/{certificate_id}:
     parameters:
@@ -3257,8 +3328,14 @@ components:
       name: action
       in: query
       required: false
+      description: Repeat the parameter to match one of several actions, for example `action=certificate_revoked&action=private_key_read`.
+      style: form
+      explode: true
       schema:
-        $ref: '#/components/schemas/AuditAction'
+        type: array
+        maxItems: 60
+        items:
+          $ref: '#/components/schemas/AuditAction'
     AuditResult:
       name: result
       in: query
@@ -4479,7 +4556,7 @@ components:
     Application:
       type: object
       additionalProperties: false
-      required: [id, name, display_name, status, system_kind, trusted_source_cidrs, current_user_role, domain_scope_count, token_count, trusted_source_cidr_count, certificate_count, created_at, updated_at]
+      required: [id, name, display_name, status, system_kind, trusted_source_cidrs, current_user_role, domain_scope_count, token_count, trusted_source_cidr_count, certificate_count, user_grant_count, issuer_count, attention_certificate_count, created_at, updated_at]
       properties:
         id:
           type: string
@@ -4512,6 +4589,17 @@ components:
         certificate_count:
           type: integer
           minimum: 0
+        user_grant_count:
+          type: integer
+          minimum: 0
+        issuer_count:
+          type: integer
+          minimum: 0
+          description: Number of issuers on the application issuer allowlist.
+        attention_certificate_count:
+          type: integer
+          minimum: 0
+          description: Number of certificates of the application with at least one attention reason.
         last_used_at:
           type: string
           format: date-time
@@ -4822,7 +4910,7 @@ components:
     Certificate:
       type: object
       additionalProperties: false
-      required: [id, enabled, application_id, normalized_sans, key_type, issuer_id, status, has_active_valid_version, has_issuing_version, created_at, updated_at]
+      required: [id, enabled, application_id, normalized_sans, key_type, issuer_id, status, has_active_valid_version, has_issuing_version, renewal_not_before, attention_reasons, created_at, updated_at]
       properties:
         id:
           type: string
@@ -4853,6 +4941,16 @@ components:
         has_issuing_version:
           type: boolean
           description: True when any CertificateVersion for this Certificate is currently issuing.
+        renewal_not_before:
+          type: string
+          format: date-time
+          nullable: true
+          description: Start of the renewal window of the newest active valid version (its not_after minus the issuer renewal_window_seconds). null when no active valid version exists.
+        attention_reasons:
+          type: array
+          description: Reasons why the certificate needs an operator, in a fixed order. Empty when it needs none.
+          items:
+            $ref: '#/components/schemas/CertificateAttentionReason'
         latest_version:
           $ref: '#/components/schemas/CertificateVersionMetadata'
         failure_code:
@@ -4872,6 +4970,95 @@ components:
           type: string
           format: date-time
           nullable: true
+    CertificateAttentionReason:
+      type: string
+      description: |
+        issuance_failed: status is failed.
+        renewal_failed: the newest version is a failed renewal or key rotation and an active valid version exists.
+        renewal_overdue: the certificate is enabled, an active valid version exists, no version is issuing, and more than half of the renewal window has passed.
+        expired: status is expired and the certificate is enabled.
+        issuer_disabled: the certificate is enabled, not revoked, and its issuer is disabled.
+        issuer_revocation_failed: the issuer revocation of a version failed.
+      enum: [issuance_failed, renewal_failed, renewal_overdue, expired, issuer_disabled, issuer_revocation_failed]
+    CertificateListSort:
+      type: string
+      enum: [created_desc, expires_asc, expires_desc]
+      default: created_desc
+    CertificateSummaryResponse:
+      type: object
+      additionalProperties: false
+      required: [total, by_status, disabled, expiring_within_7d, expiring_within_30d, needs_attention, expiry_weeks]
+      properties:
+        total:
+          type: integer
+          minimum: 0
+        by_status:
+          type: object
+          description: Count for every certificate status except deleted. Statuses without certificates have 0.
+          additionalProperties: false
+          required: [pending, validating_dns, issuing, ready, renewing, rotating_key, expired, revoked, failed]
+          properties:
+            pending:
+              type: integer
+              minimum: 0
+            validating_dns:
+              type: integer
+              minimum: 0
+            issuing:
+              type: integer
+              minimum: 0
+            ready:
+              type: integer
+              minimum: 0
+            renewing:
+              type: integer
+              minimum: 0
+            rotating_key:
+              type: integer
+              minimum: 0
+            expired:
+              type: integer
+              minimum: 0
+            revoked:
+              type: integer
+              minimum: 0
+            failed:
+              type: integer
+              minimum: 0
+        disabled:
+          type: integer
+          minimum: 0
+          description: Certificates with enabled=false.
+        expiring_within_7d:
+          type: integer
+          minimum: 0
+          description: Certificates whose newest active valid version expires within 7 days.
+        expiring_within_30d:
+          type: integer
+          minimum: 0
+          description: Certificates whose newest active valid version expires within 30 days.
+        needs_attention:
+          type: integer
+          minimum: 0
+          description: Certificates with at least one attention reason.
+        expiry_weeks:
+          type: array
+          minItems: 12
+          maxItems: 12
+          description: Week i counts the certificates whose newest active valid version expires in [starts_at, starts_at + 7 days). The first week starts now.
+          items:
+            $ref: '#/components/schemas/CertificateSummaryWeek'
+    CertificateSummaryWeek:
+      type: object
+      additionalProperties: false
+      required: [starts_at, count]
+      properties:
+        starts_at:
+          type: string
+          format: date-time
+        count:
+          type: integer
+          minimum: 0
     CertificateUpdateRequest:
       type: object
       additionalProperties: false
@@ -5151,7 +5338,7 @@ components:
       type: object
       additionalProperties: false
       description: An ACME issuer has directory_url and contact_email. A vault issuer has vault instead.
-      required: [id, name, type, default, status, renewal_window_seconds, created_at, updated_at]
+      required: [id, name, type, default, status, renewal_window_seconds, certificate_count, created_at, updated_at]
       properties:
         id:
           type: string
@@ -5174,6 +5361,10 @@ components:
           $ref: '#/components/schemas/Email'
         acme_account_status:
           $ref: '#/components/schemas/OperationalStatus'
+        certificate_count:
+          type: integer
+          minimum: 0
+          description: Number of certificates (not deleted) that use this issuer.
         vault:
           $ref: '#/components/schemas/VaultIssuerConfig'
         created_at:
@@ -5339,7 +5530,7 @@ components:
     DNSProvider:
       type: object
       additionalProperties: false
-      required: [id, name, type, zone_mode, zone_refresh_status, status, created_at, updated_at]
+      required: [id, name, type, zone_mode, zone_refresh_status, status, zone_count, created_at, updated_at]
       properties:
         id:
           type: string
@@ -5365,6 +5556,10 @@ components:
           nullable: true
         status:
           $ref: '#/components/schemas/OperationalStatus'
+        zone_count:
+          type: integer
+          minimum: 0
+          description: Number of configured zones of the provider.
         created_at:
           type: string
           format: date-time
@@ -5571,7 +5766,7 @@ components:
     AuditEvent:
       type: object
       additionalProperties: false
-      required: [id, identity_type, action, target_type, result, metadata, created_at]
+      required: [id, identity_type, action, target_type, result, metadata, created_at, identity_label, target_label]
       properties:
         id:
           type: string
@@ -5623,6 +5818,14 @@ components:
         created_at:
           type: string
           format: date-time
+        identity_label:
+          type: string
+          nullable: true
+          description: Email of a user identity or name of an application identity. null for the system identity, for unknown identities, and for user emails when the reader is not an admin.
+        target_label:
+          type: string
+          nullable: true
+          description: Human name of the target, for example an application or issuer name, the first SAN of a certificate, or "<user email> on <application name>" for an application grant. Labels that are user emails are null when the reader is not an admin.
     AuditHTTPMetadata:
       type: object
       additionalProperties: false
@@ -5741,6 +5944,8 @@ components:
           status: ready
           has_active_valid_version: true
           has_issuing_version: false
+          renewal_not_before: '2026-08-23T00:00:00Z'
+          attention_reasons: []
           latest_version:
             id: 018f6a8e-4f7d-7c2b-a4b9-7c771a4f1d44
             certificate_id: 018f6a8e-4f7d-7c2b-a4b9-7c771a4f1d41
@@ -5775,6 +5980,8 @@ components:
           status: pending
           has_active_valid_version: false
           has_issuing_version: true
+          renewal_not_before: null
+          attention_reasons: []
           failure_code: null
           failure_message: null
           created_at: '2026-06-24T12:00:00Z'
@@ -5795,12 +6002,56 @@ components:
             status: ready
             has_active_valid_version: true
             has_issuing_version: false
+            renewal_not_before: '2026-08-23T00:00:00Z'
+            attention_reasons: [renewal_failed]
             created_at: '2026-06-24T12:00:00Z'
             updated_at: '2026-06-24T12:05:00Z'
         pagination:
           limit: 50
           offset: 0
           total: 1
+    CertificateSummaryResponse:
+      value:
+        total: 14
+        by_status:
+          pending: 1
+          validating_dns: 0
+          issuing: 0
+          ready: 11
+          renewing: 1
+          rotating_key: 0
+          expired: 0
+          revoked: 0
+          failed: 1
+        disabled: 1
+        expiring_within_7d: 1
+        expiring_within_30d: 3
+        needs_attention: 2
+        expiry_weeks:
+          - starts_at: '2026-06-24T12:00:00Z'
+            count: 1
+          - starts_at: '2026-07-01T12:00:00Z'
+            count: 0
+          - starts_at: '2026-07-08T12:00:00Z'
+            count: 2
+          - starts_at: '2026-07-15T12:00:00Z'
+            count: 0
+          - starts_at: '2026-07-22T12:00:00Z'
+            count: 0
+          - starts_at: '2026-07-29T12:00:00Z'
+            count: 1
+          - starts_at: '2026-08-05T12:00:00Z'
+            count: 0
+          - starts_at: '2026-08-12T12:00:00Z'
+            count: 3
+          - starts_at: '2026-08-19T12:00:00Z'
+            count: 0
+          - starts_at: '2026-08-26T12:00:00Z'
+            count: 0
+          - starts_at: '2026-09-02T12:00:00Z'
+            count: 0
+          - starts_at: '2026-09-09T12:00:00Z'
+            count: 1
     CertificateVersionListResponse:
       value:
         versions:
@@ -5872,6 +6123,8 @@ components:
             correlation_id: req_01HZY9T8YF3KZ9F2V5G9N0E2ZP
             metadata: {}
             created_at: '2026-06-24T12:00:00Z'
+            identity_label: user@example.com
+            target_label: '*.torob.dev'
         pagination:
           limit: 50
           offset: 0
@@ -5972,6 +6225,9 @@ components:
             token_count: 1
             trusted_source_cidr_count: 1
             certificate_count: 1
+            user_grant_count: 2
+            issuer_count: 1
+            attention_certificate_count: 0
             last_used_at: '2026-06-24T12:00:00Z'
             created_at: '2026-06-01T09:00:00Z'
             updated_at: '2026-06-24T12:00:00Z'
@@ -6003,6 +6259,9 @@ components:
           token_count: 1
           trusted_source_cidr_count: 1
           certificate_count: 1
+          user_grant_count: 2
+          issuer_count: 1
+          attention_certificate_count: 0
           last_used_at: '2026-06-24T12:00:00Z'
           created_at: '2026-06-01T09:00:00Z'
           updated_at: '2026-06-24T12:00:00Z'
@@ -6160,6 +6419,7 @@ components:
             renewal_window_seconds: 2592000
             contact_email: admin@example.com
             acme_account_status: active
+            certificate_count: 12
             created_at: '2026-06-01T09:00:00Z'
             updated_at: '2026-06-24T12:00:00Z'
         pagination:
@@ -6187,6 +6447,7 @@ components:
           renewal_window_seconds: 2592000
           contact_email: admin@example.com
           acme_account_status: active
+          certificate_count: 12
           created_at: '2026-06-01T09:00:00Z'
           updated_at: '2026-06-24T12:00:00Z'
     IssuerPatchRequest:
@@ -6216,6 +6477,7 @@ components:
           default: false
           status: active
           renewal_window_seconds: 1296000
+          certificate_count: 2
           vault:
             address: https://vault-pki.torob.ir:8443
             mount: torob-intermediates
@@ -6243,6 +6505,7 @@ components:
             zone_refresh_failure_code: null
             zone_refresh_failure_message: null
             status: active
+            zone_count: 4
             created_at: '2026-06-01T09:00:00Z'
             updated_at: '2026-06-24T12:00:00Z'
         pagination:
@@ -6269,6 +6532,7 @@ components:
           zone_refresh_failure_code: null
           zone_refresh_failure_message: null
           status: active
+          zone_count: 4
           created_at: '2026-06-01T09:00:00Z'
           updated_at: '2026-06-24T12:00:00Z'
     DNSProviderPatchRequest:

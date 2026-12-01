@@ -30,21 +30,25 @@ type grantPutRequest struct {
 }
 
 type apiApplication struct {
-	ID                     string     `json:"id"`
-	Name                   string     `json:"name"`
-	DisplayName            string     `json:"display_name"`
-	Status                 string     `json:"status"`
-	SystemKind             *string    `json:"system_kind"`
-	Description            *string    `json:"description,omitempty"`
-	TrustedSourceCIDRs     []string   `json:"trusted_source_cidrs"`
-	CurrentUserRole        string     `json:"current_user_role"`
-	DomainScopeCount       int64      `json:"domain_scope_count"`
-	TokenCount             int64      `json:"token_count"`
-	TrustedSourceCIDRCount int64      `json:"trusted_source_cidr_count"`
-	CertificateCount       int64      `json:"certificate_count"`
-	LastUsedAt             *time.Time `json:"last_used_at,omitempty"`
-	CreatedAt              time.Time  `json:"created_at"`
-	UpdatedAt              time.Time  `json:"updated_at"`
+	ID                     string   `json:"id"`
+	Name                   string   `json:"name"`
+	DisplayName            string   `json:"display_name"`
+	Status                 string   `json:"status"`
+	SystemKind             *string  `json:"system_kind"`
+	Description            *string  `json:"description,omitempty"`
+	TrustedSourceCIDRs     []string `json:"trusted_source_cidrs"`
+	CurrentUserRole        string   `json:"current_user_role"`
+	DomainScopeCount       int64    `json:"domain_scope_count"`
+	TokenCount             int64    `json:"token_count"`
+	TrustedSourceCIDRCount int64    `json:"trusted_source_cidr_count"`
+	CertificateCount       int64    `json:"certificate_count"`
+	UserGrantCount         int64    `json:"user_grant_count"`
+	IssuerCount            int64    `json:"issuer_count"`
+	// AttentionCertificateCount counts certificates with an attention reason.
+	AttentionCertificateCount int64      `json:"attention_certificate_count"`
+	LastUsedAt                *time.Time `json:"last_used_at,omitempty"`
+	CreatedAt                 time.Time  `json:"created_at"`
+	UpdatedAt                 time.Time  `json:"updated_at"`
 }
 
 type apiApplicationToken struct {
@@ -93,6 +97,8 @@ type apiAuditEvent struct {
 	SourceIP           *string         `json:"source_ip,omitempty"`
 	Metadata           json.RawMessage `json:"metadata"`
 	CreatedAt          time.Time       `json:"created_at"`
+	IdentityLabel      *string         `json:"identity_label"`
+	TargetLabel        *string         `json:"target_label"`
 }
 
 func isApplicationEndpoint(p string) bool {
@@ -607,7 +613,12 @@ func parseAuditEventsParams(r *http.Request) (auditdomain.ListEventsParams, erro
 		params.IdentityType = &v
 	}
 	params.IdentityID = optionalQueryString(query.Get("identity_id"))
-	params.Action = optionalQueryString(query.Get("action"))
+	for _, action := range query["action"] {
+		if action == "" {
+			return auditdomain.ListEventsParams{}, errors.New("action is empty")
+		}
+		params.Actions = append(params.Actions, action)
+	}
 	params.TargetType = optionalQueryString(query.Get("target_type"))
 	params.TargetID = optionalQueryString(query.Get("target_id"))
 	params.ScopeCertificateID = optionalQueryString(query.Get("certificate_id"))
@@ -780,20 +791,23 @@ func serializeApplication(value appdomain.ApplicationWithRole) apiApplication {
 		systemKind = &raw
 	}
 	return apiApplication{
-		ID:                     value.Application.ID,
-		Name:                   value.Application.Name,
-		DisplayName:            value.Application.DisplayName,
-		Status:                 string(value.Application.Status),
-		SystemKind:             systemKind,
-		Description:            value.Application.Description,
-		TrustedSourceCIDRs:     value.Application.TrustedSourceCIDRs,
-		CurrentUserRole:        value.CurrentRole,
-		DomainScopeCount:       value.Application.DomainScopeCount,
-		TokenCount:             value.Application.TokenCount,
-		TrustedSourceCIDRCount: value.Application.TrustedSourceCIDRCount,
-		CertificateCount:       value.Application.CertificateCount,
-		CreatedAt:              value.Application.CreatedAt,
-		UpdatedAt:              value.Application.UpdatedAt,
+		ID:                        value.Application.ID,
+		Name:                      value.Application.Name,
+		DisplayName:               value.Application.DisplayName,
+		Status:                    string(value.Application.Status),
+		SystemKind:                systemKind,
+		Description:               value.Application.Description,
+		TrustedSourceCIDRs:        value.Application.TrustedSourceCIDRs,
+		CurrentUserRole:           value.CurrentRole,
+		DomainScopeCount:          value.Application.DomainScopeCount,
+		TokenCount:                value.Application.TokenCount,
+		TrustedSourceCIDRCount:    value.Application.TrustedSourceCIDRCount,
+		CertificateCount:          value.Application.CertificateCount,
+		UserGrantCount:            value.Application.UserGrantCount,
+		IssuerCount:               value.Application.IssuerCount,
+		AttentionCertificateCount: value.Application.AttentionCertificateCount,
+		CreatedAt:                 value.Application.CreatedAt,
+		UpdatedAt:                 value.Application.UpdatedAt,
 	}
 }
 
@@ -862,6 +876,8 @@ func serializeAuditEvent(event auditdomain.Event) apiAuditEvent {
 		SourceIP:           event.SourceIP,
 		Metadata:           metadata,
 		CreatedAt:          event.CreatedAt,
+		IdentityLabel:      event.IdentityLabel,
+		TargetLabel:        event.TargetLabel,
 	}
 }
 

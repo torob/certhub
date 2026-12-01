@@ -155,5 +155,6 @@ func applicationRowValues(now time.Time, cidrs []string) []any {
 		int64(0),
 		int64(2),
 		int64(len(cidrs)),
+		int64(1),
 	}
 }

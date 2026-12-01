@@ -292,6 +292,7 @@ func issuerRowValues(now time.Time, email, status string) []any {
 		int64(0),
 		false,
 		nil, nil, nil, nil, nil,
+		int64(0),
 	}
 }
 
@@ -310,6 +311,7 @@ func vaultIssuerRowValues(now time.Time) []any {
 		int64(0),
 		false,
 		"https://vault-pki.torob.ir:8443", "torob-intermediates", "leaf-trob-ir", "approle", now,
+		int64(2),
 	}
 }
 

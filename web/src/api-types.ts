@@ -387,6 +387,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/certificates/summary": {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional caller-provided correlation ID. Invalid values are ignored and replaced by the server. */
+                "X-Request-ID"?: components["parameters"]["XRequestID"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Count the visible certificates by status, expiry, and attention.
+         * @description Uses the same visibility as GET /v1/certificates. Admins count every certificate; other users count the certificates of their granted applications. Deleted certificates are not counted.
+         */
+        get: operations["getCertificateSummary"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/certificates/{certificate_id}": {
         parameters: {
             query?: never;
@@ -541,7 +564,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Start renewal for a certificate selected by ID. */
+        /**
+         * Start renewal for a certificate selected by ID.
+         * @description Returns `409 renewal_overlap_exists` with `RenewalOverlapDetails` when the Certificate already has two valid, not-expired CertificateVersions and no renewal is in progress. Retry after the older valid CertificateVersion expires or is revoked. Returns `409 issuer_not_configured` when the Certificate's issuer is disabled.
+         */
         post: operations["renewCertificate"];
         delete?: never;
         options?: never;
@@ -563,7 +589,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Start key rotation for a certificate selected by ID. */
+        /**
+         * Start key rotation for a certificate selected by ID.
+         * @description Returns `409 renewal_overlap_exists` with `RenewalOverlapDetails` when the Certificate already has two valid, not-expired CertificateVersions. Retry after the older valid CertificateVersion expires or is revoked. Returns `409 issuer_not_configured` when the Certificate's issuer is disabled.
+         */
         post: operations["rotateCertificateKey"];
         delete?: never;
         options?: never;
@@ -585,7 +614,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Start a new issuance when the certificate has no active valid or issuing CertificateVersion. */
+        /**
+         * Start a new issuance when the certificate has no active valid or issuing CertificateVersion.
+         * @description Returns `409 issuer_not_configured` when the Certificate's issuer is disabled.
+         */
         post: operations["reissueCertificate"];
         delete?: never;
         options?: never;
@@ -943,7 +975,10 @@ export interface paths {
         /** List domain scopes for an Application. */
         get: operations["listApplicationDomainScopes"];
         put?: never;
-        /** Add an immutable domain scope to an Application. */
+        /**
+         * Add an immutable domain scope to an Application.
+         * @description Requires a global administrator. Application managers cannot expand the domains authorized for certificate issuance.
+         */
         post: operations["createApplicationDomainScope"];
         delete?: never;
         options?: never;
@@ -967,7 +1002,10 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** Delete an Application domain scope. */
+        /**
+         * Delete an Application domain scope.
+         * @description Requires a global administrator.
+         */
         delete: operations["deleteApplicationDomainScope"];
         options?: never;
         head?: never;
@@ -1700,6 +1738,11 @@ export interface components {
             token_count: number;
             trusted_source_cidr_count: number;
             certificate_count: number;
+            user_grant_count: number;
+            /** @description Number of issuers on the application issuer allowlist. */
+            issuer_count: number;
+            /** @description Number of certificates of the application with at least one attention reason. */
+            attention_certificate_count: number;
             /** Format: date-time */
             last_used_at?: string | null;
             /** Format: date-time */
@@ -1859,6 +1902,13 @@ export interface components {
             has_active_valid_version: boolean;
             /** @description True when any CertificateVersion for this Certificate is currently issuing. */
             has_issuing_version: boolean;
+            /**
+             * Format: date-time
+             * @description Start of the renewal window of the newest active valid version (its not_after minus the issuer renewal_window_seconds). null when no active valid version exists.
+             */
+            renewal_not_before: string | null;
+            /** @description Reasons why the certificate needs an operator, in a fixed order. Empty when it needs none. */
+            attention_reasons: components["schemas"]["CertificateAttentionReason"][];
             latest_version?: components["schemas"]["CertificateVersionMetadata"];
             failure_code?: string | null;
             failure_message?: string | null;
@@ -1868,6 +1918,51 @@ export interface components {
             updated_at: string;
             /** Format: date-time */
             deleted_at?: string | null;
+        };
+        /**
+         * @description issuance_failed: status is failed.
+         *     renewal_failed: the newest version is a failed renewal or key rotation and an active valid version exists.
+         *     renewal_overdue: the certificate is enabled, an active valid version exists, no version is issuing, and more than half of the renewal window has passed.
+         *     expired: status is expired and the certificate is enabled.
+         *     issuer_disabled: the certificate is enabled, not revoked, and its issuer is disabled.
+         *     issuer_revocation_failed: the issuer revocation of a version failed.
+         * @enum {string}
+         */
+        CertificateAttentionReason: "issuance_failed" | "renewal_failed" | "renewal_overdue" | "expired" | "issuer_disabled" | "issuer_revocation_failed";
+        /**
+         * @default created_desc
+         * @enum {string}
+         */
+        CertificateListSort: "created_desc" | "expires_asc" | "expires_desc";
+        CertificateSummaryResponse: {
+            total: number;
+            /** @description Count for every certificate status except deleted. Statuses without certificates have 0. */
+            by_status: {
+                pending: number;
+                validating_dns: number;
+                issuing: number;
+                ready: number;
+                renewing: number;
+                rotating_key: number;
+                expired: number;
+                revoked: number;
+                failed: number;
+            };
+            /** @description Certificates with enabled=false. */
+            disabled: number;
+            /** @description Certificates whose newest active valid version expires within 7 days. */
+            expiring_within_7d: number;
+            /** @description Certificates whose newest active valid version expires within 30 days. */
+            expiring_within_30d: number;
+            /** @description Certificates with at least one attention reason. */
+            needs_attention: number;
+            /** @description Week i counts the certificates whose newest active valid version expires in [starts_at, starts_at + 7 days). The first week starts now. */
+            expiry_weeks: components["schemas"]["CertificateSummaryWeek"][];
+        };
+        CertificateSummaryWeek: {
+            /** Format: date-time */
+            starts_at: string;
+            count: number;
         };
         CertificateUpdateRequest: {
             enabled: boolean;
@@ -1998,6 +2093,8 @@ export interface components {
             renewal_window_seconds: number;
             contact_email?: components["schemas"]["Email"];
             acme_account_status?: components["schemas"]["OperationalStatus"];
+            /** @description Number of certificates (not deleted) that use this issuer. */
+            certificate_count: number;
             vault?: components["schemas"]["VaultIssuerConfig"];
             /** Format: date-time */
             created_at: string;
@@ -2089,6 +2186,8 @@ export interface components {
             zone_refresh_failure_code?: string | null;
             zone_refresh_failure_message?: string | null;
             status: components["schemas"]["OperationalStatus"];
+            /** @description Number of configured zones of the provider. */
+            zone_count: number;
             /** Format: date-time */
             created_at: string;
             /** Format: date-time */
@@ -2209,6 +2308,10 @@ export interface components {
             };
             /** Format: date-time */
             created_at: string;
+            /** @description Email of a user identity or name of an application identity. null for the system identity, for unknown identities, and for user emails when the reader is not an admin. */
+            identity_label: string | null;
+            /** @description Human name of the target, for example an application or issuer name, the first SAN of a certificate, or "<user email> on <application name>" for an application grant. Labels that are user emails are null when the reader is not an admin. */
+            target_label: string | null;
         };
         AuditHTTPMetadata: {
             method?: string;
@@ -2393,7 +2496,8 @@ export interface components {
         IssuerID: string;
         DNSProviderID: string;
         ZoneID: string;
-        AuditAction: components["schemas"]["AuditAction"];
+        /** @description Repeat the parameter to match one of several actions, for example `action=certificate_revoked&action=private_key_read`. */
+        AuditAction: components["schemas"]["AuditAction"][];
         AuditResult: components["schemas"]["AuditResult"];
         CreatedAtFrom: string;
         CreatedAtTo: string;
@@ -3008,8 +3112,15 @@ export interface operations {
                 offset?: components["parameters"]["Offset"];
                 domain?: components["schemas"]["InputCertificateIdentifier"];
                 application?: string;
-                status?: components["schemas"]["CertificateStatus"];
+                /** @description Case-insensitive substring match on any SAN. `%`, `_`, and `\` match only themselves. */
+                search?: string;
+                /** @description Repeat the parameter to match one of several statuses, for example `status=pending&status=issuing`. */
+                status?: components["schemas"]["CertificateStatus"][];
                 enabled?: boolean;
+                /** @description true returns only certificates with at least one attention reason; false returns only certificates without one. */
+                needs_attention?: boolean;
+                /** @description created_desc sorts newest first. expires_asc and expires_desc sort by not_after of the newest valid version and put certificates without one last. */
+                sort?: components["schemas"]["CertificateListSort"];
                 expires_before?: string;
                 issuer?: components["schemas"]["MachineName"];
                 key_type?: components["schemas"]["KeyType"];
@@ -3038,6 +3149,39 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+        };
+    };
+    getCertificateSummary: {
+        parameters: {
+            query?: {
+                /** @description Application ID or name, the same as the list filter. */
+                application?: string;
+            };
+            header?: {
+                /** @description Optional caller-provided correlation ID. Invalid values are ignored and replaced by the server. */
+                "X-Request-ID"?: components["parameters"]["XRequestID"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Certificate counts. */
+            200: {
+                headers: {
+                    "X-Request-ID": components["headers"]["XRequestID"];
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    Pragma: components["headers"]["PragmaNoCache"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CertificateSummaryResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
         };
     };
     getCertificate: {
@@ -3426,6 +3570,7 @@ export interface operations {
             query?: {
                 limit?: components["parameters"]["Limit"];
                 offset?: components["parameters"]["Offset"];
+                /** @description Repeat the parameter to match one of several actions, for example `action=certificate_revoked&action=private_key_read`. */
                 action?: components["parameters"]["AuditAction"];
                 result?: components["parameters"]["AuditResult"];
                 created_at_from?: components["parameters"]["CreatedAtFrom"];
@@ -4934,6 +5079,7 @@ export interface operations {
             query?: {
                 limit?: components["parameters"]["Limit"];
                 offset?: components["parameters"]["Offset"];
+                /** @description Repeat the parameter to match one of several actions, for example `action=certificate_revoked&action=private_key_read`. */
                 action?: components["parameters"]["AuditAction"];
                 result?: components["parameters"]["AuditResult"];
                 created_at_from?: components["parameters"]["CreatedAtFrom"];

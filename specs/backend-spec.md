@@ -1079,7 +1079,8 @@ Rules:
 | `POST` | `/v1/sync/certificates` | Ensure a Certificate exists for criteria and start issuance when needed. |
 | `POST` | `/v1/sync/certificates/tls-material` | Return current TLS material as JSON for an exact criteria match using an Application token. |
 | `POST` | `/v1/sync/certificates/tls-archive` | Return current TLS material as a tar.gz archive for an exact criteria match using an Application token. |
-| `GET` | `/v1/certificates` | List certificate metadata with optional filters such as domain, Application, status, enablement, and expiry. |
+| `GET` | `/v1/certificates` | List certificate metadata with optional filters such as domain, SAN search, Application, status, enablement, expiry, and attention, and with an optional sort order. |
+| `GET` | `/v1/certificates/summary` | Count the visible certificates by status, expiry, and attention for dashboards. |
 | `GET` | `/v1/certificates/{certificate_id}` | Return certificate metadata by ID for human/web-console workflows. |
 | `PATCH` | `/v1/certificates/{certificate_id}` | Enable or disable new lifecycle issuance for a Certificate. |
 | `GET` | `/v1/certificates/{certificate_id}/versions` | List CertificateVersion metadata for one certificate. |
@@ -1756,6 +1757,16 @@ Description and notes:
 - Returns metadata only; private keys and PEM material must not be included.
 - User visibility follows the Certificate ID-based access rules from `Certificate Identity and Reuse`.
 - Application clients should use `POST /v1/sync/certificates/tls-material` or `POST /v1/sync/certificates/tls-archive` when they need certificate material.
+- Every Certificate in list and detail responses includes two read-model fields:
+  - `renewal_not_before`: the start of the renewal window of the newest active valid CertificateVersion (its `not_after` minus the issuer `renewal_window_seconds`). It is `null` when no active valid CertificateVersion exists. "Active valid" means status `valid`, all material present, and `not_before <= now < not_after`, the same rule as the renewal worker.
+  - `attention_reasons`: an array, always present and empty when no reason applies, in this fixed order:
+    - `issuance_failed`: the Certificate status is `failed`.
+    - `renewal_failed`: the highest-numbered CertificateVersion is `failed` with reason `renewal` or `key_rotation`, and an active valid CertificateVersion still exists.
+    - `renewal_overdue`: the Certificate is enabled, an active valid CertificateVersion exists, no CertificateVersion is `issuing`, and more than half of the renewal window has passed (`now >= not_after - renewal_window_seconds / 2`).
+    - `expired`: the Certificate status is `expired` and it is enabled.
+    - `issuer_disabled`: the Certificate is enabled, its status is not `revoked` or `deleted`, and its issuer is `disabled`.
+    - `issuer_revocation_failed`: a CertificateVersion has `issuer_revocation_status = failed`.
+- The list count (`pagination.total`) applies the same filters as the listed rows.
 
 ```http
 GET /v1/certificates
@@ -1764,10 +1775,16 @@ Authorization: Bearer <user-access-token>
 
 Query params:
 
-- `domain`: optional domain/SAN filter.
+- `domain`: optional exact domain/SAN filter. It matches the full normalized SAN list.
+- `search`: optional case-insensitive substring match on any SAN, 1 to 255 characters. `%`, `_`, and `\` match only themselves.
 - `application`: optional Application machine name or ID filter.
-- `status`: optional certificate status filter.
-- `expires_before`: optional timestamp filter.
+- `status`: optional certificate status filter. Repeat the parameter to match one of up to 10 statuses, for example `status=pending&status=issuing`.
+- `enabled`: optional lifecycle enablement filter.
+- `issuer`: optional issuer name filter.
+- `key_type`: optional key type filter.
+- `expires_before`: optional timestamp filter on `not_after` of the newest `valid` CertificateVersion.
+- `needs_attention`: optional boolean. `true` returns only Certificates with at least one attention reason; `false` returns only Certificates without one.
+- `sort`: optional order. `created_desc` (default) sorts newest first. `expires_asc` and `expires_desc` sort by `not_after` of the newest `valid` CertificateVersion; Certificates without one come last in both orders, and ties sort by Certificate ID.
 
 Request body: None.
 
@@ -1777,6 +1794,44 @@ Expected responses:
 - `400 Bad Request`: invalid query parameter.
 - `401 Unauthorized`: token is missing or invalid.
 - `403 Forbidden`: authenticated identity cannot list certificates.
+
+#### GET /v1/certificates/summary
+
+Summary: Count the visible certificates by status, expiry, and attention.
+
+Description and notes:
+
+- User/web-console dashboard endpoint. It replaces several list requests with `limit=1`.
+- Visibility is the same as `GET /v1/certificates`: admins count every Certificate; other Users count the Certificates of their granted Applications. Deleted Certificates are not counted.
+- The route is matched before `/v1/certificates/{certificate_id}`. Certificate IDs are UUIDs, so `summary` cannot be a Certificate ID.
+
+```http
+GET /v1/certificates/summary
+Authorization: Bearer <user-access-token>
+```
+
+Query params:
+
+- `application`: optional Application machine name or ID, the same as the list filter. A User without access to that Application gets zero counts.
+
+Request body: None.
+
+Response body fields:
+
+- `total`: number of counted Certificates.
+- `by_status`: a count for every certificate status except `deleted`; statuses without Certificates have `0`.
+- `disabled`: Certificates with `enabled = false`.
+- `expiring_within_7d`, `expiring_within_30d`: Certificates whose newest active valid CertificateVersion has `not_after <= now + 7 days` or `<= now + 30 days`.
+- `needs_attention`: Certificates with at least one attention reason.
+- `expiry_weeks`: exactly 12 items `{starts_at, count}`. Item `i` counts the Certificates whose newest active valid CertificateVersion has `not_after` in `[now + 7*i days, now + 7*(i+1) days)`; `starts_at` is `now + 7*i days`.
+
+Expected responses:
+
+- `200 OK`: certificate counts.
+- `400 Bad Request`: invalid query parameter.
+- `401 Unauthorized`: token is missing or invalid.
+- `403 Forbidden`: token is not a User access token.
+- `404 Not Found`: the `application` ID does not exist.
 
 #### GET /v1/certificates/{certificate_id}
 
@@ -2374,7 +2429,8 @@ Description and notes:
 - Normal Users see only Applications where they have an explicit grant.
 - Admin Users see all Applications.
 - Application tokens do not use this endpoint for certificate workflows.
-- Each returned Application includes web-console read-model fields needed for list views: `current_user_role`, `domain_scope_count`, `token_count`, `trusted_source_cidr_count`, `certificate_count`, and `last_used_at`.
+- Each returned Application includes web-console read-model fields needed for list views: `current_user_role`, `domain_scope_count`, `token_count`, `trusted_source_cidr_count`, `certificate_count`, `user_grant_count`, `issuer_count` (issuers on the Application issuer allowlist), `attention_certificate_count` (Certificates of the Application with at least one attention reason, see `GET /v1/certificates`), and `last_used_at`. The same fields are in the Application detail, create, and update responses.
+- `attention_certificate_count` comes from one grouped query per response, not from the Application row columns, so Application token authentication does not pay for it.
 - `current_user_role` is `admin` for global admins, otherwise the caller's explicit Application grant role. It is a read-only response field and is not stored on the Application row.
 
 ```http
@@ -2850,6 +2906,7 @@ Description and notes:
 - Admin-only in v1.
 - Issuer examples are `letsencrypt_production` and `letsencrypt_staging`.
 - Applications never select ACME accounts directly.
+- Each issuer includes `certificate_count`: the number of Certificates (not deleted) that use the issuer. Issuer detail, create, and update responses include it too.
 
 ```http
 GET /v1/issuers
@@ -2999,6 +3056,7 @@ Description and notes:
 - Admin-only in v1.
 - Responses must not include provider credentials.
 - DNS provider examples are `cloudflare_main` and `arvancloud_main`.
+- Each DNS provider includes `zone_count`: the number of configured zones of the provider.
 
 ```http
 GET /v1/dns-providers
@@ -3261,13 +3319,19 @@ Description and notes:
 - Scoped responses must redact or omit targets, metadata, and identity details that are outside the User's visible resources.
 - Audit events must include identity type, identity ID, action, target, timestamp, result, and HTTP metadata.
 - Required event names are defined in the `audit_events` data model section and must stay stable.
+- Each event includes `identity_label` and `target_label` (nullable strings) so that clients do not need to load every User, Application, Certificate, issuer, and DNS provider to show names. The server resolves them from the current rows, with the names in the event `metadata` as a fallback for deleted rows:
+  - `identity_label`: the email of a `user` identity, the name of an `application` identity, `null` for `system`.
+  - `target_label`: `application` → Application name; `application_token` → token name; `application_access` → `<user email> on <Application name>`; `application_issuer` → `<issuer name> on <Application name>`; `domain_scope` → scope value; `certificate` and `certificate_version` → first SAN of the Certificate (also for soft-deleted Certificates); `user` → User email; `issuer` → issuer name; `dns_provider` → provider name; other target types → `null`.
+  - For readers that are not global admins, every label that is a User email (a `user` identity, a `user` target, and `application_access`) is `null`.
+  - Labels never contain secrets.
+- The same rules apply to `GET /v1/certificates/{certificate_id}/events`.
 
 ```http
 GET /v1/audit-events
 Authorization: Bearer <user-access-token>
 ```
 
-Query params: Optional pagination plus filters for time range, identity, action, target, result, certificate, Application, and HTTP correlation ID.
+Query params: Optional pagination plus filters for time range (`created_at_from`, `created_at_to`), identity, action, target, result, certificate, Application, and HTTP correlation ID. Repeat `action` to match one of up to 60 actions, for example `action=certificate_revoked&action=private_key_read`.
 
 Request body: None.
 

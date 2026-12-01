@@ -430,6 +430,11 @@ type httpAppFakeStore struct {
 	deleteResult  appdomain.DeleteApplicationResult
 	deleteErr     error
 	deletedAppID  string
+	attention     map[string]int64
+}
+
+func (f *httpAppFakeStore) CountAttentionCertificates(context.Context, []string) (map[string]int64, error) {
+	return f.attention, nil
 }
 
 func (f *httpAppFakeStore) Create(context.Context, appdomain.CreateApplicationParams) (appdomain.Application, error) {

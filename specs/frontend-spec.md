@@ -15,6 +15,8 @@ The frontend is an operational console, not a marketing site. It should be dense
 - Runtime: browser-only web UI that communicates with the Certhub backend JSON APIs.
 - Production serving mode: built static assets are served by the Certhub backend server binary.
 - Server-side rendering is out of scope for v1.
+- UI library: React. Components are TSX files (`web/src/app.tsx`, `web/src/pages/`, `web/src/ui/`). The repository does not depend on `@types/react`; `web/src/react-shims.d.ts` declares the React API that the UI uses.
+- Styles: one stylesheet, `web/src/styles.css`. Colors, radii, and shadows are tokens on `:root`. The dark theme changes only the token values. No CSS framework and no external fonts.
 
 ## Asset Serving
 
@@ -137,6 +139,7 @@ Rules:
 - The frontend must treat User access tokens as opaque strings and must not parse them as JWTs or depend on embedded claims.
 - User access tokens have prefix `cth_uat_v1_`. The prefix is only a public token-class marker. The remainder is opaque.
 - Password login supports Certhub-native TOTP 2FA when enabled or required by backend policy.
+- The login form has one optional "Two-factor code" field. Users with password 2FA enter the code with the password; other Users leave it empty. When the backend returns `password_2fa_required` or `invalid_2fa_code`, the form keeps the email and the password, moves the focus to the code field, and explains what to do.
 - When password login returns `password_2fa_setup_required`, the frontend must render the returned provisioning URI as a QR code, submit the setup token and TOTP code to `/v1/auth/password-2fa/login-setup/confirm`, and must not store session tokens until confirmation succeeds.
 - OIDC login does not require Certhub-native 2FA and must not ask for a TOTP code.
 - The login screen must show the OIDC sign-in control only when the same-origin runtime frontend config indicates OIDC login is enabled.
@@ -162,20 +165,46 @@ Rules:
 
 ## Application Structure
 
-Main navigation:
+Main navigation, in groups:
 
-- Certificates
-- Applications
-- Users
-- Issuers
-- DNS Providers
-- Audit Events
+- Overview
+- Inventory: Certificates, Applications
+- Configuration: Issuers, DNS providers
+- Administration: Users, Audit log
+
+Only global admins see the Configuration and Administration groups. The Certificates item shows the number of certificates that need attention (`needs_attention` of `GET /v1/certificates/summary`).
 
 The application must show only actions allowed by the current User's global role and per-Application grants.
+
+Shell and common UI rules:
+
+- Pages show breadcrumbs above the page title. Detail and create pages do not use separate "Back" buttons.
+- The top bar has a global search (Ctrl K or Cmd K). It searches certificates with `GET /v1/certificates?search=...`, applications with `GET /v1/applications?search=...`, and the pages that the User can open.
+- The user menu at the bottom of the navigation has Profile and security, the theme choice (System, Light, Dark), and Sign out. The theme choice is the only value that the UI keeps in `localStorage` (key `certhub.theme`). It is not sensitive.
+- Status values show as badges with a color and a text label. Color is never the only signal.
+- Enum values show as human labels (for example `validating_dns` shows as "Validating DNS"). Times show as relative text with the exact local time in a tooltip or a second line.
+- Domains, machine names, IDs, serial numbers, and fingerprints use the monospace font. Long values have a copy button.
+- Notifications have a success style and an error style. An error notification shows the backend message first and the error code and request ID below it.
+- Destructive or private-key actions are in a "More actions" menu or need a confirmation dialog. A disabled menu entry shows why the action is not available.
+- Pages work at phone width (390 px) without horizontal page scroll. Wide tables scroll inside their card.
 
 Stateful server-data views must provide a manual metadata refresh control. This applies to dashboard, list, detail, status, and audit views that show backend state. The refresh control must re-fetch visible page data in place without a browser reload, route change, tab reset, filter reset, or replacing existing content with a loading placeholder. While refresh is in progress, existing rows and detail content must remain visible, the refresh button must be disabled, and its refresh icon must animate so the User can see that the view is updating.
 
 Detail views edit mutable metadata inline. The Edit action appears in the detail card header. Clicking Edit must keep the User on the detail route, preserve the existing detail card rows, replace only editable value cells with inputs, and replace the card-header Edit action with adjacent Save and Cancel actions. Separate `/.../edit` frontend routes are not valid in v1. Create workflows may remain separate pages.
+
+## Overview
+
+The Overview page (`/`) is the home page. It uses these requests (`web/src/home-requests.ts`):
+
+- `GET /v1/certificates/summary`: the count tiles (certificates, expiring within 30 days, in progress, need attention) and the expiry forecast chart (`expiry_weeks`, 12 weeks).
+- `GET /v1/certificates?needs_attention=true&sort=expires_asc&limit=6`: the "Needs attention" list. Each row shows the `attention_reasons` as text.
+- `GET /v1/applications?limit=100`: Application names, and whether the User can create a certificate.
+- `GET /readyz`: the service health checks.
+- Global admins only: `GET /v1/issuers?limit=100&status=active` and `GET /v1/dns-providers?limit=100` for the issuance setup checklist (issuer, DNS provider, zones from `zone_count`, failed zone refresh), and `GET /v1/audit-events?limit=6` for recent activity.
+
+Users who are not global admins see "Your applications" with their role instead of the setup checklist, and no recent activity, because the audit list needs `application_id` for them.
+
+Each count tile opens the matching quick view of the Certificates list.
 
 ## Management Coverage
 
@@ -233,25 +262,30 @@ Certificate creation rules:
 
 Columns:
 
+- Domains: the first SAN, the count of other SANs, the key type, and "Lifecycle disabled" when `enabled=false`.
 - Status.
-- Lifecycle enablement.
-- Domains / SAN summary.
-- Key type.
-- Issuer.
 - Application.
-- Not after.
-- Renewal state.
-- Last event.
+- Issuer.
+- Expires: days left, the `latest_version.not_after` date, and a bar of the validity that is left. The second line shows the renewal state from `renewal_not_before`.
+- Updated: `updated_at`.
+
+Quick views, with counts from `GET /v1/certificates/summary`:
+
+- All.
+- Needs attention: `needs_attention=true`.
+- Expiring in 30 days: `expires_before` 30 days from now and `status` `ready`, `renewing`, or `rotating_key`.
+- In progress: `status` `pending`, `validating_dns`, `issuing`, `renewing`, and `rotating_key` (the `status` parameter repeats).
+- Failed: `status=failed`.
 
 Filters:
 
-- Domain.
-- Status.
-- Lifecycle enablement.
+- Domain search (`search`, a substring of any SAN).
 - Application.
-- Issuer.
-- Expiry before.
+- Issuer (global admins only, because only they can list issuers).
 - Key type.
+- Lifecycle enablement.
+
+The list sorts by expiry (`sort=expires_asc`, soonest first). The Expires column header changes the order to `expires_desc` and back.
 
 Certificate detail page:
 
@@ -268,7 +302,9 @@ Certificate detail page:
 - Version history.
 - CertificateVersion issuance events.
 - Audit events for this certificate.
-- Archive download button only when the User has `certificate_reader`, `manager`, or global `admin`.
+- Archive download button only when the User has `certificate_reader`, `manager`, or global `admin`. The button opens a confirmation dialog that says the archive has the private key and that the download is audited.
+- A validity card with the days left, the validity bar, and the start of the renewal window (`renewal_not_before`).
+- A callout for each `attention_reasons` value that needs operator action (failed issuance, failed renewal, overdue renewal, disabled issuer, failed issuer revocation).
 - Metadata-only Users can inspect certificate metadata but cannot download archives in v1 because current archive endpoints include private-key material.
 
 Current certificate archive downloads from the web UI must call `GET /v1/certificates/{certificate_id}/tls-archive`. Version-specific archive downloads must call `GET /v1/certificates/{certificate_id}/versions/{certificate_version_id}/tls-archive` and be offered for downloadable `valid` or `revoked` CertificateVersions. The frontend must not use criteria-based material endpoints for User/browser downloads. Every archive download is a private-key-capable operation and must require an explicit audited user action.
@@ -526,27 +562,28 @@ Zone mode behavior:
 
 ## Audit Events
 
+The navigation calls this view "Audit log".
+
 Audit event list:
 
 - Timestamp.
-- Identity.
+- Identity: `identity_label` from the backend, or the identity type when the label is null.
 - Identity type.
-- Action.
-- Target.
+- Action, as a human label.
+- Target: `target_label` from the backend, or the target type when the label is null.
 - Result.
 - Source IP or client metadata when available.
 - Raw backend IDs, correlation IDs, request IDs, and audit metadata must not be shown as expandable technical detail panels.
 
+The backend resolves `identity_label` and `target_label`. The UI does not load all Users, Applications, certificates, issuers, and DNS providers to find names. For Users who are not global admins, labels that are User emails are null.
+
 Filters:
 
-- Identity.
-- Identity type.
-- Action.
-- Target certificate.
-- Target User.
-- Target Application.
 - Result.
-- Date range.
+- Action: one action, or an action group. A group sends one `action` parameter for each of its actions (`web/src/audit-actions.ts`).
+- Actor (identity) type.
+- Time: last 24 hours, 7 days, 30 days, or a custom range (`created_at_from`, `created_at_to`).
+- More filters: Application, certificate, target type, target ID, actor ID, and correlation ID.
 
 List filters must use typed controls where values are known, show active filter chips, and keep advanced filters in a compact expandable area rather than a generic raw field form.
 
@@ -585,7 +622,8 @@ Authentication and current identity:
 Certificate inventory, archive downloads, and lifecycle management:
 
 - `POST /v1/applications/{application_id}/certificates`
-- `GET /v1/certificates`
+- `GET /v1/certificates` (with `search`, repeated `status`, `needs_attention`, and `sort`)
+- `GET /v1/certificates/summary`
 - `GET /v1/certificates/{certificate_id}`
 - `PATCH /v1/certificates/{certificate_id}`
 - `DELETE /v1/certificates/{certificate_id}`

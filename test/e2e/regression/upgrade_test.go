@@ -152,6 +152,10 @@ var snapshotCertFields = []string{"id", "application_id", "normalized_sans", "ke
 // are compared with their renamed names.
 var snapshotVersionFields = []string{"id", "version", "status", "reason", "not_before", "not_after", "serial_number", "fingerprint_sha256", "key_fingerprint_sha256", "material_etag", "revocation_reason", "revoked_at"}
 
+// Issuer response fields that this tree adds after the release. They are
+// computed from other rows (the certificate count), not stored issuer values.
+var issuerFieldsAddedAfterRelease = []string{"certificate_count"}
+
 var revocationFieldRenames = map[string]string{
 	"acme_revocation_status":          "issuer_revocation_status",
 	"acme_revocation_attempts":        "issuer_revocation_attempts",
@@ -382,6 +386,18 @@ func (u *upgradeRun) upgradeCompareSnapshot() {
 		// The test moved the renewal windows with SQL.
 		delete(issuer, "renewal_window_seconds")
 		delete(before, "renewal_window_seconds")
+		// Response fields that this tree adds and the release does not
+		// return. They are computed, not stored, so they are not a change of
+		// stored values.
+		for _, field := range issuerFieldsAddedAfterRelease {
+			if _, ok := before[field]; ok {
+				continue
+			}
+			if _, ok := issuer[field].(float64); !ok {
+				u.t.Fatalf("issuer %s: %s = %v, want a number", str(issuer, "name"), field, issuer[field])
+			}
+			delete(issuer, field)
+		}
 		if !reflect.DeepEqual(before, issuer) {
 			u.t.Fatalf("issuer changed:\nbefore %v\nafter  %v", before, issuer)
 		}

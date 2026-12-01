@@ -356,6 +356,7 @@ type lifecycleStore struct {
 	createVersionCalls  int
 	createVersionReason IssuanceReason
 	ensureJobCalls      []EnsureIssuanceJobParams
+	summaryParams       []ListCertificatesParams
 }
 
 func (s *lifecycleStore) CreateOrReuse(_ context.Context, params CreateOrReuseCertificateParams) (Certificate, error) {
@@ -388,6 +389,11 @@ func (s *lifecycleStore) List(context.Context, ListCertificatesParams) ([]Certif
 
 func (s *lifecycleStore) Count(context.Context, ListCertificatesParams) (int64, error) {
 	return 1, nil
+}
+
+func (s *lifecycleStore) Summary(_ context.Context, params ListCertificatesParams) (Summary, error) {
+	s.summaryParams = append(s.summaryParams, params)
+	return Summary{Total: 1, ByStatus: map[Status]int64{StatusReady: 1}}, nil
 }
 
 func (s *lifecycleStore) LatestValidVersion(context.Context, string) (CertificateVersion, error) {

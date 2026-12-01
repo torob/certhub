@@ -171,7 +171,7 @@ test("duplicated tab: a tab that updates its waiting session in place adopts the
   };
   const session = server.login();
   const a = openTab(server, browserEnv({ locks }), session);
-  // Tab B is like AppShell (app.ts): its refresh timer gives the session object
+  // Tab B is like AppShell (app.tsx): its refresh timer gives the session object
   // of the React state to the refresh, and the adoption listener copies the
   // announced token into that object in place (copyLatestSession).
   const held = structuredClone(session);

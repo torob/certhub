@@ -46,6 +46,9 @@ type Issuer struct {
 	UpdatedAt            time.Time
 	ACMEAccountCount     int64
 	ActiveACMEAccount    bool
+	// CertificateCount is the number of certificates (not deleted) that use
+	// this issuer.
+	CertificateCount int64
 	// Vault is set only for TypeVault issuers.
 	Vault *VaultConfig
 }
@@ -527,7 +530,8 @@ func issuerSelectColumnsSQL() string {
     i.renewal_window_seconds, i.contact_email, i.created_at, i.updated_at,
     (select count(*) from acme_accounts where issuer_id = i.id)::bigint,
     exists(select 1 from acme_accounts where issuer_id = i.id and status = 'active'),
-    i.vault_address, i.vault_mount, i.vault_role, i.vault_auth_mount, i.vault_auth_updated_at`
+    i.vault_address, i.vault_mount, i.vault_role, i.vault_auth_mount, i.vault_auth_updated_at,
+    (select count(*) from certificates where issuer_id = i.id and deleted_at is null)::bigint`
 }
 
 // issuerReturningSQL never returns vault_auth_encrypted.
@@ -536,7 +540,8 @@ func issuerReturningSQL() string {
     renewal_window_seconds, contact_email, created_at, updated_at,
     (select count(*) from acme_accounts where issuer_id = issuers.id)::bigint,
     exists(select 1 from acme_accounts where issuer_id = issuers.id and status = 'active'),
-    vault_address, vault_mount, vault_role, vault_auth_mount, vault_auth_updated_at`
+    vault_address, vault_mount, vault_role, vault_auth_mount, vault_auth_updated_at,
+    (select count(*) from certificates where issuer_id = issuers.id and deleted_at is null)::bigint`
 }
 
 func acmeAccountReturningSQL() string {
@@ -570,6 +575,7 @@ func scanIssuer(row scanner) (Issuer, error) {
 		&vaultRole,
 		&vaultAuthMount,
 		&vaultAuthUpdatedAt,
+		&issuer.CertificateCount,
 	); err != nil {
 		return Issuer{}, err
 	}

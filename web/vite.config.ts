@@ -1,6 +1,8 @@
 import { defineConfig } from "vite";
 
 export default defineConfig({
+  // TSX files use the automatic React JSX runtime.
+  oxc: { jsx: { runtime: "automatic", importSource: "react" } },
   build: {
     sourcemap: false,
     outDir: "../dist/web",

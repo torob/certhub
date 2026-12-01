@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/torob/certhub/internal/certificates/certsql"
 	"github.com/torob/certhub/internal/storage"
 )
 
@@ -43,12 +44,50 @@ type ListCertificatesParams struct {
 	ApplicationID  *string
 	ApplicationIDs []string
 	IssuerID       *string
-	Status         *Status
+	// Statuses keeps certificates whose status is one of the values.
+	Statuses       []Status
 	Enabled        *bool
 	KeyType        *KeyType
 	NormalizedSANs []string
-	ExpiresBefore  *time.Time
+	// Search keeps certificates with a SAN that contains the value. The
+	// match ignores case and treats LIKE wildcards as plain characters.
+	Search        string
+	ExpiresBefore *time.Time
+	// NeedsAttention keeps certificates with (true) or without (false) an
+	// attention reason.
+	NeedsAttention *bool
+	Sort           ListSort
 	IncludeDeleted bool
+}
+
+// ListSort is the order of the certificate list.
+type ListSort string
+
+const (
+	ListSortCreatedDesc ListSort = "created_desc"
+	ListSortExpiresAsc  ListSort = "expires_asc"
+	ListSortExpiresDesc ListSort = "expires_desc"
+)
+
+// MaxListStatuses is the largest number of status values in one list filter.
+const MaxListStatuses = 10
+
+// Summary holds certificate counts for the certificate summary endpoint.
+type Summary struct {
+	Total                int64
+	ByStatus             map[Status]int64
+	Disabled             int64
+	ExpiringWithin7Days  int64
+	ExpiringWithin30Days int64
+	NeedsAttention       int64
+	ExpiryWeeks          []SummaryWeek
+}
+
+// SummaryWeek counts the certificates whose newest active valid version
+// expires in [StartsAt, StartsAt + 7 days).
+type SummaryWeek struct {
+	StartsAt time.Time
+	Count    int64
 }
 
 type ListVersionsParams struct {
@@ -1201,6 +1240,27 @@ func (r Repository) listQuery(params ListCertificatesParams, count bool) (string
 	if err := validateList(&params); err != nil {
 		return "", nil, err
 	}
+	where, args := listWhere(params)
+	if count {
+		query := "select count(*)::bigint from certificates c"
+		if len(where) > 0 {
+			query += " where " + strings.Join(where, " and ")
+		}
+		return query, args, nil
+	}
+	args = append(args, opts.Limit, opts.Offset)
+	query := "select " + certificateSelectSQL("c") + " from certificates c"
+	if len(where) > 0 {
+		query += " where " + strings.Join(where, " and ")
+	}
+	query += " order by " + listOrderSQL(params.Sort)
+	query += fmt.Sprintf(" limit $%d offset $%d", len(args)-1, len(args))
+	return query, args, nil
+}
+
+// listWhere builds the filter of the certificate list. The list, its count,
+// and the summary use the same filter. validateList must run first.
+func listWhere(params ListCertificatesParams) ([]string, []any) {
 	var args []any
 	var where []string
 	add := func(clause string, value any) {
@@ -1221,8 +1281,12 @@ func (r Repository) listQuery(params ListCertificatesParams, count bool) (string
 	if params.IssuerID != nil {
 		add("c.issuer_id = $%d", *params.IssuerID)
 	}
-	if params.Status != nil {
-		add("c.status = $%d", string(*params.Status))
+	if len(params.Statuses) > 0 {
+		statuses := make([]string, 0, len(params.Statuses))
+		for _, status := range params.Statuses {
+			statuses = append(statuses, string(status))
+		}
+		add("c.status = any($%d::text[])", statuses)
 	}
 	if params.Enabled != nil {
 		add("c.enabled = $%d", *params.Enabled)
@@ -1232,6 +1296,9 @@ func (r Repository) listQuery(params ListCertificatesParams, count bool) (string
 	}
 	if len(params.NormalizedSANs) > 0 {
 		add("c.normalized_sans = $%d::text[]", params.NormalizedSANs)
+	}
+	if params.Search != "" {
+		add(`exists (select 1 from unnest(c.normalized_sans) as search_san where search_san like $%d escape '\')`, "%"+escapeLike(strings.ToLower(params.Search))+"%")
 	}
 	if params.ExpiresBefore != nil {
 		add(`coalesce((
@@ -1243,23 +1310,105 @@ func (r Repository) listQuery(params ListCertificatesParams, count bool) (string
 			limit 1
 		), false)`, *params.ExpiresBefore)
 	}
+	if params.NeedsAttention != nil {
+		if *params.NeedsAttention {
+			where = append(where, certsql.NeedsAttention("c"))
+		} else {
+			where = append(where, "not "+certsql.NeedsAttention("c"))
+		}
+	}
 	if !params.IncludeDeleted {
 		where = append(where, "c.deleted_at is null")
 	}
-	if count {
-		query := "select count(*)::bigint from certificates c"
-		if len(where) > 0 {
-			query += " where " + strings.Join(where, " and ")
-		}
-		return query, args, nil
+	return where, args
+}
+
+// listOrderSQL is the ORDER BY of the certificate list. The expiry orders
+// put certificates without a valid version last and break ties by id.
+func listOrderSQL(sort ListSort) string {
+	switch sort {
+	case ListSortExpiresAsc:
+		return certsql.NewestValidNotAfter("c") + " asc nulls last, c.id asc"
+	case ListSortExpiresDesc:
+		return certsql.NewestValidNotAfter("c") + " desc nulls last, c.id asc"
+	default:
+		return "c.created_at desc, c.id desc"
 	}
-	args = append(args, opts.Limit, opts.Offset)
-	query := "select " + certificateSelectSQL("c") + " from certificates c"
+}
+
+// escapeLike escapes the LIKE wildcards of a user value. The query uses
+// escape '\'.
+func escapeLike(value string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(value)
+}
+
+// SummaryExpiryWeeks is the number of weeks in Summary.ExpiryWeeks.
+const SummaryExpiryWeeks = 12
+
+// Summary returns certificate counts for the certificates that match the list
+// filter (without paging and sort).
+func (r Repository) Summary(ctx context.Context, params ListCertificatesParams) (Summary, error) {
+	if err := validateList(&params); err != nil {
+		return Summary{}, err
+	}
+	where, args := listWhere(params)
+	statuses := summaryStatuses()
+	columns := []string{"count(*)::bigint"}
+	for _, status := range statuses {
+		columns = append(columns, fmt.Sprintf("count(*) filter (where status = '%s')::bigint", status))
+	}
+	columns = append(columns,
+		"count(*) filter (where not enabled)::bigint",
+		"count(*) filter (where active_not_after <= now() + interval '7 days')::bigint",
+		"count(*) filter (where active_not_after <= now() + interval '30 days')::bigint",
+		"count(*) filter (where needs_attention)::bigint",
+	)
+	for week := 0; week < SummaryExpiryWeeks; week++ {
+		columns = append(columns, fmt.Sprintf(
+			"count(*) filter (where active_not_after >= now() + interval '%d days' and active_not_after < now() + interval '%d days')::bigint",
+			week*7, (week+1)*7))
+	}
+	columns = append(columns, "now()")
+	query := `with summary_base as (
+select c.status, c.enabled,
+    ` + certsql.ActiveValidNotAfter("c") + ` as active_not_after,
+    ` + certsql.NeedsAttention("c") + ` as needs_attention
+from certificates c`
 	if len(where) > 0 {
-		query += " where " + strings.Join(where, " and ")
+		query += "\nwhere " + strings.Join(where, " and ")
 	}
-	query += fmt.Sprintf(" order by c.created_at desc, c.id desc limit $%d offset $%d", len(args)-1, len(args))
-	return query, args, nil
+	query += "\n)\nselect " + strings.Join(columns, ",\n    ") + "\nfrom summary_base"
+	var out Summary
+	byStatus := make([]int64, len(statuses))
+	weeks := make([]int64, SummaryExpiryWeeks)
+	var now time.Time
+	dest := []any{&out.Total}
+	for i := range byStatus {
+		dest = append(dest, &byStatus[i])
+	}
+	dest = append(dest, &out.Disabled, &out.ExpiringWithin7Days, &out.ExpiringWithin30Days, &out.NeedsAttention)
+	for i := range weeks {
+		dest = append(dest, &weeks[i])
+	}
+	dest = append(dest, &now)
+	if err := r.db.QueryRow(ctx, query, args...).Scan(dest...); err != nil {
+		return Summary{}, fmt.Errorf("summarize certificates: %w", err)
+	}
+	out.ByStatus = make(map[Status]int64, len(statuses))
+	for i, status := range statuses {
+		out.ByStatus[status] = byStatus[i]
+	}
+	out.ExpiryWeeks = make([]SummaryWeek, SummaryExpiryWeeks)
+	for i := range weeks {
+		out.ExpiryWeeks[i] = SummaryWeek{StartsAt: now.Add(time.Duration(i) * 7 * 24 * time.Hour).UTC(), Count: weeks[i]}
+	}
+	return out, nil
+}
+
+// summaryStatuses are the statuses that Summary.ByStatus counts: every
+// status except deleted.
+func summaryStatuses() []Status {
+	return []Status{StatusPending, StatusValidatingDNS, StatusIssuing, StatusReady, StatusRenewing, StatusRotatingKey, StatusExpired, StatusRevoked, StatusFailed}
 }
 
 func (r Repository) listDNSChallengesQuery(params ListDNSChallengesParams) (string, []any, error) {
@@ -1369,7 +1518,9 @@ func certificateSelectSQL(prefix string) string {
 		prefix + `.created_at, ` + prefix + `.updated_at, ` + prefix + `.deleted_at, ` +
 		`(select count(*) from certificate_versions where certificate_id = ` + prefix + `.id)::bigint, ` +
 		`exists (select 1 from certificate_versions v where v.certificate_id = ` + prefix + `.id and v.status = 'valid' and v.cert_pem is not null and v.chain_pem is not null and v.fullchain_pem is not null and v.private_key_pem is not null and v.material_etag is not null and v.not_before <= now() and v.not_after > now() and ` + prefix + `.status not in ('failed', 'deleted')), ` +
-		`exists (select 1 from certificate_versions v where v.certificate_id = ` + prefix + `.id and v.status = 'issuing')`
+		`exists (select 1 from certificate_versions v where v.certificate_id = ` + prefix + `.id and v.status = 'issuing'), ` +
+		certsql.RenewalNotBefore(prefix) + `, ` +
+		certsql.AttentionReasonsArray(prefix)
 }
 
 func certificateReturningSQL() string {
@@ -1377,7 +1528,9 @@ func certificateReturningSQL() string {
     revocation_reason, revoked_at, revoked_by_user_id, created_at, updated_at, deleted_at,
     (select count(*) from certificate_versions where certificate_id = certificates.id)::bigint,
     exists (select 1 from certificate_versions v where v.certificate_id = certificates.id and v.status = 'valid' and v.cert_pem is not null and v.chain_pem is not null and v.fullchain_pem is not null and v.private_key_pem is not null and v.material_etag is not null and v.not_before <= now() and v.not_after > now() and certificates.status not in ('failed', 'deleted')),
-    exists (select 1 from certificate_versions v where v.certificate_id = certificates.id and v.status = 'issuing')`
+    exists (select 1 from certificate_versions v where v.certificate_id = certificates.id and v.status = 'issuing'), ` +
+		certsql.RenewalNotBefore("certificates") + `, ` +
+		certsql.AttentionReasonsArray("certificates")
 }
 
 func certificateVersionSelectSQL(prefix string) string {
@@ -1433,7 +1586,7 @@ func scanCertificate(row scanner) (Certificate, error) {
 	var cert Certificate
 	var keyType, status string
 	var issuerName, failureCode, failureMessage, revocationReason, revokedByUserID sql.NullString
-	var revokedAt, deletedAt sql.NullTime
+	var revokedAt, deletedAt, renewalNotBefore sql.NullTime
 	if err := row.Scan(
 		&cert.ID,
 		&cert.Enabled,
@@ -1454,8 +1607,14 @@ func scanCertificate(row scanner) (Certificate, error) {
 		&cert.VersionCount,
 		&cert.HasActiveValidVersion,
 		&cert.HasIssuingVersion,
+		&renewalNotBefore,
+		&cert.AttentionReasons,
 	); err != nil {
 		return Certificate{}, err
+	}
+	cert.RenewalNotBefore = timePtr(renewalNotBefore)
+	if cert.AttentionReasons == nil {
+		cert.AttentionReasons = []string{}
 	}
 	cert.KeyType = KeyType(keyType)
 	cert.Status = Status(status)
