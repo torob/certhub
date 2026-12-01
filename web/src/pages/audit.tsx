@@ -7,8 +7,9 @@ import { loadingAny, queryString, rowsOf } from "../lib/data";
 import { appTitle, certificateLabel, formatDateTime, label } from "../lib/format";
 import { useAllPages, usePagedList } from "../lib/hooks";
 import type { PageProps } from "../routes";
-import { PageHeader, RefreshButton, Segmented } from "../ui/core";
-import { DateTimeField, SelectField, TextField } from "../ui/fields";
+import { FilterSelect, PageHeader, RefreshButton, Segmented } from "../ui/core";
+import { DateTimeField, SearchSelectField, TextField } from "../ui/fields";
+import type { SearchOption } from "../ui/searchselect";
 import { AuditTable, ForbiddenPage } from "./common";
 
 type Filters = {
@@ -32,6 +33,13 @@ const emptyFilters: Filters = {
 };
 
 const ranges: Record<string, number> = { "24h": 1, "7d": 7, "30d": 30 };
+
+// Action filter choices: the groups first, then every action. The detail is
+// the API name, so a search for "private_key_read" also finds the action.
+const actionOptions: SearchOption[] = [
+  ...auditActionGroups.map((group) => ({ value: `group:${group.id}`, label: group.label, detail: `${group.actions.length} action${group.actions.length === 1 ? "" : "s"}`, group: "Groups" })),
+  ...auditActions.map((action) => ({ value: action, label: label(action), detail: action, group: "Actions" }))
+];
 
 export function AuditPage(props: PageProps) {
   const admin = isAdmin(props.session);
@@ -86,28 +94,9 @@ export function AuditPage(props: PageProps) {
           <div className="audit-filters">
             <div className="row">
               <Segmented ariaLabel="Result" value={filters.result || "all"} onChange={(value) => set("result")(value === "all" ? "" : value)} options={[{ id: "all", label: "All results" }, { id: "success", label: "Success" }, { id: "failure", label: "Failure" }]} />
-              <select className={`filter-select${filters.action ? " set" : ""}`} aria-label="Action" value={filters.action} onChange={(e: any) => set("action")(e.target.value)}>
-                <option value="">Action: Any</option>
-                <optgroup label="Groups">
-                  {auditActionGroups.map((group) => <option key={group.id} value={`group:${group.id}`}>Action: {group.label}</option>)}
-                </optgroup>
-                <optgroup label="Actions">
-                  {auditActions.map((action) => <option key={action} value={action}>Action: {label(action)}</option>)}
-                </optgroup>
-              </select>
-              <select className={`filter-select${filters.identity_type ? " set" : ""}`} aria-label="Actor type" value={filters.identity_type} onChange={(e: any) => set("identity_type")(e.target.value)}>
-                <option value="">Actor: Any</option>
-                <option value="user">Actor: Users</option>
-                <option value="application">Actor: Applications</option>
-                <option value="system">Actor: System</option>
-              </select>
-              <select className={`filter-select${filters.range ? " set" : ""}`} aria-label="Time" value={filters.range} onChange={(e: any) => set("range")(e.target.value)}>
-                <option value="">Time: Any</option>
-                <option value="24h">Time: Last 24 hours</option>
-                <option value="7d">Time: Last 7 days</option>
-                <option value="30d">Time: Last 30 days</option>
-                <option value="custom">Time: Custom range</option>
-              </select>
+              <FilterSelect label="Action" search value={filters.action} onChange={set("action")} options={actionOptions} />
+              <FilterSelect label="Actor" value={filters.identity_type} onChange={set("identity_type")} options={[["user", "Users"], ["application", "Applications"], ["system", "System"]]} />
+              <FilterSelect label="Time" value={filters.range} onChange={set("range")} options={[["24h", "Last 24 hours"], ["7d", "Last 7 days"], ["30d", "Last 30 days"], ["custom", "Custom range"]]} />
               <button type="button" className={`btn sm${more || advancedCount ? "" : " ghost"}`} aria-expanded={more} onClick={() => setMore(!more)}>
                 <SlidersHorizontal size={14} aria-hidden="true" />More filters{advancedCount ? ` (${advancedCount})` : ""}
               </button>
@@ -121,9 +110,9 @@ export function AuditPage(props: PageProps) {
             ) : null}
             {more ? (
               <div className="form-fields cols">
-                <SelectField label="Application" value={filters.application_id} onChange={set("application_id")} options={[["", "Any"], ...rowsOf(applications).map((app) => [app.id, appTitle(app)])]} />
-                <SelectField label="Certificate" value={filters.certificate_id} onChange={set("certificate_id")} options={[["", certificates.loading ? "Loading" : "Any"], ...rowsOf(certificates).map((cert) => [cert.id, certificateLabel(cert)])]} />
-                <SelectField label="Target type" value={filters.target_type} onChange={set("target_type")} options={[["", "Any"], ...auditTargetTypeOptions.map(([value, text]) => [value, text])]} />
+                <SearchSelectField label="Application" value={filters.application_id} onChange={set("application_id")} anyLabel="Any" options={rowsOf(applications).map((app) => ({ value: app.id, label: appTitle(app), detail: app.name }))} />
+                <SearchSelectField label="Certificate" value={filters.certificate_id} onChange={set("certificate_id")} anyLabel={certificates.loading ? "Loading" : "Any"} options={rowsOf(certificates).map((cert) => ({ value: cert.id, label: certificateLabel(cert) }))} />
+                <SearchSelectField label="Target type" value={filters.target_type} onChange={set("target_type")} anyLabel="Any" options={auditTargetTypeOptions.map(([value, text]) => ({ value, label: text, detail: value }))} />
                 <TextField label="Target ID" mono value={filters.target_id} onChange={set("target_id")} placeholder="UUID" />
                 <TextField label="Actor ID" mono value={filters.identity_id} onChange={set("identity_id")} placeholder="UUID" />
                 <TextField label="Correlation ID" mono value={filters.correlation_id} onChange={set("correlation_id")} />

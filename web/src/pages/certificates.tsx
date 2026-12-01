@@ -13,7 +13,7 @@ import {
   Badge, Callout, Card, CopyText, DetailList, EmptyState, ErrorBox, FilterSelect, Link, Loading, PageHeader, RefreshButton, SearchBox, Segmented,
   StatusBadge, Tabs, ValidityTrack, expiryTone
 } from "../ui/core";
-import { FormSection, ListInput, RadioCards, SelectField } from "../ui/fields";
+import { FormSection, ListInput, RadioCards, SearchSelectField } from "../ui/fields";
 import { Menu, Modal } from "../ui/overlay";
 import { DataTable, type Column } from "../ui/table";
 import { AuditTable, certificateColumns } from "./common";
@@ -87,8 +87,8 @@ export function CertificatesPage(props: PageProps) {
             />
             <span className="toolbar-break" />
             <SearchBox label="Search domains" placeholder="Search domains" value={search} onChange={setSearch} />
-            <FilterSelect label="Application" value={applicationID} onChange={setApplicationID} options={rowsOf(applications).map((app) => [app.id, appTitle(app)])} />
-            {isAdmin(props.session) ? <FilterSelect label="Issuer" value={issuer} onChange={setIssuer} options={rowsOf(issuers).map((row) => [row.name, `${row.name}${row.default ? " (default)" : ""}`])} /> : null}
+            <FilterSelect label="Application" search value={applicationID} onChange={setApplicationID} options={rowsOf(applications).map((app) => ({ value: app.id, label: appTitle(app), detail: app.name }))} />
+            {isAdmin(props.session) ? <FilterSelect label="Issuer" search value={issuer} onChange={setIssuer} options={rowsOf(issuers).map((row) => [row.name, `${row.name}${row.default ? " (default)" : ""}`])} /> : null}
             <FilterSelect label="Key type" value={keyType} onChange={setKeyType} options={keyTypeOptions} />
             <FilterSelect label="Lifecycle" value={enabled} onChange={setEnabled} options={[["true", "Enabled"], ["false", "Disabled"]]} />
             {filtered ? <button type="button" className="btn ghost sm" onClick={() => { setSearch(""); setApplicationID(""); setIssuer(""); setKeyType(""); setEnabled(""); }}>Clear filters</button> : null}
@@ -663,7 +663,7 @@ export function CertificateCreatePage(props: PageProps) {
             {lockedID ? (
               <div className="field"><span className="help">Application</span><strong>{selectedApp ? appLabel(selectedApp) : initialLoading(appList) ? "Loading" : "Application not available"}</strong></div>
             ) : (
-              <SelectField label="Application" value={applicationID} onChange={(value) => { setApplicationID(value); setIssuer(""); }} options={[["", initialLoading(appList) ? "Loading" : "Select an application"], ...applications.map((app) => [app.id, appLabel(app)])]} />
+              <SearchSelectField label="Application" value={applicationID} onChange={(value) => { setApplicationID(value); setIssuer(""); }} placeholder={initialLoading(appList) ? "Loading" : "Select an application"} options={applications.map((app) => ({ value: app.id, label: appTitle(app), detail: app.name }))} />
             )}
           </FormSection>
           <FormSection title="Domains" description="The first domain is the name of the certificate. Press Enter after each domain, or paste a list.">

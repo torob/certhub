@@ -8,8 +8,8 @@ import {
   initialTokenExpiry, listError, required, tokenExpiryError, tokenExpiryPayload, validateField, type TokenExpiryMode
 } from "../lib/validation";
 import type { PageProps } from "../routes";
-import { Badge, Callout, Card, CopyText, DetailList, EmptyState, ErrorBox, Link, Loading, PageHeader, RefreshButton, RoleBadge, SearchBox, StatusBadge, Tabs } from "../ui/core";
-import { CheckboxField, DateTimeField, FormSection, ListInput, RadioCards, SelectField, TextAreaField, TextField } from "../ui/fields";
+import { Badge, Callout, Card, CopyText, DetailList, EmptyState, ErrorBox, FilterSelect, Link, Loading, PageHeader, RefreshButton, RoleBadge, SearchBox, StatusBadge, Tabs } from "../ui/core";
+import { CheckCards, DateTimeField, FormSection, ListInput, RadioCards, SearchSelectField, SelectField, TextAreaField, TextField } from "../ui/fields";
 import { Menu, Modal } from "../ui/overlay";
 import { DataTable, type Column } from "../ui/table";
 import { AuditTable, ForbiddenPage, certificateColumns } from "./common";
@@ -84,11 +84,7 @@ export function ApplicationsPage(props: PageProps) {
         toolbar={
           <>
             <SearchBox label="Search applications" placeholder="Search by name" value={search} onChange={setSearch} />
-            <select className={`filter-select${status ? " set" : ""}`} aria-label="Status" value={status} onChange={(e: any) => setStatus(e.target.value)}>
-              <option value="">Status: Any</option>
-              <option value="active">Status: Active</option>
-              <option value="disabled">Status: Disabled</option>
-            </select>
+            <FilterSelect label="Status" value={status} onChange={setStatus} options={[["active", "Active"], ["disabled", "Disabled"]]} />
           </>
         }
         empty={{ title: search || status ? "No applications match" : "No applications yet", text: search || status ? "Change the search or the filter." : isAdmin(props.session) ? "Create the first application." : "An admin must give you access to an application." }}
@@ -607,7 +603,7 @@ function IssuersTab(props: TabProps) {
           </div>
           {props.canManageScopes ? (
             <form className="inline-form" onSubmit={add}>
-              <SelectField label="Issuer to add" value={issuerID} onChange={setIssuerID} options={[["", choices.length ? "Select an issuer" : "No other issuers"], ...choices.map((issuer) => [String(issuer.id), `${issuer.name} (${issuer.type})`])]} />
+              <SearchSelectField label="Issuer to add" value={issuerID} onChange={setIssuerID} placeholder={choices.length ? "Select an issuer" : "No other issuers"} disabled={!choices.length} options={choices.map((issuer) => ({ value: String(issuer.id), label: issuer.name, detail: `${label(issuer.type)}${issuer.status !== "active" ? " · disabled" : ""}` }))} />
               <button type="submit" className="btn primary" disabled={!issuerID}><Plus size={14} aria-hidden="true" />Add</button>
             </form>
           ) : <span className="toolbar-note">An admin manages the issuer allowlist.</span>}
@@ -727,23 +723,29 @@ export function ApplicationCreatePage(props: PageProps) {
             <ListInput label="Domain scopes" values={body.domain_scopes} onChange={(v) => setBody({ ...body, domain_scopes: v })} mode="domain" placeholder="example.com or *.example.com" />
           </FormSection>
           <FormSection title="Issuers" description="The application can use only the issuers that you select.">
-            <fieldset className="field" aria-label="Allowed issuers">
-              <legend className="sr-only">Allowed issuers</legend>
-              <div className="checkbox-list">
-                {issuerRows.length ? issuerRows.map((issuer) => (
-                  <CheckboxField
-                    key={issuer.id}
-                    label={`${issuer.name} (${issuer.type}${issuer.default ? ", default" : ""})`}
-                    help={issuer.status !== "active" ? "Disabled" : undefined}
-                    checked={selectedIssuers.includes(String(issuer.id))}
-                    onChange={(checked) => {
-                      const next = checked ? [...selectedIssuers, String(issuer.id)] : selectedIssuers.filter((value) => value !== String(issuer.id));
-                      setBody({ ...body, issuer_ids: next });
-                    }}
-                  />
-                )) : <span className="muted">{issuerList.loading ? "Loading issuers" : "No issuers. Create an issuer first."}</span>}
-              </div>
-            </fieldset>
+            {issuerRows.length ? (
+              <CheckCards
+                label="Allowed issuers"
+                hideLabel
+                values={selectedIssuers}
+                onChange={(next) => setBody({ ...body, issuer_ids: next })}
+                options={issuerRows.map((issuer) => ({
+                  value: String(issuer.id),
+                  title: issuer.name,
+                  mono: true,
+                  text: label(issuer.type),
+                  badges: (
+                    <>
+                      {issuer.default ? <Badge tone="accent" square>Default</Badge> : null}
+                      {issuer.status !== "active" ? <Badge square>Disabled</Badge> : null}
+                    </>
+                  )
+                }))}
+                help={selectedIssuers.length
+                  ? `${selectedIssuers.length} issuer${selectedIssuers.length === 1 ? "" : "s"} selected. You can change the list later on the Issuers tab.`
+                  : "No issuer selected. The application cannot get certificates until an admin adds an issuer."}
+              />
+            ) : <span className="muted">{issuerList.loading ? "Loading issuers" : "No issuers. Create an issuer first."}</span>}
           </FormSection>
           <FormSection title="Network" description="Optional. When you add IP ranges, the clients must also connect from one of them.">
             <ListInput label="Trusted source IPs" values={body.trusted_source_cidrs} onChange={(v) => setBody({ ...body, trusted_source_cidrs: v })} mode="ip_or_cidr" placeholder="203.0.113.10 or 10.0.0.0/8" help="Leave empty to allow any source IP. The token is always necessary." />

@@ -172,6 +172,11 @@ await step("certificate list searches domains and sorts by expiry", async () => 
   await expect(page.locator("tbody tr").filter({ hasNotText: "e2e-vault" })).toHaveCount(0, { timeout: 15000 });
   await expect(row("e2e-vault").first()).toBeVisible();
   await page.getByLabel("Search domains").fill("");
+  // The Application filter is a dropdown; selecting an application filters the rows.
+  await page.getByRole("button", { name: /^Application: Any/ }).click();
+  await page.getByRole("option", { name: /^E2E Application/ }).click();
+  await expect(page.getByRole("button", { name: /^Application: E2E Application/ })).toBeVisible();
+  await expect(page.locator("tbody tr").filter({ hasNotText: "E2E Application" })).toHaveCount(0, { timeout: 15000 });
   await page.getByRole("radio", { name: /Needs attention/ }).click();
   await expect(page).toHaveURL(/view=attention/);
 });
@@ -268,10 +273,13 @@ await step("application issuers tab lists, adds, and removes issuers", async () 
   await expect(row(acmeIssuerName)).toBeVisible();
   await expect(row(vault.issuerName)).toBeVisible();
   await expect(row("vault_ui_e2e")).toHaveCount(0);
-  const issuerSelect = field("Issuer to add");
-  await expect(issuerSelect.locator("option", { hasText: "vault_ui_e2e" })).toHaveCount(1);
-  await expect(issuerSelect.locator("option", { hasText: vault.issuerName + " (" })).toHaveCount(0);
-  await issuerSelect.selectOption({ label: "vault_ui_e2e (vault)" });
+  // "Issuer to add" is a dropdown that lists only the issuers that are not on the list.
+  const issuerPicker = page.getByRole("button", { name: /^Issuer to add/ });
+  await issuerPicker.click();
+  await expect(page.getByRole("option", { name: /^vault_ui_e2e\b/ })).toHaveCount(1);
+  await expect(page.getByRole("option", { name: new RegExp(`^${escapeRegExp(vault.issuerName)}\\b`) })).toHaveCount(0);
+  await page.getByRole("option", { name: /^vault_ui_e2e\b/ }).click();
+  await expect(issuerPicker).toHaveAccessibleName(/vault_ui_e2e/);
   await page.getByRole("button", { name: "Add", exact: true }).click();
   await toast("Issuer added to the allowlist");
   await expect(row("vault_ui_e2e")).toBeVisible();
@@ -301,8 +309,16 @@ await step("create certificate offers only allowed issuers and blocks RSA for va
 await step("create application preselects the default issuer", async () => {
   await page.goto("/applications/new");
   const group = page.getByRole("group", { name: "Allowed issuers" });
-  await expect(group.getByLabel(new RegExp(`^${escapeRegExp(acmeIssuerName)} \\(acme, default\\)$`))).toBeChecked();
-  await expect(group.getByLabel(new RegExp(`^${escapeRegExp(vault.issuerName)} \\(vault\\)$`))).not.toBeChecked();
+  // The issuers are selection cards (role checkbox). The default issuer is preselected.
+  const acmeCard = group.getByRole("checkbox", { name: new RegExp(`^${escapeRegExp(acmeIssuerName)}\\b.*Default`) });
+  const vaultCard = group.getByRole("checkbox", { name: new RegExp(`^${escapeRegExp(vault.issuerName)}\\b`) });
+  await expect(acmeCard).toBeChecked();
+  await expect(vaultCard).not.toBeChecked();
+  // A click selects a card, and a second click clears it.
+  await vaultCard.click();
+  await expect(vaultCard).toBeChecked();
+  await vaultCard.click();
+  await expect(vaultCard).not.toBeChecked();
   await field("Name").fill("ui_app_e2e");
   await field("Display name").fill("UI App E2E");
   await page.getByRole("button", { name: "Create", exact: true }).click();
@@ -325,16 +341,30 @@ await step("vault certificate detail and versions render", async () => {
 
 await step("audit filters include the new actions and target type", async () => {
   await page.goto("/audit");
-  const action = page.getByLabel("Action", { exact: true });
-  for (const [value, text] of [["issuer_credentials_replaced", "Issuer credentials replaced"], ["application_issuer_added", "Application issuer added"], ["application_issuer_removed", "Application issuer removed"]]) {
-    await expect(action.locator(`option[value="${value}"]`), `action option ${value}`).toHaveCount(1);
+  const actions = [["issuer_credentials_replaced", "Issuer credentials replaced"], ["application_issuer_added", "Application issuer added"], ["application_issuer_removed", "Application issuer removed"]];
+  for (const [value, text] of actions) {
     await expect(page.locator("tbody td", { hasText: new RegExp(`^${text}`) }).first(), `audit row ${value}`).toBeVisible();
   }
   // Server labels name the target, for example the issuer.
   await expect(row("Issuer credentials replaced").first()).toContainText(vault.issuerName);
+  // The Action filter is a dropdown with a search. The search also finds the API name.
+  await page.getByRole("button", { name: /^Action: Any/ }).click();
+  const search = page.getByRole("searchbox", { name: "Search action" });
+  for (const [value, text] of actions) {
+    await search.fill(value);
+    await expect(page.getByRole("option", { name: new RegExp(`^${text}`) }), `action option ${value}`).toHaveCount(1);
+  }
+  await search.fill("credentials replaced");
+  await page.getByRole("option", { name: /^Issuer credentials replaced/ }).click();
+  await expect(page.getByRole("button", { name: /^Action: Issuer credentials replaced/ })).toBeVisible();
+  await expect(page.locator("tbody tr").filter({ hasNotText: "Issuer credentials replaced" })).toHaveCount(0, { timeout: 15000 });
   // The target type filter is in the "More filters" panel.
   await page.getByRole("button", { name: /More filters/ }).click();
-  await expect(field("Target type").locator('option[value="application_issuer"]'), "target type option application_issuer").toHaveCount(1);
+  await page.getByRole("button", { name: /^Target type:/ }).click();
+  await page.getByRole("searchbox", { name: "Search target type" }).fill("application_issuer");
+  await expect(page.getByRole("option", { name: /^Application issuer/ }), "target type option application_issuer").toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("listbox")).toHaveCount(0);
 });
 
 await step("application overview renders", async () => {

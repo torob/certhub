@@ -1,10 +1,11 @@
 // Form fields. Each field has a visible label that names its control, help
 // text, and an error text.
 import QRCode from "qrcode";
-import { Plus, X } from "lucide-react";
+import { Check, Plus, X } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import { localDateTimeInputValue, rfc3339FromLocalInput } from "../lib/format";
 import { listError, listItemError, normalizeListValues, splitList, type ListInputMode } from "../lib/validation";
+import { SearchSelect, type SearchOption } from "./searchselect";
 
 type FieldFrame = {
   label: string;
@@ -81,6 +82,16 @@ export function SelectField(props: FieldFrame & { value: string; options: string
   );
 }
 
+// A form field with a searchable dropdown, for lists that come from data.
+export function SearchSelectField(props: FieldFrame & { value: string; options: SearchOption[]; onChange: (value: string) => void; placeholder?: string; anyLabel?: string; disabled?: boolean }) {
+  const id = useId();
+  return (
+    <Frame {...props} id={id}>
+      <SearchSelect id={id} variant="field" label={props.label} value={props.value} options={props.options} onChange={props.onChange} placeholder={props.placeholder} anyLabel={props.anyLabel} disabled={props.disabled} searchThreshold={0} />
+    </Frame>
+  );
+}
+
 export function TextAreaField(props: FieldFrame & { value: string; onChange: (value: string) => void; placeholder?: string; rows?: number }) {
   const id = useId();
   return (
@@ -149,6 +160,43 @@ export function RadioCards(props: { label: string; value: string; options: Radio
             {option.text ? <span>{option.text}</span> : null}
           </button>
         ))}
+      </div>
+      {props.help ? <span className="help">{props.help}</span> : null}
+    </fieldset>
+  );
+}
+
+export type CheckOption = { value: string; title: string; text?: string; badges?: unknown; mono?: boolean; disabled?: boolean };
+
+// A group of cards where the user selects zero or more options. Each card is a
+// checkbox for assistive technology.
+export function CheckCards(props: { label: string; values: string[]; options: CheckOption[]; help?: unknown; hideLabel?: boolean; onChange: (values: string[]) => void }) {
+  const toggle = (value: string) => {
+    props.onChange(props.values.includes(value) ? props.values.filter((item) => item !== value) : [...props.values, value]);
+  };
+  return (
+    <fieldset className="field radio-group">
+      <legend className={props.hideLabel ? "sr-only" : undefined}>{props.label}</legend>
+      <div className="radio-cards check-cards">
+        {props.options.map((option) => {
+          const on = props.values.includes(option.value);
+          return (
+            <button
+              key={option.value}
+              type="button"
+              role="checkbox"
+              aria-checked={on}
+              disabled={option.disabled}
+              className={`radio-card check-card${on ? " on" : ""}`}
+              onClick={() => toggle(option.value)}
+            >
+              <span className="tick" aria-hidden="true">{on ? <Check size={12} strokeWidth={3} /> : null}</span>
+              <strong className={option.mono ? "mono" : ""}>{option.title}</strong>
+              {option.text ? <span>{option.text}</span> : null}
+              {option.badges ? <span className="card-badges">{option.badges}</span> : null}
+            </button>
+          );
+        })}
       </div>
       {props.help ? <span className="help">{props.help}</span> : null}
     </fieldset>

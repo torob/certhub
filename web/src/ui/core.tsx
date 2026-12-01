@@ -5,6 +5,7 @@ import { useState } from "react";
 import { copyText } from "../lib/data";
 import { absDate, absTime, daysLeft, label } from "../lib/format";
 import { useApp } from "./context";
+import { SearchSelect, type SearchOption } from "./searchselect";
 
 type Children = { children?: unknown };
 
@@ -252,18 +253,12 @@ export function SearchBox(props: { value: string; placeholder: string; label: st
   );
 }
 
-export function FilterSelect(props: { label: string; value: string; options: string[][]; anyLabel?: string; onChange: (value: string) => void }) {
-  return (
-    <select
-      className={`filter-select${props.value ? " set" : ""}`}
-      aria-label={props.label}
-      value={props.value}
-      onChange={(e: any) => props.onChange(e.target.value)}
-    >
-      <option value="">{props.label}: {props.anyLabel || "Any"}</option>
-      {props.options.map(([value, text]) => <option key={value} value={value}>{props.label}: {text}</option>)}
-    </select>
-  );
+// A list filter: a dropdown with "Any" and a search box for long lists.
+// search: always show the search box. Use it for lists that come from data
+// (applications, issuers). Short fixed lists show it only above 6 options.
+export function FilterSelect(props: { label: string; value: string; options: string[][] | SearchOption[]; anyLabel?: string; search?: boolean; onChange: (value: string) => void }) {
+  const options: SearchOption[] = (props.options as any[]).map((option) => Array.isArray(option) ? { value: option[0], label: option[1] } : option);
+  return <SearchSelect label={props.label} value={props.value} options={options} anyLabel={props.anyLabel || "Any"} searchThreshold={props.search ? 0 : undefined} onChange={props.onChange} />;
 }
 
 /* ---------- Expiry ---------- */

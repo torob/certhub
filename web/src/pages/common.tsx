@@ -139,7 +139,7 @@ export function AuditTable(props: { result: any; toolbar?: unknown; emptyText?: 
       }
     },
     { key: "result", header: "Result", render: (event) => <StatusBadge status={event.result} /> },
-    { key: "source", header: "Source IP", className: "hide-sm mono subtle", render: (event) => event.source_ip || "—" }
+    { key: "source", header: "Source IP", className: "hide-sm mono subtle nowrap", render: (event) => event.source_ip || "—" }
   ];
   return (
     <DataTable
