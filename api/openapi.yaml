@@ -3184,6 +3184,13 @@ paths:
           required: false
           schema:
             $ref: '#/components/schemas/CorrelationID'
+        - name: application_token_id
+          in: query
+          required: false
+          description: Keep only events of an application identity that used this application token.
+          schema:
+            type: string
+            format: uuid
       responses:
         '200':
           description: List of audit events.
@@ -5766,7 +5773,7 @@ components:
     AuditEvent:
       type: object
       additionalProperties: false
-      required: [id, identity_type, action, target_type, result, metadata, created_at, identity_label, target_label]
+      required: [id, identity_type, action, target_type, result, metadata, created_at, identity_label, target_label, application_token_id, application_token_name]
       properties:
         id:
           type: string
@@ -5826,6 +5833,15 @@ components:
           type: string
           nullable: true
           description: Human name of the target, for example an application or issuer name, the first SAN of a certificate, or "<user email> on <application name>" for an application grant. Labels that are user emails are null when the reader is not an admin.
+        application_token_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: The application token that an application identity used (metadata `application_token_id`). null for users, for the system identity, and for application events without a token.
+        application_token_name:
+          type: string
+          nullable: true
+          description: The current name of that application token. null when there is no token or the token row no longer exists. A token rotation keeps the token ID and the name.
     AuditHTTPMetadata:
       type: object
       additionalProperties: false
@@ -6125,6 +6141,8 @@ components:
             created_at: '2026-06-24T12:00:00Z'
             identity_label: user@example.com
             target_label: '*.torob.dev'
+            application_token_id: null
+            application_token_name: null
         pagination:
           limit: 50
           offset: 0

@@ -20,6 +20,7 @@ type Filters = {
   created_at_from: string;
   created_at_to: string;
   application_id: string;
+  application_token_id: string;
   certificate_id: string;
   target_type: string;
   target_id: string;
@@ -29,7 +30,7 @@ type Filters = {
 
 const emptyFilters: Filters = {
   action: "", result: "", identity_type: "", range: "", created_at_from: "", created_at_to: "",
-  application_id: "", certificate_id: "", target_type: "", target_id: "", identity_id: "", correlation_id: ""
+  application_id: "", application_token_id: "", certificate_id: "", target_type: "", target_id: "", identity_id: "", correlation_id: ""
 };
 
 const ranges: Record<string, number> = { "24h": 1, "7d": 7, "30d": 30 };
@@ -59,6 +60,7 @@ export function AuditPage(props: PageProps) {
     created_at_from: from,
     created_at_to: filters.range === "custom" ? filters.created_at_to : "",
     application_id: filters.application_id,
+    application_token_id: filters.application_token_id,
     certificate_id: filters.certificate_id,
     target_type: filters.target_type,
     target_id: filters.target_id.trim(),
@@ -69,23 +71,29 @@ export function AuditPage(props: PageProps) {
   const list = usePagedList<{ audit_events: any[] }>(props.session, admin ? `/v1/audit-events?${query}` : "", [query, refresh]);
   const applications = useAllPages<{ applications: any[] }>(props.session, admin ? "/v1/applications?limit=100" : "", [refresh]);
   const certificates = useAllPages<{ certificates: any[] }>(props.session, admin && more ? "/v1/certificates?limit=100" : "", [refresh, more]);
+  // The tokens of the selected application, for the Token filter.
+  const tokens = useAllPages<{ tokens: any[] }>(props.session, admin && filters.application_id ? `/v1/applications/${encodeURIComponent(filters.application_id)}/tokens?limit=100` : "", [refresh, filters.application_id]);
+  // A token belongs to one application, so a new application clears the token.
+  const setApplication = (value: string) => setFilters((current) => ({ ...current, application_id: value, application_token_id: "" }));
   if (!admin) return <ForbiddenPage title="Audit log" />;
-  const advancedKeys: (keyof Filters)[] = ["application_id", "certificate_id", "target_type", "target_id", "identity_id", "correlation_id"];
+  const advancedKeys: (keyof Filters)[] = ["application_id", "application_token_id", "certificate_id", "target_type", "target_id", "identity_id", "correlation_id"];
   const advancedCount = advancedKeys.filter((key) => filters[key]).length;
   const anyFilter = (Object.keys(filters) as (keyof Filters)[]).some((key) => filters[key]);
   const chips = advancedKeys.filter((key) => filters[key]).map((key) => {
     const value = filters[key];
     const text = key === "application_id" ? appTitle(rowsOf(applications).find((app) => app.id === value)) || value :
+      key === "application_token_id" ? rowsOf(tokens).find((token) => token.id === value)?.name || value :
       key === "certificate_id" ? certificateLabel(rowsOf(certificates).find((cert) => cert.id === value)) :
         key === "target_type" ? label(value) : value;
-    return { key, text: `${label(key.replace(/_id$/, "")) || key}: ${text}` };
+    const name = key === "application_token_id" ? "Token" : label(key.replace(/_id$/, "")) || key;
+    return { key, text: `${name}: ${text}` };
   });
   return (
     <>
       <PageHeader
         title="Audit log"
         sub="Every change, every sign-in, and every private-key read."
-        actions={<RefreshButton loading={loadingAny(list, applications, certificates)} onRefresh={() => setRefresh((v) => v + 1)} />}
+        actions={<RefreshButton loading={loadingAny(list, applications, certificates, tokens)} onRefresh={() => setRefresh((v) => v + 1)} />}
       />
       <AuditTable
         result={list}
@@ -110,7 +118,10 @@ export function AuditPage(props: PageProps) {
             ) : null}
             {more ? (
               <div className="form-fields cols">
-                <SearchSelectField label="Application" value={filters.application_id} onChange={set("application_id")} anyLabel="Any" options={rowsOf(applications).map((app) => ({ value: app.id, label: appTitle(app), detail: app.name }))} />
+                <SearchSelectField label="Application" value={filters.application_id} onChange={setApplication} anyLabel="Any" options={rowsOf(applications).map((app) => ({ value: app.id, label: appTitle(app), detail: app.name }))} />
+                {filters.application_id ? (
+                  <SearchSelectField label="Token" value={filters.application_token_id} onChange={set("application_token_id")} anyLabel={tokens.loading ? "Loading" : "Any"} options={rowsOf(tokens).map((token) => ({ value: token.id, label: token.name, detail: label(token.status) }))} help="Events of clients that used this application token." />
+                ) : null}
                 <SearchSelectField label="Certificate" value={filters.certificate_id} onChange={set("certificate_id")} anyLabel={certificates.loading ? "Loading" : "Any"} options={rowsOf(certificates).map((cert) => ({ value: cert.id, label: certificateLabel(cert) }))} />
                 <SearchSelectField label="Target type" value={filters.target_type} onChange={set("target_type")} anyLabel="Any" options={auditTargetTypeOptions.map(([value, text]) => ({ value, label: text, detail: value }))} />
                 <TextField label="Target ID" mono value={filters.target_id} onChange={set("target_id")} placeholder="UUID" />
@@ -121,7 +132,7 @@ export function AuditPage(props: PageProps) {
             {!more && chips.length ? (
               <div className="chips">
                 {chips.map((chip) => (
-                  <button key={chip.key} type="button" className="chip" title="Remove this filter" onClick={() => set(chip.key)("")}>{chip.text}<X size={12} aria-hidden="true" /></button>
+                  <button key={chip.key} type="button" className="chip" title="Remove this filter" onClick={() => (chip.key === "application_id" ? setApplication("") : set(chip.key)(""))}>{chip.text}<X size={12} aria-hidden="true" /></button>
                 ))}
               </div>
             ) : null}

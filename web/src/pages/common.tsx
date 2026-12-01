@@ -1,6 +1,6 @@
 // Page parts that more than one page uses: access messages, certificate
 // table columns, and the audit event table.
-import { Activity, Bot, Cpu, Lock, User } from "lucide-react";
+import { Activity, Bot, Cpu, KeyRound, Lock, User } from "lucide-react";
 import { absTime, appTitle, certificateTitle, label, parseMetadata, relTime } from "../lib/format";
 import { EmptyState, ExpiryCell, Link, PageHeader, StatusBadge, type Crumb } from "../ui/core";
 import { DataTable, type Column } from "../ui/table";
@@ -135,7 +135,14 @@ export function AuditTable(props: { result: any; toolbar?: unknown; emptyText?: 
       className: "hide-sm",
       render: (event) => {
         const Icon = identityIcons[event.identity_type] || User;
-        return <span className="actor"><Icon size={14} className="muted" aria-hidden="true" />{auditIdentityText(event)}</span>;
+        return (
+          <>
+            <span className="actor"><Icon size={14} className="muted" aria-hidden="true" />{auditIdentityText(event)}</span>
+            {event.application_token_id ? (
+              <div className="cell-secondary actor-token"><KeyRound size={12} aria-hidden="true" />Token {event.application_token_name || "(deleted)"}</div>
+            ) : null}
+          </>
+        );
       }
     },
     { key: "result", header: "Result", render: (event) => <StatusBadge status={event.result} /> },

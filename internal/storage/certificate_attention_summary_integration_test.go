@@ -407,6 +407,34 @@ func TestCertificateAttentionSummaryAndLabelsWithPostgres(t *testing.T) {
 			t.Fatalf("non-admin application identity label = %s", value(got[0]))
 		}
 
+		// An application identity records its token. The list returns the
+		// token ID and name, and the token filter keeps only its events.
+		token, err := appRepo.CreateToken(ctx, applications.CreateTokenParams{ApplicationID: appA.ID, Name: "labels-sync", TokenHash: strings.Repeat("T", 43)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		appendEvent(audit.AppendEventParams{IdentityType: audit.IdentityTypeApplication, IdentityID: &appA.ID, Action: "certificate_created", TargetType: "certificate", TargetID: &okCert.ID, ScopeCertificateID: &okCert.ID,
+			Metadata: metadata(map[string]any{"application_token_id": token.ID})})
+		byToken, err := auditRepo.List(ctx, audit.ListEventsParams{ScopeApplicationID: &appA.ID, ApplicationTokenID: &token.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tokenTotal, err := auditRepo.Count(ctx, audit.ListEventsParams{ScopeApplicationID: &appA.ID, ApplicationTokenID: &token.ID})
+		if err != nil || len(byToken) != 1 || tokenTotal != 1 || byToken[0].Action != "certificate_created" {
+			t.Fatalf("token filter: events=%d total=%d err=%v", len(byToken), tokenTotal, err)
+		}
+		if value(byToken[0].ApplicationTokenID) != token.ID || value(byToken[0].ApplicationTokenName) != "labels-sync" {
+			t.Fatalf("token fields = (%s, %s)", value(byToken[0].ApplicationTokenID), value(byToken[0].ApplicationTokenName))
+		}
+		for _, event := range labelsEvents(t, auditRepo, ctx, appA.ID) {
+			if event.Action == "private_key_read" && (event.ApplicationTokenID != nil || event.ApplicationTokenName != nil) {
+				t.Fatalf("an event without a token has token fields: %#v", event)
+			}
+			if event.IdentityType == audit.IdentityTypeUser && event.ApplicationTokenID != nil {
+				t.Fatalf("a user event has a token: %#v", event)
+			}
+		}
+
 		filtered, err := auditRepo.List(ctx, audit.ListEventsParams{ScopeApplicationID: &appA.ID, Actions: []string{"private_key_read", "application_deleted"}})
 		if err != nil {
 			t.Fatal(err)
@@ -416,4 +444,13 @@ func TestCertificateAttentionSummaryAndLabelsWithPostgres(t *testing.T) {
 			t.Fatalf("action filter: events=%d total=%d err=%v", len(filtered), total, err)
 		}
 	})
+}
+
+func labelsEvents(t *testing.T, repo audit.Repository, ctx context.Context, applicationID string) []audit.Event {
+	t.Helper()
+	events, err := repo.List(ctx, audit.ListEventsParams{ScopeApplicationID: &applicationID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return events
 }

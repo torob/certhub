@@ -48,6 +48,11 @@ type Event struct {
 	// when the name is unknown or hidden from the reader.
 	IdentityLabel *string
 	TargetLabel   *string
+	// ApplicationTokenID and ApplicationTokenName name the application token
+	// of an application identity (metadata application_token_id). List sets
+	// them; they are nil for other identities and for events without a token.
+	ApplicationTokenID   *string
+	ApplicationTokenName *string
 }
 
 type Repository struct {
@@ -80,15 +85,18 @@ type ListEventsParams struct {
 	IdentityType *IdentityType
 	IdentityID   *string
 	// Actions keeps events whose action is one of the values.
-	Actions               []string
-	TargetType            *string
-	TargetID              *string
-	Result                *Result
-	ScopeApplicationID    *string
-	ScopeCertificateID    *string
-	ScopeUserID           *string
-	ScopeDNSProviderID    *string
-	CorrelationID         *string
+	Actions            []string
+	TargetType         *string
+	TargetID           *string
+	Result             *Result
+	ScopeApplicationID *string
+	ScopeCertificateID *string
+	ScopeUserID        *string
+	ScopeDNSProviderID *string
+	CorrelationID      *string
+	// ApplicationTokenID keeps events of an application identity that used
+	// this application token.
+	ApplicationTokenID    *string
 	CreatedAfter          *time.Time
 	CreatedBefore         *time.Time
 	VisibleApplicationIDs []string
@@ -246,6 +254,9 @@ func listWhere(params ListEventsParams) ([]string, []any) {
 	if params.CorrelationID != nil {
 		add("correlation_id = $%d", *params.CorrelationID)
 	}
+	if params.ApplicationTokenID != nil {
+		add("(identity_type = 'application' and metadata->>'application_token_id' = $%d)", *params.ApplicationTokenID)
+	}
 	if params.CreatedAfter != nil {
 		add("created_at >= $%d", *params.CreatedAfter)
 	}
@@ -258,7 +269,8 @@ func listWhere(params ListEventsParams) ([]string, []any) {
 	return where, args
 }
 
-// labelColumnsSQL selects identity_label and target_label of the audit
+// labelColumnsSQL selects identity_label, target_label, and the application
+// token (application_token_id, application_token_name) of the audit
 // event row e. The names come from the current rows of the referenced tables,
 // with the names in the event metadata as a fallback for deleted rows. When
 // includeUsers is false, every label that is a user email is NULL.
@@ -306,7 +318,9 @@ func labelColumnsSQL(includeUsers bool) string {
         when 'user' then ` + userTarget + `
         when 'issuer' then coalesce((select li.name from issuers li where li.id = e.target_id), e.metadata->>'name')
         when 'dns_provider' then coalesce((select lp.name from dns_providers lp where lp.id = coalesce(e.target_id, e.scope_dns_provider_id)), e.metadata->>'name')
-    end as target_label`
+    end as target_label,
+    case when e.identity_type = 'application' then ` + metadataUUID("application_token_id") + `::text end as application_token_id,
+    case when e.identity_type = 'application' then (select lt.name from application_tokens lt where lt.id = ` + metadataUUID("application_token_id") + `) end as application_token_name`
 }
 
 func eventColumnsSQL() string {
@@ -365,13 +379,15 @@ func scanEventWith(row scanner, extra ...any) (Event, error) {
 }
 
 func scanEventWithLabels(row scanner) (Event, error) {
-	var identityLabel, targetLabel sql.NullString
-	event, err := scanEventWith(row, &identityLabel, &targetLabel)
+	var identityLabel, targetLabel, tokenID, tokenName sql.NullString
+	event, err := scanEventWith(row, &identityLabel, &targetLabel, &tokenID, &tokenName)
 	if err != nil {
 		return Event{}, err
 	}
 	event.IdentityLabel = stringPtr(identityLabel)
 	event.TargetLabel = stringPtr(targetLabel)
+	event.ApplicationTokenID = stringPtr(tokenID)
+	event.ApplicationTokenName = stringPtr(tokenName)
 	return event, nil
 }
 
@@ -434,6 +450,7 @@ func validateList(params ListEventsParams) error {
 		"scope_certificate_id":  params.ScopeCertificateID,
 		"scope_user_id":         params.ScopeUserID,
 		"scope_dns_provider_id": params.ScopeDNSProviderID,
+		"application_token_id":  params.ApplicationTokenID,
 	} {
 		if value != nil {
 			if err := storage.ValidateUUID(*value, field); err != nil {

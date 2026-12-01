@@ -27,8 +27,10 @@ import (
 	"github.com/torob/certhub/pkg/certhubclient"
 )
 
-func TestSyncMaterialMatchingETagReturns204WithoutPrivateKeyAudit(t *testing.T) {
-	fixture := newCertificateHTTPFixture(t)
+// newSyncMaterialHandler serves the API with an application token for the
+// fixture application. It returns the handler and the raw token.
+func newSyncMaterialHandler(t *testing.T, fixture certificateHTTPFixture, auditStore *certificateHTTPAuditStore) (http.Handler, string) {
+	t.Helper()
 	rawAppToken := appdomain.ApplicationTokenPrefix + strings.Repeat("A", 43)
 	appStore := &certificateHTTPAppStore{
 		app: fixture.app,
@@ -51,7 +53,6 @@ func TestSyncMaterialMatchingETagReturns204WithoutPrivateKeyAudit(t *testing.T) 
 			Application: fixture.app,
 		},
 	}
-	auditStore := &certificateHTTPAuditStore{}
 	certSvc := certdomain.NewService(certdomain.ServiceConfig{
 		Repository:        fixture.certStore,
 		ApplicationReader: appStore,
@@ -66,6 +67,14 @@ func TestSyncMaterialMatchingETagReturns204WithoutPrivateKeyAudit(t *testing.T) 
 		Config:          testConfig(t, "").ApplicationToken,
 	})
 	handler := New(testConfig(t, ""), WithApplicationAccessServices(appSvc, nil), WithCertificateService(certSvc)).Handler()
+
+	return handler, rawAppToken
+}
+
+func TestSyncMaterialMatchingETagReturns204WithoutPrivateKeyAudit(t *testing.T) {
+	fixture := newCertificateHTTPFixture(t)
+	auditStore := &certificateHTTPAuditStore{}
+	handler, rawAppToken := newSyncMaterialHandler(t, fixture, auditStore)
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/sync/certificates/tls-material", strings.NewReader(`{"domains":["api.example.com"],"key_type":"ecdsa-p256","issuer":"letsencrypt"}`))
 	req.RemoteAddr = "203.0.113.10:1234"
@@ -82,6 +91,32 @@ func TestSyncMaterialMatchingETagReturns204WithoutPrivateKeyAudit(t *testing.T) 
 	}
 	if len(auditStore.events) != 0 {
 		t.Fatalf("unexpected private_key_read audit: %#v", auditStore.events)
+	}
+}
+
+func TestSyncMaterialRecordsTheApplicationTokenInThePrivateKeyAudit(t *testing.T) {
+	fixture := newCertificateHTTPFixture(t)
+	auditStore := &certificateHTTPAuditStore{}
+	handler, rawAppToken := newSyncMaterialHandler(t, fixture, auditStore)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/sync/certificates/tls-material", strings.NewReader(`{"domains":["api.example.com"],"key_type":"ecdsa-p256","issuer":"letsencrypt"}`))
+	req.RemoteAddr = "203.0.113.10:1234"
+	req.Header.Set("Authorization", "Bearer "+rawAppToken)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	if len(auditStore.events) != 1 || auditStore.events[0].Action != "private_key_read" || auditStore.events[0].IdentityType != auditdomain.IdentityTypeApplication {
+		t.Fatalf("audit events = %#v", auditStore.events)
+	}
+	var metadata map[string]any
+	if err := json.Unmarshal(auditStore.events[0].Metadata, &metadata); err != nil {
+		t.Fatal(err)
+	}
+	if metadata["application_token_id"] != "52345678-1234-4234-9234-123456789abc" {
+		t.Fatalf("private_key_read metadata = %v", metadata)
 	}
 }
 

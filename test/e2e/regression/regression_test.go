@@ -45,6 +45,7 @@ type scenario struct {
 	issuerID      string
 	applicationID string
 	appToken      string
+	appTokenID    string
 	pebbleRoots   *x509.CertPool
 
 	certCF    string // Cloudflare zone, ecdsa-p256, apex and wildcard
@@ -97,6 +98,7 @@ func TestE2ERegression(t *testing.T) {
 		{"a failed DNS cleanup job is retried, then cleans the record", s.dnsCleanupRetry},
 		{"allowlist removal stops reads and lifecycle", s.allowlistRemoval},
 		{"vault issuer: create, allowlist, issue, verify, revoke, replace credentials", s.vaultIssuer},
+		{"audit events name the application token, and the token filter finds them", s.tokenAudit},
 		{"web UI in a browser (CERTHUB_E2E_UI=1)", s.webUI},
 		{"audit events, upstream use, and no secret leaks", s.auditAndSecrets},
 	}
@@ -188,6 +190,7 @@ func (s *scenario) application() {
 	}
 	token := s.admin.must(http.MethodPost, "/v1/applications/"+s.applicationID+"/tokens", map[string]any{"name": "e2e-sync"}, http.StatusCreated)
 	s.appToken = str(token.JSON, "token_value")
+	s.appTokenID = str(obj(token.JSON, "token"), "id")
 	if !strings.HasPrefix(s.appToken, "cth_app_v1_") {
 		s.t.Fatalf("token create returned no application token: %s", token.Body)
 	}
@@ -579,6 +582,43 @@ func (s *scenario) webUI() {
 	if len(entries) != 1 || str(entries[0], "issuer_name") != issuerName {
 		s.t.Fatalf("browser-created application allowlist = %s", allowed.Body)
 	}
+}
+
+// tokenAudit checks that each private key read of the application names the
+// token that the client used, and that the application_token_id filter
+// returns only the events of that token.
+func (s *scenario) tokenAudit() {
+	if s.appTokenID == "" {
+		s.t.Fatal("the token create response has no token id")
+	}
+	base := "/v1/audit-events?application_id=" + s.applicationID + "&action=private_key_read&limit=100"
+	all := list(s.admin.must(http.MethodGet, base, nil, http.StatusOK).JSON, "audit_events")
+	appReads := 0
+	for _, event := range all {
+		switch str(event, "identity_type") {
+		case "application":
+			appReads++
+			if str(event, "application_token_id") != s.appTokenID || str(event, "application_token_name") != "e2e-sync" {
+				s.t.Fatalf("application private_key_read event does not name the e2e-sync token: %v", event)
+			}
+		default:
+			if event["application_token_id"] != nil || event["application_token_name"] != nil {
+				s.t.Fatalf("%s private_key_read event has a token: %v", str(event, "identity_type"), event)
+			}
+		}
+	}
+	if appReads == 0 {
+		s.t.Fatal("no private_key_read event of the application")
+	}
+	filtered := list(s.admin.must(http.MethodGet, base+"&application_token_id="+s.appTokenID, nil, http.StatusOK).JSON, "audit_events")
+	if len(filtered) != appReads {
+		s.t.Fatalf("token filter returned %d events, want %d", len(filtered), appReads)
+	}
+	other := list(s.admin.must(http.MethodGet, base+"&application_token_id=00000000-0000-4000-8000-000000000000", nil, http.StatusOK).JSON, "audit_events")
+	if len(other) != 0 {
+		s.t.Fatalf("an unknown token matched %d events", len(other))
+	}
+	s.admin.expectError(http.MethodGet, "/v1/audit-events?application_token_id=not-a-uuid", nil, http.StatusBadRequest, "invalid_request")
 }
 
 func (s *scenario) auditAndSecrets() {

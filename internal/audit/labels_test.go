@@ -91,3 +91,37 @@ func TestListEventsSetsUserLabelsOnlyForAdminsAndDedupesActions(t *testing.T) {
 		t.Fatal("a non-admin reader got user email labels")
 	}
 }
+
+func TestListAuditQuerySelectsTheApplicationTokenAndFiltersByIt(t *testing.T) {
+	tokenID := "62345678-1234-4234-9234-123456789abc"
+	db := &fakeDB{rows: fakeRows{}}
+	if _, err := NewRepository(db).List(context.Background(), ListEventsParams{ApplicationTokenID: &tokenID}); err != nil {
+		t.Fatal(err)
+	}
+	for _, required := range []string{
+		"(identity_type = 'application' and metadata->>'application_token_id' = $1)",
+		"as application_token_id",
+		"(select lt.name from application_tokens lt where lt.id = (case when e.metadata->>'application_token_id' ~",
+		"as application_token_name",
+	} {
+		if !strings.Contains(db.query, required) {
+			t.Fatalf("list query is missing %q: %s", required, db.query)
+		}
+	}
+	if db.args[0] != tokenID {
+		t.Fatalf("token arg = %#v", db.args[0])
+	}
+
+	count := &fakeDB{row: fakeRow{values: nil}}
+	_, _ = NewRepository(count).Count(context.Background(), ListEventsParams{ApplicationTokenID: &tokenID})
+	if !strings.Contains(count.query, "metadata->>'application_token_id' = $1") || strings.Contains(count.query, "application_token_name") {
+		t.Fatalf("count query = %s", count.query)
+	}
+}
+
+func TestListAuditRejectsAnInvalidApplicationTokenID(t *testing.T) {
+	bad := "not-a-uuid"
+	if _, err := NewRepository(&fakeDB{rows: fakeRows{}}).List(context.Background(), ListEventsParams{ApplicationTokenID: &bad}); err == nil {
+		t.Fatal("an invalid application_token_id was accepted")
+	}
+}

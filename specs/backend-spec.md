@@ -3324,6 +3324,7 @@ Description and notes:
   - `target_label`: `application` → Application name; `application_token` → token name; `application_access` → `<user email> on <Application name>`; `application_issuer` → `<issuer name> on <Application name>`; `domain_scope` → scope value; `certificate` and `certificate_version` → first SAN of the Certificate (also for soft-deleted Certificates); `user` → User email; `issuer` → issuer name; `dns_provider` → provider name; other target types → `null`.
   - For readers that are not global admins, every label that is a User email (a `user` identity, a `user` target, and `application_access`) is `null`.
   - Labels never contain secrets.
+- Events of an `application` identity record the application token that authenticated the request in `metadata.application_token_id`: `certificate_created` and the `*_started` events of the sync endpoint, and `private_key_read` of the sync material endpoints. Each event includes `application_token_id` and `application_token_name` (nullable strings): the token ID from the metadata and the current token name. Both are `null` for `user` and `system` identities and for application events without a token. A token rotation keeps the token ID, so the events before and after a rotation name the same token. Token names are not secret; readers who can see the event can see the name.
 - The same rules apply to `GET /v1/certificates/{certificate_id}/events`.
 
 ```http
@@ -3331,7 +3332,7 @@ GET /v1/audit-events
 Authorization: Bearer <user-access-token>
 ```
 
-Query params: Optional pagination plus filters for time range (`created_at_from`, `created_at_to`), identity, action, target, result, certificate, Application, and HTTP correlation ID. Repeat `action` to match one of up to 60 actions, for example `action=certificate_revoked&action=private_key_read`.
+Query params: Optional pagination plus filters for time range (`created_at_from`, `created_at_to`), identity, action, target, result, certificate, Application, and HTTP correlation ID. Repeat `action` to match one of up to 60 actions, for example `action=certificate_revoked&action=private_key_read`. `application_token_id` keeps only events of an application identity that used that token.
 
 Request body: None.
 

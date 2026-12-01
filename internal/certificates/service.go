@@ -1357,15 +1357,21 @@ func (s *Service) decryptPrivateKey(version CertificateVersion) (string, error) 
 	return string(plaintext), nil
 }
 
-func (s *Service) AuditPrivateKeyRead(ctx context.Context, identityType auditdomain.IdentityType, identityID string, cert Certificate, version CertificateVersion, auditCtx AuditContext) error {
+// AuditPrivateKeyRead records a private_key_read event. tokenID is the
+// application token of an application identity; it is empty for users.
+func (s *Service) AuditPrivateKeyRead(ctx context.Context, identityType auditdomain.IdentityType, identityID, tokenID string, cert Certificate, version CertificateVersion, auditCtx AuditContext) error {
 	if s.audit == nil {
 		return nil
 	}
-	metadata, _ := json.Marshal(map[string]any{
+	fields := map[string]any{
 		"certificate_version_id": version.ID,
 		"version":                version.Version,
 		"material_etag":          deref(version.MaterialETag),
-	})
+	}
+	if tokenID != "" {
+		fields["application_token_id"] = tokenID
+	}
+	metadata, _ := json.Marshal(fields)
 	_, err := s.audit.Append(ctx, auditdomain.AppendEventParams{
 		IdentityType:       identityType,
 		IdentityID:         &identityID,

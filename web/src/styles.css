@@ -816,3 +816,4 @@ pre.code { margin: 6px 0 0; padding: 10px 12px; border-radius: var(--radius-sm);
 .search-popover-empty { padding: 14px 10px; color: var(--text-3); font-size: 13px; text-align: center; }
 .toolbar .search-select { flex: 0 1 auto; }
 .inline-form .search-select.field { min-width: 200px; }
+.actor-token { display: flex; align-items: center; gap: 4px; margin-left: 20px; }

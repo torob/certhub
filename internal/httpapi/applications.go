@@ -99,6 +99,9 @@ type apiAuditEvent struct {
 	CreatedAt          time.Time       `json:"created_at"`
 	IdentityLabel      *string         `json:"identity_label"`
 	TargetLabel        *string         `json:"target_label"`
+	// The application token of an application identity, or null.
+	ApplicationTokenID   *string `json:"application_token_id"`
+	ApplicationTokenName *string `json:"application_token_name"`
 }
 
 func isApplicationEndpoint(p string) bool {
@@ -624,6 +627,7 @@ func parseAuditEventsParams(r *http.Request) (auditdomain.ListEventsParams, erro
 	params.ScopeCertificateID = optionalQueryString(query.Get("certificate_id"))
 	params.ScopeApplicationID = optionalQueryString(query.Get("application_id"))
 	params.CorrelationID = optionalQueryString(query.Get("correlation_id"))
+	params.ApplicationTokenID = optionalQueryString(query.Get("application_token_id"))
 	if raw := query.Get("result"); raw != "" {
 		v := auditdomain.Result(raw)
 		params.Result = &v
@@ -861,23 +865,25 @@ func serializeAuditEvent(event auditdomain.Event) apiAuditEvent {
 		metadata = json.RawMessage(`{}`)
 	}
 	return apiAuditEvent{
-		ID:                 event.ID,
-		IdentityType:       string(event.IdentityType),
-		IdentityID:         event.IdentityID,
-		Action:             event.Action,
-		TargetType:         event.TargetType,
-		TargetID:           event.TargetID,
-		ScopeApplicationID: event.ScopeApplicationID,
-		ScopeCertificateID: event.ScopeCertificateID,
-		ScopeUserID:        event.ScopeUserID,
-		ScopeDNSProviderID: event.ScopeDNSProviderID,
-		Result:             string(event.Result),
-		CorrelationID:      event.CorrelationID,
-		SourceIP:           event.SourceIP,
-		Metadata:           metadata,
-		CreatedAt:          event.CreatedAt,
-		IdentityLabel:      event.IdentityLabel,
-		TargetLabel:        event.TargetLabel,
+		ID:                   event.ID,
+		IdentityType:         string(event.IdentityType),
+		IdentityID:           event.IdentityID,
+		Action:               event.Action,
+		TargetType:           event.TargetType,
+		TargetID:             event.TargetID,
+		ScopeApplicationID:   event.ScopeApplicationID,
+		ScopeCertificateID:   event.ScopeCertificateID,
+		ScopeUserID:          event.ScopeUserID,
+		ScopeDNSProviderID:   event.ScopeDNSProviderID,
+		Result:               string(event.Result),
+		CorrelationID:        event.CorrelationID,
+		SourceIP:             event.SourceIP,
+		Metadata:             metadata,
+		CreatedAt:            event.CreatedAt,
+		IdentityLabel:        event.IdentityLabel,
+		TargetLabel:          event.TargetLabel,
+		ApplicationTokenID:   event.ApplicationTokenID,
+		ApplicationTokenName: event.ApplicationTokenName,
 	}
 }
 

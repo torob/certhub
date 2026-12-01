@@ -2312,6 +2312,13 @@ export interface components {
             identity_label: string | null;
             /** @description Human name of the target, for example an application or issuer name, the first SAN of a certificate, or "<user email> on <application name>" for an application grant. Labels that are user emails are null when the reader is not an admin. */
             target_label: string | null;
+            /**
+             * Format: uuid
+             * @description The application token that an application identity used (metadata `application_token_id`). null for users, for the system identity, and for application events without a token.
+             */
+            application_token_id: string | null;
+            /** @description The current name of that application token. null when there is no token or the token row no longer exists. A token rotation keeps the token ID and the name. */
+            application_token_name: string | null;
         };
         AuditHTTPMetadata: {
             method?: string;
@@ -5091,6 +5098,8 @@ export interface operations {
                 certificate_id?: string;
                 application_id?: string;
                 correlation_id?: components["schemas"]["CorrelationID"];
+                /** @description Keep only events of an application identity that used this application token. */
+                application_token_id?: string;
             };
             header?: {
                 /** @description Optional caller-provided correlation ID. Invalid values are ignored and replaced by the server. */

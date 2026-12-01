@@ -378,6 +378,34 @@ await step("application tokens tab renders", async () => {
   await expect(row("e2e-sync")).toBeVisible();
 });
 
+await step("audit events filter by the application token", async () => {
+  // The application Audit events tab has a Token filter for managers.
+  await page.getByRole("tab", { name: /^Audit events/ }).click();
+  await page.getByRole("button", { name: /^Token: Any/ }).click();
+  await page.getByRole("option", { name: /^e2e-sync/ }).click();
+  await expect(page.getByRole("button", { name: /^Token: e2e-sync/ })).toBeVisible();
+  // The actor cell names the token that the client used.
+  await expect(page.locator("tbody tr").first()).toContainText("Token e2e-sync", { timeout: 15000 });
+  await expect(page.locator("tbody tr").filter({ hasNotText: "Token e2e-sync" })).toHaveCount(0, { timeout: 15000 });
+  // The audit log shows the Token filter after an application is selected.
+  await page.goto("/audit");
+  await page.getByRole("button", { name: /More filters/ }).click();
+  await expect(page.getByRole("button", { name: /^Token:/ })).toHaveCount(0);
+  await page.getByRole("button", { name: /^Application: Any/ }).click();
+  await page.getByRole("option", { name: /^E2E Application/ }).click();
+  await page.getByRole("button", { name: /^Token: Any/ }).click();
+  await page.getByRole("option", { name: /^e2e-sync/ }).click();
+  await expect(page.getByRole("button", { name: /^Token: e2e-sync/ })).toBeVisible();
+  // The page shows the filter chips when the "More filters" panel is closed.
+  await page.getByRole("button", { name: /More filters/ }).click();
+  await expect(page.locator("button.chip", { hasText: "Token: e2e-sync" })).toBeVisible();
+  await expect(page.locator("tbody tr").first()).toContainText("Token e2e-sync", { timeout: 15000 });
+  await expect(page.locator("tbody tr").filter({ hasNotText: "Token e2e-sync" })).toHaveCount(0, { timeout: 15000 });
+  // A token belongs to one application: removing the application clears the token.
+  await page.locator("button.chip", { hasText: /^Application:/ }).click();
+  await expect(page.locator("button.chip", { hasText: "Token: e2e-sync" })).toHaveCount(0);
+});
+
 await step("users list renders", async () => {
   await page.goto("/users");
   await expect(row(env("CERTHUB_UI_EMAIL"))).toBeVisible();

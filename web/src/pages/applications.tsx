@@ -615,8 +615,25 @@ function IssuersTab(props: TabProps) {
 }
 
 function AuditTab(props: TabProps) {
-  const events = usePagedList<{ audit_events: any[] }>(props.session, `/v1/audit-events?application_id=${encodeURIComponent(props.app.id)}&limit=50`, [props.app.id, props.refresh]);
-  return <AuditTable result={events} emptyText="No audit events for this application" />;
+  const [tokenID, setTokenID] = useState("");
+  // Only managers and admins can list the tokens of the application.
+  const tokens = useAllPages<{ tokens: any[] }>(props.session, props.canManage ? `${props.base}/tokens?limit=100` : "", [props.app.id, props.refresh, props.canManage]);
+  const query = queryString({ application_id: props.app.id, application_token_id: tokenID, limit: "50" });
+  const events = usePagedList<{ audit_events: any[] }>(props.session, `/v1/audit-events?${query}`, [props.app.id, props.refresh, query]);
+  return (
+    <AuditTable
+      result={events}
+      emptyText={tokenID ? "No audit events for this token" : "No audit events for this application"}
+      toolbar={props.canManage ? (
+        <>
+          <span className="toolbar-title">Audit events</span>
+          <span className="toolbar-note hide-sm">Pick a token to see what one client did.</span>
+          <span className="spacer" />
+          <FilterSelect label="Token" search value={tokenID} onChange={setTokenID} options={rowsOf(tokens).map((token) => ({ value: token.id, label: token.name, detail: label(token.status) }))} />
+        </>
+      ) : undefined}
+    />
+  );
 }
 
 function ApplicationDeleteDialog(props: PageProps & { app: any; onClose: () => void }) {

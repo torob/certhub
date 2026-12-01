@@ -568,7 +568,7 @@ The navigation calls this view "Audit log".
 Audit event list:
 
 - Timestamp.
-- Identity: `identity_label` from the backend, or the identity type when the label is null.
+- Identity: `identity_label` from the backend, or the identity type when the label is null. For an Application identity that used an Application token, a second line shows "Token" and `application_token_name`, or "(deleted)" when the token row no longer exists.
 - Identity type.
 - Action, as a human label.
 - Target: `target_label` from the backend, or the target type when the label is null.
@@ -584,7 +584,9 @@ Filters:
 - Action: one action, or an action group. A group sends one `action` parameter for each of its actions (`web/src/audit-actions.ts`).
 - Actor (identity) type.
 - Time: last 24 hours, 7 days, 30 days, or a custom range (`created_at_from`, `created_at_to`).
-- More filters: Application, certificate, target type, target ID, actor ID, and correlation ID.
+- More filters: Application, certificate, target type, target ID, actor ID, and correlation ID. After an Application is selected, a Token filter lists the tokens of that Application and sends `application_token_id`. A change of the Application clears the token.
+
+The Application detail "Audit events" tab has a Token filter for managers and global admins. It lists the Application tokens and sends `application_token_id` with `application_id`, so the User can see what one client did, for example which token read a private key.
 
 List filters must use typed controls where values are known, show active filter chips, and keep advanced filters in a compact expandable area rather than a generic raw field form.
 

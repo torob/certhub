@@ -216,7 +216,7 @@ func (s *Server) handleSyncMaterial(w http.ResponseWriter, r *http.Request, reqc
 		w.WriteHeader(http.StatusNoContent)
 		return http.StatusNoContent, ""
 	}
-	if err := s.certs.AuditPrivateKeyRead(r.Context(), auditdomain.IdentityTypeApplication, current.Application.ID, result.Certificate, result.Version, auditCtx); err != nil {
+	if err := s.certs.AuditPrivateKeyRead(r.Context(), auditdomain.IdentityTypeApplication, current.Application.ID, current.Token.ID, result.Certificate, result.Version, auditCtx); err != nil {
 		return writeCertificateError(w, err)
 	}
 	return writeMaterialResponse(w, result.Material, archive)
@@ -424,7 +424,7 @@ func (s *Server) handleIDArchive(w http.ResponseWriter, r *http.Request, reqctx 
 		w.WriteHeader(http.StatusNotModified)
 		return http.StatusNotModified, ""
 	}
-	if err := s.certs.AuditPrivateKeyRead(r.Context(), auditdomain.IdentityTypeUser, actor.ID, result.Certificate, result.Version, auditCtx); err != nil {
+	if err := s.certs.AuditPrivateKeyRead(r.Context(), auditdomain.IdentityTypeUser, actor.ID, "", result.Certificate, result.Version, auditCtx); err != nil {
 		return writeCertificateError(w, err)
 	}
 	return writeMaterialResponse(w, result.Material, true)
@@ -455,7 +455,7 @@ func (s *Server) handleIDVersionArchive(w http.ResponseWriter, r *http.Request, 
 		w.WriteHeader(http.StatusNotModified)
 		return http.StatusNotModified, ""
 	}
-	if err := s.certs.AuditPrivateKeyRead(r.Context(), auditdomain.IdentityTypeUser, actor.ID, result.Certificate, result.Version, auditCtx); err != nil {
+	if err := s.certs.AuditPrivateKeyRead(r.Context(), auditdomain.IdentityTypeUser, actor.ID, "", result.Certificate, result.Version, auditCtx); err != nil {
 		return writeCertificateError(w, err)
 	}
 	return writeMaterialResponse(w, result.Material, true)

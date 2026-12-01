@@ -66,3 +66,32 @@ func TestParseAuditEventsParamsRepeatedActions(t *testing.T) {
 		t.Fatal("an empty action was accepted")
 	}
 }
+
+func TestSerializedAuditEventHasTheApplicationToken(t *testing.T) {
+	tokenID := "62345678-1234-4234-9234-123456789abc"
+	tokenName := "k8s-operator"
+	appID := "72345678-1234-4234-9234-123456789abc"
+	withToken := marshalString(t, serializeAuditEvent(auditdomain.Event{ID: "52345678-1234-4234-9234-123456789abc", IdentityType: auditdomain.IdentityTypeApplication, IdentityID: &appID, ApplicationTokenID: &tokenID, ApplicationTokenName: &tokenName, CreatedAt: time.Now()}))
+	for _, required := range []string{`"application_token_id":"` + tokenID + `"`, `"application_token_name":"k8s-operator"`} {
+		if !strings.Contains(withToken, required) {
+			t.Fatalf("audit event JSON is missing %s: %s", required, withToken)
+		}
+	}
+	// The fields are always present; they are null without a token.
+	system := marshalString(t, serializeAuditEvent(auditdomain.Event{ID: "52345678-1234-4234-9234-123456789abc", IdentityType: auditdomain.IdentityTypeSystem, CreatedAt: time.Now()}))
+	for _, required := range []string{`"application_token_id":null`, `"application_token_name":null`} {
+		if !strings.Contains(system, required) {
+			t.Fatalf("audit event JSON is missing %s: %s", required, system)
+		}
+	}
+}
+
+func TestParseAuditEventsParamsApplicationToken(t *testing.T) {
+	params, err := parseAuditEventsParams(httptest.NewRequest(http.MethodGet, "/v1/audit-events?application_token_id=62345678-1234-4234-9234-123456789abc", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if params.ApplicationTokenID == nil || *params.ApplicationTokenID != "62345678-1234-4234-9234-123456789abc" {
+		t.Fatalf("application_token_id = %v", params.ApplicationTokenID)
+	}
+}
