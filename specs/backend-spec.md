@@ -121,6 +121,7 @@ Configuration keys:
 | `outbound_http.dns_providers.cloudflare.proxy` | No | machine_name or empty string | Empty | Named proxy used for Cloudflare DNS API requests. Empty means direct. |
 | `outbound_http.dns_providers.arvancloud.proxy` | No | machine_name or empty string | Empty | Named proxy used for ArvanCloud DNS API requests. Empty means direct. |
 | `outbound_http.oidc.proxy` | No | machine_name or empty string | Empty | Named proxy used for OIDC discovery, authorization metadata, token exchange, and userinfo requests. Empty means direct. |
+| `outbound_http.vault.proxy` | No | machine_name or empty string | Empty | Named proxy used for HashiCorp Vault PKI requests of `vault` issuers (AppRole login, sign, revoke, token revoke-self). Empty means direct. |
 | `outbound_http.retry.max_attempts` | No | integer 1-10 | `5` | Total attempts for replay-safe outbound network operations; `1` disables retries. |
 | `outbound_http.retry.initial_backoff_seconds` | No | positive integer | `1` | Initial retry backoff before jitter. |
 | `outbound_http.retry.max_backoff_seconds` | No | positive integer | `8` | Maximum generated retry backoff; must not be lower than the initial backoff. |
@@ -384,6 +385,7 @@ Sensitive database values include:
 - Certificate private keys.
 - ACME account private keys.
 - DNS provider credentials.
+- Vault issuer AppRole credentials (`issuers.vault_auth_encrypted`: `role_id` and `secret_id` together, AAD `v1:table=issuers:column=vault_auth_encrypted:row_id=<issuer_id>`).
 - TOTP secrets and pending TOTP secrets for password 2FA.
 - OIDC PKCE code verifiers.
 
@@ -438,6 +440,7 @@ Scope:
 - ArvanCloud DNS API requests use `outbound_http.dns_providers.arvancloud.proxy`.
 - DNS propagation checks may use `dns.propagation_resolvers.<provider_type>.proxy` when the resolver type is `doh` or `dot`.
 - OIDC discovery, metadata, token exchange, and userinfo requests use `outbound_http.oidc.proxy`.
+- Vault PKI requests of `vault` issuers use `outbound_http.vault.proxy`.
 - Database connections, inbound HTTP serving, local filesystem reads/writes, and CLI/operator client traffic do not use these outbound HTTP proxy settings.
 - Direct database management commands use these outbound HTTP proxy settings only when they call configured upstreams, such as DNS provider zone refresh; their direct PostgreSQL connection never uses an HTTP proxy.
 
@@ -842,6 +845,19 @@ Rules:
 - If multiple scopes match a SAN, any one active scope is sufficient.
 - Scope values whose non-wildcard suffix is a public suffix must be rejected, such as `com`, `*.com`, `co.uk`, and `*.co.uk`.
 - Deleting a domain scope affects future Application-token create, reuse, criteria-based material retrieval, renewal, and key rotation checks for names no longer covered by remaining scopes. It does not revoke already issued CA certificates by itself.
+
+### Application Issuer Allowlist
+
+Each Application has an issuer allowlist (`application_issuers`). An Application can use an issuer only when the issuer is on its allowlist. This keeps a private CA, such as a `vault` issuer, away from Applications that must not use it.
+
+Rules:
+
+- The check applies to every issuer, also when the request omits `issuer` and Certhub selects the active default issuer.
+- Certhub checks the allowlist at the same places as the domain scope check: certificate create and reuse, criteria-based material and metadata retrieval, manual renew, rotate-key, and reissue, and automatic renewal. A refused request fails with `403 issuer_not_authorized`; automatic renewal skips the Certificate.
+- The reserved `certhub_server` Application is exempt. Its issuer comes from `self_certificate.issuer` in the server config.
+- Only a global admin can add or remove allowlist entries. An admin or an Application manager can read the list.
+- Removing an entry does not revoke already issued CA certificates by itself.
+- Migration `00009` adds an entry for each issuer that an existing Application's certificates use, and for the active default issuer, so existing Applications keep working.
 
 ### Certificate
 
@@ -1996,7 +2012,7 @@ Description and notes:
   - Else, the parent status becomes `revoked`. Certhub sets parent `revocation_reason` and `revoked_by_user_id` from the request and `revoked_at` to the current time (an already revoked parent keeps its original values), and clears parent `failure_code` and `failure_message`. Current material endpoints then return `409 certificate_no_active_version`, and a User must use `POST /v1/certificates/{certificate_id}/reissue`, which clears the parent revocation metadata.
 - Attempts ACME revocation for the selected version when applicable.
 - If ACME revocation fails after local revocation is accepted, local version status remains `revoked`; Certhub records failure metadata and audit events and allows retry.
-- Repeating this endpoint for an already locally revoked version retries ACME revocation when `acme_revocation_status=failed` or `pending`.
+- Repeating this endpoint for an already locally revoked version retries ACME revocation when `issuer_revocation_status=failed` or `pending`.
 - Repeating this endpoint is idempotent success when required ACME revocation has already succeeded or is marked `not_required`.
 - Revocation does not delete Certificate metadata, CertificateVersion metadata, material, or audit events.
 - If the Certificate belongs to the reserved `certhub_server` Application, this endpoint must return `409 system_managed_resource`. Operators change or disable the desired serving certificate through process configuration.
@@ -2474,7 +2490,7 @@ Description and notes:
 - The operation locks the Application and all of its Certificates in one transaction.
 - Busy validation runs before active-material validation. Pending/running issuance jobs, issuing versions, or DNS challenges not marked `cleaned` return `409 application_busy` with aggregate blocker counts.
 - Any Certificate with currently usable material returns `409 application_has_active_certificates` with the blocking Certificate count. Usable material is a non-revoked `valid` version whose validity window includes the current time and whose certificate, chain, fullchain, encrypted private key, and ETag are present, provided the parent Certificate is not failed or deleted. Certificate lifecycle enablement does not change this check.
-- Success cascades through domain scopes, tokens, User grants, Certificates, versions, jobs, DNS challenges, and certificate events. Immutable audit history and its historical identifiers remain unchanged.
+- Success cascades through domain scopes, issuer allowlist entries, tokens, User grants, Certificates, versions, jobs, DNS challenges, and certificate events. Immutable audit history and its historical identifiers remain unchanged.
 - The `application_deleted` audit event is inserted in the deletion transaction with safe Application identity and deletion counts; audit failure rolls back the deletion.
 
 ```http
@@ -2708,6 +2724,32 @@ Expected responses:
 - `404 Not Found`: Application or scope does not exist or is not visible.
 - `409 Conflict`: Application is system-managed.
 
+#### GET /v1/applications/{application_id}/issuers
+
+Summary: List the issuer allowlist of an Application.
+
+- Requires Application `manager` grant or global `admin`.
+- Each entry has `application_id`, `issuer_id`, `issuer_name`, `issuer_type`, `issuer_status`, `created_at`, and `created_by_user_id`.
+- Expected responses: `200 OK` with `issuers` and `pagination`; `401`; `403`; `404` when the Application is not visible.
+
+#### POST /v1/applications/{application_id}/issuers
+
+Summary: Add an issuer to the issuer allowlist of an Application.
+
+- Requires a global `admin`.
+- Request body: `{"issuer_id": "<uuid>"}`.
+- Writes an `application_issuer_added` audit event (target type `application_issuer`, target ID the issuer ID).
+- For the reserved `certhub_server` Application, returns `409 system_managed_resource`.
+- Expected responses: `201 Created` with `issuer`; `400`; `401`; `403`; `404` when the Application or the issuer does not exist; `409` when the issuer is already on the list.
+
+#### DELETE /v1/applications/{application_id}/issuers/{issuer_id}
+
+Summary: Remove an issuer from the issuer allowlist of an Application.
+
+- Requires a global `admin`.
+- Writes an `application_issuer_removed` audit event.
+- Expected responses: `204 No Content`; `401`; `403`; `404` when the entry does not exist; `409 system_managed_resource` for `certhub_server`.
+
 #### GET /v1/applications/{application_id}/users
 
 Summary: List User grants on an Application.
@@ -2827,14 +2869,35 @@ Expected responses:
 
 #### POST /v1/issuers
 
-Summary: Create an ACME issuer and let Certhub create or reuse its ACME account.
+Summary: Create an ACME issuer or a Vault PKI issuer.
 
 Description and notes:
 
 - Admin-only in v1.
-- Certhub registers or reuses the ACME account with the CA.
-- An issuer cannot be active unless a usable active ACME account exists.
-- `renewal_window_seconds` may be omitted; Certhub stores default `2592000`.
+- `type=acme`: Certhub registers or reuses the ACME account with the CA. An ACME issuer cannot be active unless a usable active ACME account exists. `renewal_window_seconds` may be omitted; Certhub stores default `2592000`.
+- `type=vault`: the issuer signs leaves through the HashiCorp Vault PKI API. The request has a `vault` object with `address` (https URL), `mount`, `role`, and `auth` (`mount`, default `approle`; `role_id`; `secret_id`). `mount`, `role`, and `auth.mount` are single Vault path segments (`^[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,126}[A-Za-z0-9_])?$`).
+  - Certhub tests an AppRole login with the given values, then revokes the token, before it stores the issuer. Vault refusing the login returns `400 invalid_request`; an unreachable or failing Vault returns `503 issuer_unavailable`.
+  - `role_id` and `secret_id` are write-only. Certhub stores them together in one encrypted envelope and never returns them; responses return `vault.auth.updated_at`.
+  - `renewal_window_seconds` is required (no default); set it to about half of the Vault role ttl.
+  - `default=true`, `directory_url`, and `contact_email` are refused. A vault issuer is never the default issuer.
+  - Default `status` is `active`.
+
+Vault request body:
+
+```json
+{
+  "name": "torob_pki_trob_ir",
+  "type": "vault",
+  "status": "active",
+  "renewal_window_seconds": 1296000,
+  "vault": {
+    "address": "https://vault-pki.torob.ir:8443",
+    "mount": "torob-intermediates",
+    "role": "leaf-trob-ir",
+    "auth": { "mount": "approle", "role_id": "<role_id>", "secret_id": "<secret_id>" }
+  }
+}
+```
 
 ```http
 POST /v1/issuers
@@ -2899,9 +2962,10 @@ Summary: Update mutable issuer operational fields or disable an issuer.
 Description and notes:
 
 - Admin-only in v1.
-- Mutable fields are `default`, `status`, `renewal_window_seconds`, and `contact_email`.
-- Immutable fields are `name`, `type`, and `directory_url`; changing them requires creating a new issuer.
-- Setting `status=active` requires a usable active ACME account.
+- Mutable fields are `default`, `status`, `renewal_window_seconds`, and `contact_email` for ACME issuers, and `status`, `renewal_window_seconds`, `vault.address`, `vault.auth.mount`, and `vault.auth.role_id` with `vault.auth.secret_id` for vault issuers.
+- Immutable fields are `name`, `type`, `directory_url`, `vault.mount`, and `vault.role`; changing them requires creating a new issuer.
+- Vault issuers refuse `default=true` and `contact_email`. `vault.auth.role_id` and `vault.auth.secret_id` must be replaced together; the replacement writes an `issuer_credentials_replaced` audit event without the credentials. A change of `vault.address`, `vault.auth.mount`, or the credentials is tested with an AppRole login before it is stored.
+- Setting `status=active` on an ACME issuer requires a usable active ACME account.
 - Setting `default=true` must preserve the constraint that at most one active issuer is default.
 - Disabling an issuer prevents new issuance and renewal selection for that issuer but does not delete historical Certificates, CertificateVersions, ACME accounts, or audit events.
 - Criteria-based material lookups that name a disabled issuer continue to return existing valid material of its Certificates until that material expires. Lookups that omit `issuer` need an active default issuer.
@@ -3630,6 +3694,21 @@ Constraints:
 - Null `expires_at` is allowed, intentionally bypasses `application_tokens.max_ttl_seconds`, and means the token is non-expiring until revoked or the Application is disabled.
 - Tokens must not be created for Applications with `system_kind=certhub_server`.
 
+### `application_issuers`
+
+Issuer allowlist of each Application (see "Application Issuer Allowlist").
+
+| Field | Type | Constraints | Description |
+| --- | --- | --- | --- |
+| `application_id` | UUID | Required, FK `applications` on delete cascade | Application. |
+| `issuer_id` | UUID | Required, FK `issuers` | Allowed issuer. |
+| `created_at` | timestamptz | Required | Creation time. |
+| `created_by_user_id` | UUID | Nullable, FK `users` | Admin who added the entry; null for migration backfill rows. |
+
+Constraints:
+
+- Primary key `(application_id, issuer_id)`; index on `issuer_id`.
+
 ### `application_user_grants`
 
 Explicit User access to Applications.
@@ -3716,11 +3795,11 @@ Issued certificate material for a logical Certificate.
 | `revocation_reason` | enum | Nullable, one of `key_compromise`, `superseded`, `cessation_of_operation`, `unspecified` | Local revocation reason for this version. Required when a version is revoked by user action. |
 | `revoked_at` | timestamptz | Nullable | Local version revocation time. |
 | `revoked_by_user_id` | UUID | Nullable, foreign key to `users.id` | User that requested version revocation when available. |
-| `acme_revocation_status` | enum | Nullable, one of `pending`, `succeeded`, `failed`, `not_required` | Remote ACME revocation state for locally revoked versions. Null means revocation has not been requested. |
-| `acme_revocation_attempts` | integer | Required, default `0`, non-negative | Number of ACME revocation attempts for this version. |
-| `acme_revoked_at` | timestamptz | Nullable | Time ACME revocation succeeded. |
-| `acme_revocation_failure_code` | string | Nullable | Stable sanitized failure code from the latest ACME revocation attempt. |
-| `acme_revocation_failure_message` | string | Nullable, max length 2048, no control characters | Sanitized human-readable failure details from latest ACME revocation attempt. Must not contain secrets or unsanitized provider responses. |
+| `issuer_revocation_status` | enum | Nullable, one of `pending`, `succeeded`, `failed`, `not_required` | Remote ACME revocation state for locally revoked versions. Null means revocation has not been requested. |
+| `issuer_revocation_attempts` | integer | Required, default `0`, non-negative | Number of ACME revocation attempts for this version. |
+| `issuer_revoked_at` | timestamptz | Nullable | Time ACME revocation succeeded. |
+| `issuer_revocation_failure_code` | string | Nullable | Stable sanitized failure code from the latest ACME revocation attempt. |
+| `issuer_revocation_failure_message` | string | Nullable, max length 2048, no control characters | Sanitized human-readable failure details from latest ACME revocation attempt. Must not contain secrets or unsanitized provider responses. |
 | `created_at` | timestamptz | Required | Version row creation time; used to detect stuck issuing work. |
 | `updated_at` | timestamptz | Required | Last version metadata update. |
 | `started_at` | timestamptz | Required when `status=issuing` | Time issuance, renewal, reissue, or key rotation work started. |
@@ -3743,8 +3822,8 @@ Constraints:
 - `material_etag` must be generated when material is stored and must not be provided or updated by clients.
 - `material_etag` must match the format and HMAC rules in `Conditional Material Retrieval`.
 - `material_etag` must change whenever any returned material field changes.
-- When a version is locally revoked and ACME revocation is required, `acme_revocation_status` must be `pending`, `succeeded`, or `failed`.
-- Repeating `POST /v1/certificates/{certificate_id}/versions/{certificate_version_id}/revoke` must retry ACME revocation for that locally revoked version when `acme_revocation_status=failed` or `pending` and must be idempotent when ACME revocation already succeeded.
+- When a version is locally revoked and ACME revocation is required, `issuer_revocation_status` must be `pending`, `succeeded`, or `failed`.
+- Repeating `POST /v1/certificates/{certificate_id}/versions/{certificate_version_id}/revoke` must retry ACME revocation for that locally revoked version when `issuer_revocation_status=failed` or `pending` and must be idempotent when ACME revocation already succeeded.
 
 Certificate material consistency constraints:
 
@@ -3820,18 +3899,24 @@ Constraints:
 
 ### `issuers`
 
-Configured ACME issuers.
+Configured issuers: ACME CAs (`type=acme`) and HashiCorp Vault PKI roles (`type=vault`).
 
 | Field | Type | Constraints | Description |
 | --- | --- | --- | --- |
 | `id` | UUID | Primary key | Stable issuer ID. |
 | `name` | string | Required, unique, format `machine_name` | Machine-friendly issuer name, such as `letsencrypt_production`. |
-| `type` | enum | Required, value `acme` in v1 | Issuer implementation type. |
-| `directory_url` | string | Required, format `https_url` | ACME directory URL. |
+| `type` | enum | Required, one of `acme`, `vault` | Issuer implementation type. |
+| `directory_url` | string | Required for `acme`, null for `vault`, format `https_url` | ACME directory URL. |
+| `vault_address` | string | Required for `vault`, null for `acme`, format `https_url` | Vault API address (the Vault VM reverse proxy). |
+| `vault_mount` | string | Required for `vault`, null for `acme`, one Vault path segment, immutable | PKI mount that holds the role and its intermediate. |
+| `vault_role` | string | Required for `vault`, null for `acme`, one Vault path segment, immutable | PKI role; Certhub calls `sign/<role>`. |
+| `vault_auth_mount` | string | Required for `vault`, null for `acme`, one Vault path segment | AppRole auth mount, default `approle`. |
+| `vault_auth_encrypted` | string | Required for `vault`, null for `acme`, encryption envelope | AppRole `role_id` and `secret_id`. Never selected by issuer reads. |
+| `vault_auth_updated_at` | timestamptz | Required for `vault`, null for `acme` | When the AppRole credentials were last set. |
 | `default` | boolean | Required, default false | Whether this issuer is selected by default. |
 | `status` | enum | Required, one of `active`, `disabled`; default `active` | Disabled issuers cannot issue. Criteria-based material lookups that name a disabled issuer still return existing valid material. |
 | `renewal_window_seconds` | integer | Required, positive, default `2592000`, minimum `86400` | How many seconds before `not_after` Certhub should start automatic renewal. Default is 30 days. |
-| `contact_email` | string | Required, format `email` | Contact email used when Certhub creates or reuses the issuer ACME account. |
+| `contact_email` | string | Required for `acme`, null for `vault`, format `email` | Contact email used when Certhub creates or reuses the issuer ACME account. |
 | `created_at` | timestamptz | Required | Creation time. |
 | `updated_at` | timestamptz | Required | Last metadata update. |
 
@@ -3841,7 +3926,9 @@ Constraints:
 - Requests that omit issuer require exactly one active default issuer. If no active default issuer exists or more than one active issuer is marked default, omitted-issuer requests fail with `issuer_not_configured`.
 - `renewal_window_seconds` must be lower than the shortest certificate lifetime this issuer is allowed to produce.
 - `default`, `status`, `renewal_window_seconds`, and `contact_email` are mutable through `PATCH /v1/issuers/{issuer_id}`.
-- `name`, `type`, and `directory_url` are immutable after creation.
+- `name`, `type`, `directory_url`, `vault_mount`, and `vault_role` are immutable after creation.
+- CHECK `issuers_type_fields`: each type has exactly its own fields, and a `vault` issuer is never the default.
+- The active-issuer ACME account trigger applies only to `type=acme`.
 
 ### `dns_providers`
 
@@ -4034,10 +4121,13 @@ Required audit actions include:
 - `application_token_revoked`
 - `domain_scope_created`
 - `domain_scope_deleted`
+- `application_issuer_added`
+- `application_issuer_removed`
 - `application_access_granted`
 - `application_access_revoked`
 - `issuer_created`
 - `issuer_updated`
+- `issuer_credentials_replaced`
 - `issuer_disabled`
 - `acme_account_created`
 - `dns_provider_created`
@@ -4160,6 +4250,7 @@ Rules:
 | `application_access_denied` | `403` | No | `4` | Show permission denied. |
 | `private_key_access_denied` | `403` | No | `4` | Hide/disable private-key download actions. |
 | `domain_not_authorized` | `403` | No | `4` | Show the uncovered SANs when provided in `details`. |
+| `issuer_not_authorized` | `403` | No | `4` | The issuer (named or default) is not on the Application issuer allowlist. Ask an admin to add it. |
 | `password_auth_disabled` | `403` | No | `3` | Hide password login or tell the User to use OIDC. |
 | `password_2fa_required` | `403` | No | `3` | Prompt for password 2FA setup or TOTP code as appropriate. |
 | `user_disabled` | `403` | No | `3` | Show account disabled outside password-login credential checks. Password login must use `invalid_credentials` for disabled Users. |

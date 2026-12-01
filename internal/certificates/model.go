@@ -78,13 +78,13 @@ const (
 	RevocationReasonUnspecified          RevocationReason = "unspecified"
 )
 
-type ACMERemoteRevocationStatus string
+type IssuerRevocationStatus string
 
 const (
-	ACMERemoteRevocationPending     ACMERemoteRevocationStatus = "pending"
-	ACMERemoteRevocationSucceeded   ACMERemoteRevocationStatus = "succeeded"
-	ACMERemoteRevocationFailed      ACMERemoteRevocationStatus = "failed"
-	ACMERemoteRevocationNotRequired ACMERemoteRevocationStatus = "not_required"
+	IssuerRevocationPending     IssuerRevocationStatus = "pending"
+	IssuerRevocationSucceeded   IssuerRevocationStatus = "succeeded"
+	IssuerRevocationFailed      IssuerRevocationStatus = "failed"
+	IssuerRevocationNotRequired IssuerRevocationStatus = "not_required"
 )
 
 type DNSChallengeStatus string
@@ -129,38 +129,38 @@ type Certificate struct {
 }
 
 type CertificateVersion struct {
-	ID                           string
-	CertificateID                string
-	Version                      int
-	Status                       VersionStatus
-	Reason                       IssuanceReason
-	CertPEM                      *string
-	ChainPEM                     *string
-	FullchainPEM                 *string
-	PrivateKeyPEMEncrypted       *string
-	NotBefore                    *time.Time
-	NotAfter                     *time.Time
-	SerialNumber                 *string
-	FingerprintSHA256            *string
-	KeyFingerprintSHA256         *string
-	MaterialETag                 *string
-	ACMEOrderURL                 *string
-	CertificateURL               *string
-	RevocationReason             *RevocationReason
-	RevokedAt                    *time.Time
-	RevokedByUserID              *string
-	ACMERevocationStatus         *ACMERemoteRevocationStatus
-	ACMERevocationAttempts       int
-	ACMERevokedAt                *time.Time
-	ACMERevocationFailureCode    *string
-	ACMERevocationFailureMessage *string
-	CreatedAt                    time.Time
-	UpdatedAt                    time.Time
-	StartedAt                    *time.Time
-	CompletedAt                  *time.Time
-	IssuedAt                     *time.Time
-	FailureCode                  *string
-	FailureMessage               *string
+	ID                             string
+	CertificateID                  string
+	Version                        int
+	Status                         VersionStatus
+	Reason                         IssuanceReason
+	CertPEM                        *string
+	ChainPEM                       *string
+	FullchainPEM                   *string
+	PrivateKeyPEMEncrypted         *string
+	NotBefore                      *time.Time
+	NotAfter                       *time.Time
+	SerialNumber                   *string
+	FingerprintSHA256              *string
+	KeyFingerprintSHA256           *string
+	MaterialETag                   *string
+	ACMEOrderURL                   *string
+	CertificateURL                 *string
+	RevocationReason               *RevocationReason
+	RevokedAt                      *time.Time
+	RevokedByUserID                *string
+	IssuerRevocationStatus         *IssuerRevocationStatus
+	IssuerRevocationAttempts       int
+	IssuerRevokedAt                *time.Time
+	IssuerRevocationFailureCode    *string
+	IssuerRevocationFailureMessage *string
+	CreatedAt                      time.Time
+	UpdatedAt                      time.Time
+	StartedAt                      *time.Time
+	CompletedAt                    *time.Time
+	IssuedAt                       *time.Time
+	FailureCode                    *string
+	FailureMessage                 *string
 }
 
 type IssuanceJob struct {

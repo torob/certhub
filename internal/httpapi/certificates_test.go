@@ -910,6 +910,28 @@ type certificateHTTPAppStore struct {
 	scopes        []appdomain.DomainScope
 	tokenIdentity appdomain.TokenIdentity
 	markedTokenID string
+	// issuerDenied makes ApplicationIssuerAllowed return false.
+	issuerDenied bool
+}
+
+func (s *certificateHTTPAppStore) ApplicationIssuerAllowed(context.Context, string, string) (bool, error) {
+	return !s.issuerDenied, nil
+}
+
+func (s *certificateHTTPAppStore) AddApplicationIssuer(context.Context, appdomain.AddApplicationIssuerParams) (appdomain.ApplicationIssuer, error) {
+	return appdomain.ApplicationIssuer{}, nil
+}
+
+func (s *certificateHTTPAppStore) ListApplicationIssuers(context.Context, string, storage.ListOptions) ([]appdomain.ApplicationIssuer, error) {
+	return nil, nil
+}
+
+func (s *certificateHTTPAppStore) CountApplicationIssuers(context.Context, string) (int64, error) {
+	return 0, nil
+}
+
+func (s *certificateHTTPAppStore) DeleteApplicationIssuer(context.Context, string, string) (bool, error) {
+	return false, nil
 }
 
 func (s *certificateHTTPAppStore) Create(context.Context, appdomain.CreateApplicationParams) (appdomain.Application, error) {

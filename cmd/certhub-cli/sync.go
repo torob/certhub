@@ -243,7 +243,7 @@ func exitCodeForError(err error) int {
 		return ExitInvalidArguments
 	case certerrors.CodeInvalidToken, "invalid_credentials", "session_expired":
 		return ExitAuthFailed
-	case certerrors.CodeApplicationTokenRequired, certerrors.CodeUserTokenRequired, "application_access_denied", "application_source_ip_denied", "domain_not_authorized":
+	case certerrors.CodeApplicationTokenRequired, certerrors.CodeUserTokenRequired, "application_access_denied", "application_source_ip_denied", "domain_not_authorized", certerrors.CodeIssuerNotAuthorized:
 		return ExitForbidden
 	case certerrors.CodeCertificateNotFound:
 		return ExitNotFound

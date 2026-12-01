@@ -144,7 +144,7 @@ const nav = [
 ] as const;
 type NavID = (typeof nav)[number][0];
 type ResourceType = "certificate" | "application" | "user" | "issuer" | "dns";
-type ApplicationTab = "overview" | "scopes" | "tokens" | "access" | "certificates" | "audit";
+type ApplicationTab = "overview" | "scopes" | "issuers" | "tokens" | "access" | "certificates" | "audit";
 type ProfileTab = "overview" | "security";
 type RouteState = {
   page: NavID;
@@ -173,6 +173,7 @@ const navPaths: Record<NavID, string> = {
 const applicationTabs: { id: ApplicationTab; label: string; managerOnly?: boolean }[] = [
   { id: "overview", label: "Overview" },
   { id: "scopes", label: "Domain scopes", managerOnly: true },
+  { id: "issuers", label: "Issuers", managerOnly: true },
   { id: "tokens", label: "Tokens", managerOnly: true },
   { id: "access", label: "Access", managerOnly: true },
   { id: "certificates", label: "Certificates" },
@@ -1365,6 +1366,8 @@ function ApplicationDetailPage(props: PageProps) {
   const activeTab = appLoaded && isManagerApplicationTab(requestedTab) && !canManage ? "overview" : requestedTab;
   const visibleTabs = applicationTabs.filter((tab) => !tab.managerOnly || !appLoaded || canManage);
   const scopes = usePagedList<{ domain_scopes: any[] }>(props.session, activeTab === "scopes" && canManage ? `${base}/domain-scopes?limit=100` : "", [id, refresh, activeTab, canManage]);
+  const allowedIssuers = usePagedList<{ issuers: any[] }>(props.session, activeTab === "issuers" && canManage ? `${base}/issuers?limit=100` : "", [id, refresh, activeTab, canManage]);
+  const allIssuers = useAllPages<{ issuers: any[] }>(props.session, activeTab === "issuers" && canManageScopes ? "/v1/issuers?limit=100" : "", [id, refresh, activeTab, canManageScopes]);
   const tokens = usePagedList<{ tokens: any[] }>(props.session, activeTab === "tokens" && canManage ? `${base}/tokens?limit=100` : "", [id, refresh, activeTab, canManage]);
   const grants = usePagedList<{ grants: any[] }>(props.session, activeTab === "access" && canManage ? `${base}/users?limit=100` : "", [id, refresh, activeTab, canManage]);
   const certs = usePagedList<{ certificates: any[] }>(props.session, activeTab === "certificates" ? `/v1/certificates?application=${encodeURIComponent(id)}&limit=100` : "", [id, refresh, activeTab]);
@@ -1449,6 +1452,15 @@ function ApplicationDetailPage(props: PageProps) {
       createElement("div", { className: "section-head" }, createElement("h2", null, "Domain scopes")),
       canManageScopes ? createElement(GenericCreate, { title: "Add scope", fields: ["value"], onSubmit: (body: Record<string, string>) => post({ session: props.session, setNotice: props.setNotice }, `${base}/domain-scopes`, body, () => setRefresh((value) => value + 1)) }) : createElement("p", null, "A global administrator manages the domains authorized for this application."),
       table(scopes, ["value", "kind", "created_at", canManageScopes ? actionsColumn((scope) => rowAction("Delete", () => del({ session: props.session, setNotice: props.setNotice }, `${base}/domain-scopes/${scope.id}`, () => setRefresh((value) => value + 1)), { icon: Trash2, danger: true, label: `Delete ${scope.value}` })) : null].filter(Boolean) as TableColumn[])
+    ) :
+    activeTab === "issuers" ? createElement("section", { className: "tab-panel" },
+      createElement("div", { className: "section-head" }, createElement("h2", null, "Issuers")),
+      createElement("p", null, "This application can create, renew, and read certificates only with the issuers on this list, also when it uses the default issuer."),
+      canManageScopes ? createElement(ApplicationIssuerAddForm, {
+        issuers: rowsOf(allIssuers).filter((issuer) => !rowsOf(allowedIssuers).some((entry) => entry.issuer_id === issuer.id)),
+        onSubmit: (issuerID: string) => post({ session: props.session, setNotice: props.setNotice }, `${base}/issuers`, { issuer_id: issuerID }, () => setRefresh((value) => value + 1))
+      }) : createElement("p", null, "A global administrator manages the issuers allowed for this application."),
+      table(allowedIssuers, ["issuer_name", "issuer_type", "issuer_status", "created_at", canManageScopes ? actionsColumn((entry) => rowAction("Remove", () => del({ session: props.session, setNotice: props.setNotice }, `${base}/issuers/${entry.issuer_id}`, () => setRefresh((value) => value + 1)), { icon: Trash2, danger: true, label: `Remove ${entry.issuer_name}` })) : null].filter(Boolean) as TableColumn[])
     ) :
 	    activeTab === "tokens" ? createElement("section", { className: "tab-panel" },
 	      createElement("div", { className: "section-head" }, createElement("h2", null, "Tokens")),
@@ -1667,44 +1679,82 @@ function IssuersPage(props: PageProps) {
       refreshButton(list.loading, () => setRefresh((value) => value + 1)),
       createElement("button", { className: "primary", onClick: () => props.navigate("/issuers/new") }, "Create Issuer")
     ),
-    table(list, ["name", "type", "directory_url", "status", "default", "renewal_window_seconds"], (issuer) => props.navigate(`/issuers/${issuer.id}`))
+    table(list, ["name", "type", { key: "endpoint", render: (issuer: any) => issuer.directory_url || issuer.vault?.address || "" }, "status", "default", "renewal_window_seconds"], (issuer) => props.navigate(`/issuers/${issuer.id}`))
   );
 }
+
+const emptyIssuerEdit = { default: false, status: "active", renewal_window_seconds: "2592000", contact_email: "", vault_address: "", vault_auth_mount: "", vault_role_id: "", vault_secret_id: "" };
 
 function IssuerDetailPage(props: PageProps) {
   const id = resourceID(props);
   const [refresh, setRefresh] = useState(0);
   const detail = useAsync<{ issuer: any }>(props.session, id ? `/v1/issuers/${id}` : "", [id, refresh]);
   const issuer = detail.data?.issuer || {};
+  const isVault = issuer.type === "vault";
   const [editing, setEditing] = useState(false);
-  const [body, setBody] = useState({ default: false, status: "active", renewal_window_seconds: "2592000", contact_email: "" });
+  const [body, setBody] = useState(emptyIssuerEdit);
   useEffect(() => {
     setEditing(false);
-    setBody({ default: false, status: "active", renewal_window_seconds: "2592000", contact_email: "" });
+    setBody(emptyIssuerEdit);
   }, [id]);
   if (!isAdmin(props.session)) return forbiddenPage("Issuers");
   const beginEdit = () => {
-    setBody({ default: Boolean(issuer.default), status: issuer.status || "active", renewal_window_seconds: String(issuer.renewal_window_seconds || 2592000), contact_email: issuer.contact_email || "" });
+    setBody({
+      ...emptyIssuerEdit,
+      default: Boolean(issuer.default),
+      status: issuer.status || "active",
+      renewal_window_seconds: String(issuer.renewal_window_seconds || 2592000),
+      contact_email: issuer.contact_email || "",
+      vault_address: issuer.vault?.address || "",
+      vault_auth_mount: issuer.vault?.auth?.mount || ""
+    });
     setEditing(true);
   };
   const cancelEdit = () => {
     setEditing(false);
-    setBody({ default: false, status: "active", renewal_window_seconds: "2592000", contact_email: "" });
+    setBody(emptyIssuerEdit);
   };
   const submitEdit = (e: Event) => {
     e.preventDefault();
-    const error = validateField("status", body.status) || validateField("contact_email", body.contact_email) || (Number(body.renewal_window_seconds) <= 0 ? "renewal_window_seconds must be positive" : "");
+    let error = validateField("status", body.status) || (Number(body.renewal_window_seconds) <= 0 ? "renewal_window_seconds must be positive" : "");
+    let payload: Record<string, unknown>;
+    if (isVault) {
+      const replaceCredentials = Boolean(body.vault_role_id || body.vault_secret_id);
+      error = error || httpsURLError(body.vault_address, "vault_address") || vaultSegmentError(body.vault_auth_mount, "vault_auth_mount") ||
+        (replaceCredentials && !(body.vault_role_id && body.vault_secret_id) ? "Role ID and Secret ID must be replaced together" : "");
+      const vault: Record<string, unknown> = {};
+      const auth: Record<string, unknown> = {};
+      if (body.vault_address !== issuer.vault?.address) vault.address = body.vault_address;
+      if (body.vault_auth_mount !== issuer.vault?.auth?.mount) auth.mount = body.vault_auth_mount;
+      if (replaceCredentials) {
+        auth.role_id = body.vault_role_id;
+        auth.secret_id = body.vault_secret_id;
+      }
+      if (Object.keys(auth).length) vault.auth = auth;
+      payload = { status: body.status, renewal_window_seconds: Number(body.renewal_window_seconds) };
+      if (Object.keys(vault).length) payload.vault = vault;
+    } else {
+      error = error || validateField("contact_email", body.contact_email);
+      payload = { default: body.default, status: body.status, renewal_window_seconds: Number(body.renewal_window_seconds), contact_email: body.contact_email };
+    }
     if (error) return props.setNotice(error);
-    patchJSON({ session: props.session, setNotice: props.setNotice }, `/v1/issuers/${id}`, {
-      default: body.default,
-      status: body.status,
-      renewal_window_seconds: Number(body.renewal_window_seconds),
-      contact_email: body.contact_email
-    }, () => {
+    patchJSON({ session: props.session, setNotice: props.setNotice }, `/v1/issuers/${id}`, payload, () => {
       setEditing(false);
+      setBody(emptyIssuerEdit);
       setRefresh((value) => value + 1);
     });
   };
+  const typeRows = isVault ? [
+    kv("Vault address", issuer.vault?.address),
+    kv("Vault mount", issuer.vault?.mount),
+    kv("Vault role", issuer.vault?.role),
+    kv("Auth mount", issuer.vault?.auth?.mount),
+    kv("Credentials updated", issuer.vault?.auth?.updated_at)
+  ] : [
+    kv("Directory URL", issuer.directory_url),
+    kv("Contact email", issuer.contact_email),
+    kv("ACME account", issuer.acme_account_status || "")
+  ];
   return pageFrame(issuer.name || "Issuer",
     createElement("div", { className: "header-actions" },
       createElement("button", { onClick: () => props.navigate("/issuers") }, "Back"),
@@ -1713,23 +1763,23 @@ function IssuerDetailPage(props: PageProps) {
     initialLoading(detail) ? createElement("div", { className: "empty" }, "Loading") : blockingError(detail) ? createElement("div", { className: "error" }, detail.error?.code, ": ", detail.error?.message) : editing ? createElement("form", { className: "detail", onSubmit: submitEdit },
       detailHeader(issuer.name, detailSaveCancelActions(cancelEdit)),
       kv("Type", issuer.type),
-      kv("Directory URL", issuer.directory_url),
-      kvEdit("Default", checkboxControl("default", body.default, (v) => setBody({ ...body, default: v }))),
+      isVault ? kvEdit("Vault address", inputControl("vault_address", body.vault_address, (v) => setBody({ ...body, vault_address: v }), "url")) : kv("Directory URL", issuer.directory_url),
+      isVault ? kv("Vault mount", issuer.vault?.mount) : kvEdit("Default", checkboxControl("default", body.default, (v) => setBody({ ...body, default: v }))),
+      isVault ? kv("Vault role", issuer.vault?.role) : null,
+      isVault ? kvEdit("Auth mount", inputControl("vault_auth_mount", body.vault_auth_mount, (v) => setBody({ ...body, vault_auth_mount: v }))) : null,
       kvEdit("Status", selectControl("status", body.status, (v) => setBody({ ...body, status: v }), statusOptions())),
       kvEdit("Renewal window seconds", inputControl("renewal_window_seconds", body.renewal_window_seconds, (v) => setBody({ ...body, renewal_window_seconds: v }), "number")),
-      kvEdit("Contact email", inputControl("contact_email", body.contact_email, (v) => setBody({ ...body, contact_email: v }), "email")),
-      kv("ACME account", issuer.acme_account_status || ""),
+      isVault ? kvEdit("Replace credentials: Role ID", inputControl("vault_role_id", body.vault_role_id, (v) => setBody({ ...body, vault_role_id: v }), "password")) : kvEdit("Contact email", inputControl("contact_email", body.contact_email, (v) => setBody({ ...body, contact_email: v }), "email")),
+      isVault ? kvEdit("Replace credentials: Secret ID", inputControl("vault_secret_id", body.vault_secret_id, (v) => setBody({ ...body, vault_secret_id: v }), "password")) : kv("ACME account", issuer.acme_account_status || ""),
       kv("Created at", issuer.created_at),
       kv("Updated at", issuer.updated_at)
     ) : createElement("section", { className: "detail" },
       detailHeader(issuer.name, detailEditButton(beginEdit)),
       kv("Type", issuer.type),
-      kv("Directory URL", issuer.directory_url),
       kv("Default", issuer.default ? "yes" : "no"),
       kv("Status", issuer.status),
       kv("Renewal window seconds", issuer.renewal_window_seconds),
-      kv("Contact email", issuer.contact_email),
-      kv("ACME account", issuer.acme_account_status || ""),
+      ...typeRows,
       kv("Created at", issuer.created_at),
       kv("Updated at", issuer.updated_at)
     )
@@ -1889,7 +1939,11 @@ function CertificateCreatePage(props: PageProps) {
 }
 
 function ApplicationCreatePage(props: PageProps) {
-  const [body, setBody] = useState({ name: "", display_name: "", description: "", status: "active", trusted_source_cidrs: [] as string[], domain_scopes: [] as string[] });
+  const [body, setBody] = useState({ name: "", display_name: "", description: "", status: "active", trusted_source_cidrs: [] as string[], domain_scopes: [] as string[], issuer_ids: null as string[] | null });
+  const issuerList = useAllPages<{ issuers: any[] }>(props.session, isAdmin(props.session) ? "/v1/issuers?limit=100" : "", []);
+  const issuerRows = rowsOf(issuerList);
+  // Preselect the active default issuer until the admin changes the selection.
+  const selectedIssuers = body.issuer_ids ?? issuerRows.filter((issuer) => issuer.default && issuer.status === "active").map((issuer) => String(issuer.id));
   if (!isAdmin(props.session)) return forbiddenPage("Applications");
   const submit = async (e: Event) => {
     e.preventDefault();
@@ -1918,6 +1972,14 @@ function ApplicationCreatePage(props: PageProps) {
           return;
         }
       }
+      for (const issuerID of selectedIssuers) {
+        const issuerResult = await api(`/v1/applications/${appID}/issuers`, props.session, { method: "POST", body: JSON.stringify({ issuer_id: issuerID }) });
+        if (issuerResult.error) {
+          props.setNotice(`application created; issuer ${issuerID}: ${errorText(issuerResult)}`);
+          props.navigate("/applications");
+          return;
+        }
+      }
     }
     props.setNotice("saved");
     props.navigate("/applications");
@@ -1930,6 +1992,13 @@ function ApplicationCreatePage(props: PageProps) {
       selectInput("status", body.status, (v) => setBody({ ...body, status: v }), statusOptions()),
       createElement(ListInput, { label: "trusted_source_cidrs", values: body.trusted_source_cidrs, onChange: (v: string[]) => setBody({ ...body, trusted_source_cidrs: v }), mode: "ip_or_cidr", placeholder: "203.0.113.10" }),
       createElement(ListInput, { label: "domain_scopes", values: body.domain_scopes, onChange: (v: string[]) => setBody({ ...body, domain_scopes: v }), mode: "domain", placeholder: "example.com" }),
+      createElement("fieldset", { className: "check-group" },
+        createElement("legend", null, "allowed_issuers"),
+        issuerRows.length ? issuerRows.map((issuer) => createElement("div", { key: issuer.id }, checkboxInput(`${issuer.name} (${issuer.type}${issuer.default ? ", default" : ""})`, selectedIssuers.includes(String(issuer.id)), (checked) => {
+          const next = checked ? [...selectedIssuers, String(issuer.id)] : selectedIssuers.filter((value) => value !== String(issuer.id));
+          setBody({ ...body, issuer_ids: next });
+        }))) : createElement("span", null, issuerList.loading ? "Loading issuers" : "No issuers")
+      ),
       formActions("Create", "/applications", props.navigate)
     )
   );
@@ -1982,6 +2051,16 @@ function acmeDirectoryURL(host: string) {
   return ["https:", "", host, "directory"].join("/");
 }
 
+const vaultSegmentPattern = /^[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,126}[A-Za-z0-9_])?$/;
+
+function vaultSegmentError(value: string, label: string) {
+  return vaultSegmentPattern.test(value) ? "" : `${label} must be one Vault path segment (letters, digits, _, -, .)`;
+}
+
+function httpsURLError(value: string, label: string) {
+  return /^https:\/\/[^\s/$.?#].[^\s]*$/.test(value) ? "" : `${label} must be an https URL`;
+}
+
 function IssuerCreatePage(props: PageProps) {
   const [preset, setPreset] = useState("letsencrypt_production");
   const [body, setBody] = useState({
@@ -1991,40 +2070,81 @@ function IssuerCreatePage(props: PageProps) {
     default: true,
     status: "active",
     renewal_window_seconds: "2592000",
-    contact_email: ""
+    contact_email: "",
+    vault_address: "",
+    vault_mount: "",
+    vault_role: "",
+    vault_auth_mount: "approle",
+    vault_role_id: "",
+    vault_secret_id: ""
   });
   if (!isAdmin(props.session)) return forbiddenPage("Issuers");
+  const isVault = body.type === "vault";
   const applyPreset = (value: string) => {
     setPreset(value);
     if (value === "letsencrypt_production") setBody({ ...body, name: "letsencrypt_production", directory_url: letsEncryptProductionDirectoryURL });
     if (value === "letsencrypt_staging") setBody({ ...body, name: "letsencrypt_staging", directory_url: letsEncryptStagingDirectoryURL, default: false });
   };
+  const applyType = (value: string) => {
+    // A vault issuer is never the default issuer. Its renewal window must fit
+    // the Vault role ttl: 15 days for the 30-day leaves of the PKI design.
+    if (value === "vault") setBody({ ...body, type: value, name: body.name.startsWith("letsencrypt_") ? "" : body.name, default: false, renewal_window_seconds: "1296000" });
+    else setBody({ ...body, type: value, renewal_window_seconds: "2592000" });
+  };
   const submit = async (e: Event) => {
     e.preventDefault();
-    const error = required(body.name, "name") || required(body.directory_url, "directory_url") || required(body.contact_email, "contact_email") || validateField("name", body.name) || validateField("directory_url", body.directory_url) || validateField("status", body.status) || validateField("contact_email", body.contact_email);
+    let error: string;
+    let payload: Record<string, unknown>;
+    if (isVault) {
+      error = required(body.name, "name") || validateField("name", body.name) || required(body.vault_address, "vault_address") || httpsURLError(body.vault_address, "vault_address") ||
+        vaultSegmentError(body.vault_mount, "vault_mount") || vaultSegmentError(body.vault_role, "vault_role") || vaultSegmentError(body.vault_auth_mount, "vault_auth_mount") ||
+        required(body.vault_role_id, "vault_role_id") || required(body.vault_secret_id, "vault_secret_id") || validateField("status", body.status) ||
+        (Number(body.renewal_window_seconds) <= 0 ? "renewal_window_seconds is required" : "");
+      payload = {
+        name: body.name,
+        type: "vault",
+        status: body.status,
+        renewal_window_seconds: Number(body.renewal_window_seconds),
+        vault: {
+          address: body.vault_address,
+          mount: body.vault_mount,
+          role: body.vault_role,
+          auth: { mount: body.vault_auth_mount, role_id: body.vault_role_id, secret_id: body.vault_secret_id }
+        }
+      };
+    } else {
+      error = required(body.name, "name") || required(body.directory_url, "directory_url") || required(body.contact_email, "contact_email") || validateField("name", body.name) || validateField("directory_url", body.directory_url) || validateField("status", body.status) || validateField("contact_email", body.contact_email);
+      payload = {
+        name: body.name,
+        type: "acme",
+        directory_url: body.directory_url,
+        default: body.default,
+        status: body.status,
+        renewal_window_seconds: Number(body.renewal_window_seconds || 2592000),
+        contact_email: body.contact_email
+      };
+    }
     if (error) return props.setNotice(error);
-    const result = await api("/v1/issuers", props.session, { method: "POST", body: JSON.stringify({
-      name: body.name,
-      type: "acme",
-      directory_url: body.directory_url,
-      default: body.default,
-      status: body.status,
-      renewal_window_seconds: Number(body.renewal_window_seconds || 2592000),
-      contact_email: body.contact_email
-    }) });
+    const result = await api("/v1/issuers", props.session, { method: "POST", body: JSON.stringify(payload) });
     props.setNotice(errorOrOK(result));
     if (!result.error) props.navigate("/issuers");
   };
   return createPage("Create Issuer", "/issuers", props.navigate,
     createElement("form", { className: "create-form", onSubmit: submit },
-      selectInput("directory_preset", preset, applyPreset, [["letsencrypt_production", "Let's Encrypt production"], ["letsencrypt_staging", "Let's Encrypt staging"], ["custom", "Custom"]]),
+      selectInput("type", body.type, applyType, [["acme", "ACME"], ["vault", "Vault PKI"]]),
+      isVault ? null : selectInput("directory_preset", preset, applyPreset, [["letsencrypt_production", "Let's Encrypt production"], ["letsencrypt_staging", "Let's Encrypt staging"], ["custom", "Custom"]]),
       input("name", body.name, (v) => setBody({ ...body, name: v })),
-      selectInput("type", body.type, (v) => setBody({ ...body, type: v }), [["acme", "ACME"]]),
-      input("directory_url", body.directory_url, (v) => setBody({ ...body, directory_url: v }), "url"),
-      checkboxInput("default", body.default, (v) => setBody({ ...body, default: v })),
+      isVault ? null : input("directory_url", body.directory_url, (v) => setBody({ ...body, directory_url: v }), "url"),
+      isVault ? null : checkboxInput("default", body.default, (v) => setBody({ ...body, default: v })),
+      isVault ? input("vault_address", body.vault_address, (v) => setBody({ ...body, vault_address: v }), "url") : null,
+      isVault ? input("vault_mount", body.vault_mount, (v) => setBody({ ...body, vault_mount: v })) : null,
+      isVault ? input("vault_role", body.vault_role, (v) => setBody({ ...body, vault_role: v })) : null,
+      isVault ? input("vault_auth_mount", body.vault_auth_mount, (v) => setBody({ ...body, vault_auth_mount: v })) : null,
+      isVault ? input("vault_role_id", body.vault_role_id, (v) => setBody({ ...body, vault_role_id: v }), "password") : null,
+      isVault ? input("vault_secret_id", body.vault_secret_id, (v) => setBody({ ...body, vault_secret_id: v }), "password") : null,
       selectInput("status", body.status, (v) => setBody({ ...body, status: v }), statusOptions()),
       input("renewal_window_seconds", body.renewal_window_seconds, (v) => setBody({ ...body, renewal_window_seconds: v }), "number"),
-      input("contact_email", body.contact_email, (v) => setBody({ ...body, contact_email: v }), "email"),
+      isVault ? null : input("contact_email", body.contact_email, (v) => setBody({ ...body, contact_email: v }), "email"),
       formActions("Create", "/issuers", props.navigate)
     )
   );
@@ -2202,6 +2322,20 @@ function GenericCreate(props: { title: string; fields: string[]; onSubmit: (body
   );
 }
 
+function ApplicationIssuerAddForm(props: { issuers: any[]; onSubmit: (issuerID: string) => void }) {
+  const [issuerID, setIssuerID] = useState("");
+  return createElement("form", { className: "inline-form", onSubmit: (e: Event) => {
+    e.preventDefault();
+    if (!issuerID) return;
+    props.onSubmit(issuerID);
+    setIssuerID("");
+  } },
+    createElement("strong", null, "Add issuer"),
+    selectInput("issuer", issuerID, setIssuerID, [["", "Select issuer"], ...props.issuers.map((issuer) => [String(issuer.id), `${issuer.name} (${issuer.type})`])]),
+    createElement("button", { className: "primary", disabled: !issuerID }, "Add")
+  );
+}
+
 type TokenExpiryMode = "default" | "custom" | "never";
 
 function ApplicationTokenForm(props: { session: Session; applicationID: string; setNotice: (s: string) => void; onTokenValue: (value: string) => void; onDone: () => void }) {
@@ -2348,11 +2482,11 @@ function GrantForm(props: { session: Session; applicationID: string; setNotice: 
 function IssueCertificateFlow(props: { session: Session; setNotice: (s: string) => void; onDone: () => void; onCancel?: () => void; applicationID?: string; applications?: any[] }) {
   const locked = Boolean(props.applicationID);
   const appList = useAllPages<{ applications: any[] }>(props.session, props.applications ? "" : "/v1/applications?limit=100", []);
-  const issuers = useAllPages<{ issuers: any[] }>(props.session, "/v1/issuers?limit=100", []);
-  const activeIssuerCount = useAsync<{ issuers: any[]; pagination?: PageMeta }>(props.session, "/v1/issuers?limit=1&status=active", []);
   const providers = useAsync<{ dns_providers: any[] }>(props.session, "/v1/dns-providers?limit=100", []);
   const activeProviderCount = useAsync<{ dns_providers: any[]; pagination?: PageMeta }>(props.session, "/v1/dns-providers?limit=1&status=active", []);
   const [body, setBody] = useState({ application_id: props.applicationID || "", domains: [] as string[], key_type: "ecdsa-p256", issuer: "" });
+  // The issuer choices are the application's issuer allowlist.
+  const issuers = useAllPages<{ issuers: any[] }>(props.session, body.application_id ? `/v1/applications/${body.application_id}/issuers?limit=100` : "", [body.application_id]);
   const scopePath = body.application_id ? `/v1/applications/${body.application_id}/domain-scopes?limit=100` : "";
   const scopes = useAllPages<{ domain_scopes: any[] }>(props.session, scopePath, [body.application_id]);
   const applications = (props.applications || rowsOf(appList)).filter((app) => canManageApplication(app, props.session) && app.system_kind !== "certhub_server" && app.name !== "certhub_server");
@@ -2360,7 +2494,8 @@ function IssueCertificateFlow(props: { session: Session; setNotice: (s: string) 
   const domains = body.domains;
   const scopeValues = rowsOf(scopes).map((scope) => String(scope.value || "").toLowerCase());
   const uncovered = domains.filter((domain) => !scopeValues.some((scope) => domainCoveredByScope(domain, scope)));
-  const activeIssuers = rowsOf(issuers).filter((issuer) => issuer.status === "active");
+  const activeIssuers = rowsOf(issuers).filter((issuer) => issuer.issuer_status === "active");
+  const selectedIssuer = activeIssuers.find((issuer) => issuer.issuer_name === body.issuer);
   const fieldError = validateField("application_id", body.application_id) || listError(domains, "Domains / SANs", "domain") || validateField("key_type", body.key_type);
   const canSubmit = Boolean(body.application_id && domains.length && !fieldError);
   return createElement("form", { className: "inline-form issue-flow", onSubmit: (e: Event) => {
@@ -2380,13 +2515,14 @@ function IssueCertificateFlow(props: { session: Session; setNotice: (s: string) 
       ["rsa-3072", "RSA 3072"],
       ["rsa-4096", "RSA 4096"]
     ]),
-    selectInput("Issuer", body.issuer, (v) => setBody({ ...body, issuer: v }), [["", "Backend default"], ...activeIssuers.map((issuer) => [issuer.name, `${issuer.name}${issuer.default ? " (default)" : ""}`])]),
+    selectInput("Issuer", body.issuer, (v) => setBody({ ...body, issuer: v }), [["", "Backend default"], ...activeIssuers.map((issuer) => [issuer.issuer_name, `${issuer.issuer_name} (${issuer.issuer_type})`])]),
+    selectedIssuer?.issuer_type === "vault" && body.key_type.startsWith("rsa-") ? createElement("span", { className: "field-error" }, "Vault issuers support only ECDSA keys") : null,
     createElement("div", { className: "prereq-panel" },
       createElement("strong", null, "Prerequisites"),
       createElement("span", null, selectedApp ? `Application: ${appLabel(selectedApp)}` : "Application: select one"),
       createElement("span", null, scopes.loading ? "Domain scopes: loading" : `${scopeValues.length} domain scopes`),
       createElement("span", { className: uncovered.length ? "warn" : "" }, uncovered.length ? `Uncovered SANs: ${uncovered.join(", ")}` : domains.length ? "Requested SANs appear covered by visible scopes" : "Enter SANs to check scope coverage"),
-      createElement("span", null, issuers.error || activeIssuerCount.error ? "Issuers: not visible to this user" : `${countText(activeIssuerCount)} active issuers`),
+      createElement("span", null, !body.application_id ? "Issuers: select an Application" : issuers.error ? "Issuers: not visible to this user" : `${activeIssuers.length} active issuers allowed for this Application`),
       createElement("span", null, providers.error || activeProviderCount.error ? "DNS providers: not visible to this user" : `${countText(activeProviderCount)} active DNS providers`)
     ),
     domains.length ? createElement("div", { className: "chips" }, domains.map((domain) => createElement("span", { key: domain, className: uncovered.includes(domain) ? "chip warn" : "chip" }, domain))) : null,
@@ -2757,7 +2893,7 @@ function ApplicationDeleteDialog(props: { application: any; pending: boolean; er
       ),
       createElement("div", { className: "application-delete-content" },
         createElement("p", null, appLabel(props.application)),
-        createElement("p", null, "This permanently removes its tokens, user grants, domain scopes, certificates, certificate versions, private keys, jobs, DNS challenges, and certificate events. Audit history is preserved. This cannot be undone."),
+        createElement("p", null, "This permanently removes its tokens, user grants, domain scopes, issuer allowlist, certificates, certificate versions, private keys, jobs, DNS challenges, and certificate events. Audit history is preserved. This cannot be undone."),
         createElement("label", null,
           createElement("span", null, "Type ", createElement("strong", null, props.application.name), " to confirm"),
           createElement("input", {
@@ -2949,10 +3085,13 @@ function auditActionOptions(): FilterOption[] {
     "application_token_revoked",
     "domain_scope_created",
     "domain_scope_deleted",
+    "application_issuer_added",
+    "application_issuer_removed",
     "application_access_granted",
     "application_access_revoked",
     "issuer_created",
     "issuer_updated",
+    "issuer_credentials_replaced",
     "issuer_disabled",
     "acme_account_created",
     "dns_provider_created",

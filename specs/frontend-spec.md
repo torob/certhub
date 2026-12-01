@@ -216,7 +216,7 @@ Certificate creation form:
 - Fixed Application context when launched from an Application detail page.
 - Domains/SANs.
 - Key type, defaulting to backend default when omitted.
-- Issuer, optional and defaulting to backend default issuer behavior when omitted.
+- Issuer, optional and defaulting to backend default issuer behavior when omitted. The choices are the active issuers on the selected Application's issuer allowlist. A `vault` issuer supports only ECDSA key types.
 
 Creating a Certificate from the web UI calls `POST /v1/applications/{application_id}/certificates`. The UI must not call `POST /v1/sync/certificates`.
 
@@ -330,6 +330,7 @@ Application detail:
 - User grants.
 - Tokens.
 - Domain scopes.
+- Issuers: the Application issuer allowlist. A global admin adds and removes issuers; a manager sees the list. The create-application form has an issuer checklist with the active default issuer preselected, and posts each entry after it creates the Application.
 - Trusted source CIDRs.
 - Create Certificate action when the User has `manager` access or global `admin`.
 - Certificates created.
@@ -463,8 +464,8 @@ User creation and update forms:
 Issuer list:
 
 - Name.
-- Type.
-- ACME directory URL.
+- Type (`acme` or `vault`).
+- Endpoint: the ACME directory URL, or the Vault address of a `vault` issuer.
 - Status.
 - Default flag.
 - Renewal window.
@@ -477,12 +478,14 @@ Common issuer examples:
 Issuer management:
 
 - Admin-only in v1.
-- Issuer creation must support `name`, `type=acme`, `directory_url`, `default`, `status`, `renewal_window_seconds`, and contact email.
-- Certhub creates or reuses the ACME account during issuer creation; the UI does not manage ACME accounts directly.
+- Issuer creation must support `type=acme` with `name`, `directory_url`, `default`, `status`, `renewal_window_seconds`, and contact email.
+- Issuer creation must support `type=vault` with `name`, Vault address, Vault mount, Vault role, auth mount (default `approle`), Role ID, Secret ID, `status`, and `renewal_window_seconds` (prefilled with `1296000`, required). Role ID and Secret ID use password inputs. A vault issuer has no default checkbox, directory URL, or contact email.
+- Certhub creates or reuses the ACME account during ACME issuer creation; the UI does not manage ACME accounts directly. For a vault issuer, the backend tests the AppRole login before it stores the issuer.
 - The UI must show the default issuer constraint: at most one active issuer can be default.
 - The UI must show that omitted-issuer certificate requests require exactly one active default issuer.
 - The UI must expose issuer detail and edit workflows for mutable fields: default issuer, status, renewal window, and contact email. Immutable fields such as name, type, and directory URL must be shown as read-only after creation.
 - Issuer metadata edits must happen inline on the issuer detail page; immutable fields remain visible and read-only during edit mode.
+- A vault issuer detail page shows the Vault address, mount, role, auth mount, and when the credentials were last updated. It never shows the Role ID or Secret ID. Its edit form allows the Vault address, the auth mount, status, renewal window, and "Replace credentials" (Role ID and Secret ID password inputs, sent only together). Mount and role are read-only.
 
 ## DNS Providers
 
@@ -629,6 +632,9 @@ Domain scope management:
 - `POST /v1/applications/{application_id}/domain-scopes`
 - `GET /v1/applications/{application_id}/domain-scopes`
 - `DELETE /v1/applications/{application_id}/domain-scopes/{scope_id}`
+- `GET /v1/applications/{application_id}/issuers`
+- `POST /v1/applications/{application_id}/issuers`
+- `DELETE /v1/applications/{application_id}/issuers/{issuer_id}`
 
 Application User grant management:
 

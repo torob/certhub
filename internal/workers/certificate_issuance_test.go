@@ -17,6 +17,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	acmedomain "github.com/torob/certhub/internal/acme"
 	"github.com/torob/certhub/internal/certificates"
@@ -857,6 +858,7 @@ type issuanceWorkerFixture struct {
 	service  *CertificateIssuanceService
 	store    *fakeIssuanceStore
 	order    *fakeOrderManager
+	vault    *fakeVaultPKI
 	recorder *challengeRecorder
 	job      certificates.IssuanceJob
 	version  certificates.CertificateVersion
@@ -884,11 +886,13 @@ func newIssuanceWorkerFixture(t *testing.T) issuanceWorkerFixture {
 		Status: dnsdomain.StatusActive,
 	}, dnsdomain.Zone{ID: "zone-arvancloud", DNSProviderID: "provider-arvancloud", ZoneName: "arvan.example.net"})
 	order := &fakeOrderManager{recorder: recorder}
+	vault := &fakeVaultPKI{}
 	service := &CertificateIssuanceService{
 		Certificates:       store,
 		Issuers:            fakeIssuerStore{},
 		DNSProviders:       dnsStore,
 		OrderManager:       order,
+		Vault:              vault,
 		Cloudflare:         fakeCloudflareOperator{recorder: recorder},
 		ArvanCloud:         fakeArvanCloudOperator{recorder: recorder},
 		KeySet:             keys,
@@ -910,7 +914,7 @@ func newIssuanceWorkerFixture(t *testing.T) issuanceWorkerFixture {
 		Status:        certificates.VersionStatusIssuing,
 		Reason:        certificates.IssuanceReasonInitialIssue,
 	}
-	return issuanceWorkerFixture{service: service, store: store, order: order, recorder: recorder, job: job, version: version}
+	return issuanceWorkerFixture{service: service, store: store, order: order, vault: vault, recorder: recorder, job: job, version: version}
 }
 
 func configureSuccessfulIssuance(t *testing.T, fixture *issuanceWorkerFixture) {
@@ -1039,6 +1043,7 @@ type fakeOrderManager struct {
 	selfSignBundle        bool
 	onFinalize            func()
 	recorder              *challengeRecorder
+	revokeErr             error
 }
 
 func (m *fakeOrderManager) CreateOrder(context.Context, acmedomain.CreateOrderParams) (acmedomain.Order, error) {
@@ -1106,7 +1111,7 @@ func (m *fakeOrderManager) FetchCertificate(context.Context, acmedomain.FetchCer
 }
 
 func (m *fakeOrderManager) RevokeCertificate(context.Context, acmedomain.RevokeCertificateParams) error {
-	return nil
+	return m.revokeErr
 }
 
 func testCertificateChainFromCSR(csrDER []byte) ([]byte, []byte, error) {
@@ -1236,6 +1241,9 @@ type fakeIssuanceStore struct {
 	events             []certificates.RecordEventParams
 	renewLeaseErr      error
 	renewLeaseCalls    chan certificates.RenewIssuanceJobLeaseParams
+
+	revocationSucceeded []certificates.MarkIssuerRevocationParams
+	revocationFailed    []certificates.MarkIssuerRevocationParams
 }
 
 func (s *fakeIssuanceStore) ClaimNextIssuanceJob(_ context.Context, params certificates.ClaimIssuanceJobParams) (certificates.IssuanceJob, error) {
@@ -1371,6 +1379,14 @@ func (s *fakeIssuanceStore) SucceedIssuanceJob(_ context.Context, params certifi
 
 func (s *fakeIssuanceStore) FailIssuanceJob(_ context.Context, params certificates.FailIssuanceJobParams) (certificates.IssuanceJob, error) {
 	s.failJobCalls = append(s.failJobCalls, params)
+	// The repository refuses a message with a control character, and the
+	// database refuses invalid UTF-8. The job then stays unchanged.
+	if err := storage.ValidateOptionalHumanString(params.FailureMessage, "failure_message", 2048); err != nil {
+		return certificates.IssuanceJob{}, err
+	}
+	if params.FailureMessage != nil && !utf8.ValidString(*params.FailureMessage) {
+		return certificates.IssuanceJob{}, errors.New("failure_message is not valid UTF-8")
+	}
 	if s.claimJob.ID != params.JobID {
 		return certificates.IssuanceJob{}, storage.ErrNoRows
 	}
@@ -1459,11 +1475,13 @@ func (s *fakeIssuanceStore) issuanceJobActive(jobID string) bool {
 	return ok && (status == certificates.JobStatusPending || status == certificates.JobStatusRunning)
 }
 
-func (s *fakeIssuanceStore) MarkACMERevocationSucceeded(context.Context, certificates.MarkACMERevocationParams) (certificates.CertificateVersion, error) {
+func (s *fakeIssuanceStore) MarkIssuerRevocationSucceeded(_ context.Context, params certificates.MarkIssuerRevocationParams) (certificates.CertificateVersion, error) {
+	s.revocationSucceeded = append(s.revocationSucceeded, params)
 	return certificates.CertificateVersion{}, nil
 }
 
-func (s *fakeIssuanceStore) MarkACMERevocationFailed(context.Context, certificates.MarkACMERevocationParams) (certificates.CertificateVersion, error) {
+func (s *fakeIssuanceStore) MarkIssuerRevocationFailed(_ context.Context, params certificates.MarkIssuerRevocationParams) (certificates.CertificateVersion, error) {
+	s.revocationFailed = append(s.revocationFailed, params)
 	return certificates.CertificateVersion{}, nil
 }
 
@@ -1484,8 +1502,16 @@ func (s *fakeIssuanceStore) RecordEvent(_ context.Context, params certificates.R
 }
 
 type fakeIssuerStore struct {
-	issuer  issuerdomain.Issuer
-	account issuerdomain.ACMEAccount
+	issuer    issuerdomain.Issuer
+	account   issuerdomain.ACMEAccount
+	vaultAuth string
+}
+
+func (s fakeIssuerStore) GetVaultAuthEncrypted(_ context.Context, id string) (string, error) {
+	if s.issuer.ID == id && s.vaultAuth != "" {
+		return s.vaultAuth, nil
+	}
+	return "", storage.ErrNoRows
 }
 
 func (s fakeIssuerStore) Get(_ context.Context, id string) (issuerdomain.Issuer, error) {

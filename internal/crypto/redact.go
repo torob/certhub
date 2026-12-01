@@ -12,10 +12,13 @@ var redactionPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)(authorization\s*:\s*)(?:bearer\s+)?[^\s,;]+`),
 	regexp.MustCompile(`(?i)(cookie\s*:\s*)[^\r\n]+`),
 	regexp.MustCompile(`cth_(?:app|uat|urt)_v1_[A-Za-z0-9_-]+`),
+	// Vault: the X-Vault-Token header, and service, batch, and recovery tokens.
+	regexp.MustCompile(`(?i)(x-vault-token\s*:\s*)[^\s,;]+`),
+	regexp.MustCompile(`\bhv[sbr]\.[A-Za-z0-9_-]{16,}`),
 	regexp.MustCompile(`otpauth://[^\s"'<>]+`),
 	regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`),
-	regexp.MustCompile(`(?i)((?:password|totp_code|totp_secret|code_verifier|state|authorization_code|access_token|refresh_token|token|client_secret)\s*[=:]\s*)[^\s,;&]+`),
-	regexp.MustCompile(`(?i)("?(?:password|totp_code|totp_secret|code_verifier|state|authorization_code|access_token|refresh_token|token|client_secret)"?\s*:\s*")[^"]*(")`),
+	regexp.MustCompile(`(?i)((?:password|totp_code|totp_secret|code_verifier|state|authorization_code|access_token|refresh_token|token|client_secret|client_token|role_id|secret_id)\s*[=:]\s*)[^\s,;&]+`),
+	regexp.MustCompile(`(?i)("?(?:password|totp_code|totp_secret|code_verifier|state|authorization_code|access_token|refresh_token|token|client_secret|client_token|role_id|secret_id)"?\s*:\s*")[^"]*(")`),
 	regexp.MustCompile(`(?i)("alg"\s*:\s*"AES-256-GCM"[^}]*"ciphertext"\s*:\s*")[^"]+(")`),
 }
 

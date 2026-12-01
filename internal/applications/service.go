@@ -75,6 +75,10 @@ type Store interface {
 	ListDomainScopes(context.Context, string, storage.ListOptions) ([]DomainScope, error)
 	CountDomainScopes(context.Context, string, storage.ListOptions) (int64, error)
 	DeleteDomainScope(context.Context, string, string) (bool, error)
+	AddApplicationIssuer(context.Context, AddApplicationIssuerParams) (ApplicationIssuer, error)
+	ListApplicationIssuers(context.Context, string, storage.ListOptions) ([]ApplicationIssuer, error)
+	CountApplicationIssuers(context.Context, string) (int64, error)
+	DeleteApplicationIssuer(context.Context, string, string) (bool, error)
 	UpsertGrant(context.Context, UpsertGrantParams) (UserGrant, error)
 	ListGrants(context.Context, string, storage.ListOptions) ([]UserGrant, error)
 	CountGrants(context.Context, string, storage.ListOptions) (int64, error)
@@ -329,14 +333,15 @@ func (s *Service) DeleteApplication(ctx context.Context, actor Actor, applicatio
 			return classifyWriteError(err)
 		}
 		return txsvc.auditApplicationEvent(ctx, actor.ID, "application_deleted", "application", &deleted.Application.ID, deleted.Application.ID, auditCtx, map[string]any{
-			"application_id":     deleted.Application.ID,
-			"name":               deleted.Application.Name,
-			"display_name":       deleted.Application.DisplayName,
-			"status":             string(deleted.Application.Status),
-			"domain_scope_count": deleted.DomainScopeCount,
-			"token_count":        deleted.TokenCount,
-			"user_grant_count":   deleted.UserGrantCount,
-			"certificate_count":  deleted.CertificateCount,
+			"application_id":       deleted.Application.ID,
+			"name":                 deleted.Application.Name,
+			"display_name":         deleted.Application.DisplayName,
+			"status":               string(deleted.Application.Status),
+			"domain_scope_count":   deleted.DomainScopeCount,
+			"token_count":          deleted.TokenCount,
+			"user_grant_count":     deleted.UserGrantCount,
+			"certificate_count":    deleted.CertificateCount,
+			"allowed_issuer_count": deleted.AllowedIssuerCount,
 		})
 	})
 }

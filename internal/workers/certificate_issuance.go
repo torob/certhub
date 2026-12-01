@@ -21,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	acmedomain "github.com/torob/certhub/internal/acme"
 	"github.com/torob/certhub/internal/certificates"
@@ -29,6 +31,7 @@ import (
 	dnsdomain "github.com/torob/certhub/internal/dnsproviders"
 	issuerdomain "github.com/torob/certhub/internal/issuers"
 	"github.com/torob/certhub/internal/storage"
+	"github.com/torob/certhub/internal/vaultpki"
 )
 
 const (
@@ -57,14 +60,24 @@ type CertificateIssuanceStore interface {
 	MarkDNSChallengePresented(context.Context, certificates.MarkDNSChallengePresentedParams) (certificates.DNSChallengeRecord, error)
 	MarkDNSChallengeCleanup(context.Context, certificates.MarkDNSChallengeCleanupParams) (certificates.DNSChallengeRecord, error)
 	ListDNSChallenges(context.Context, certificates.ListDNSChallengesParams) ([]certificates.DNSChallengeRecord, error)
-	MarkACMERevocationSucceeded(context.Context, certificates.MarkACMERevocationParams) (certificates.CertificateVersion, error)
-	MarkACMERevocationFailed(context.Context, certificates.MarkACMERevocationParams) (certificates.CertificateVersion, error)
+	MarkIssuerRevocationSucceeded(context.Context, certificates.MarkIssuerRevocationParams) (certificates.CertificateVersion, error)
+	MarkIssuerRevocationFailed(context.Context, certificates.MarkIssuerRevocationParams) (certificates.CertificateVersion, error)
 	RecordEvent(context.Context, certificates.RecordEventParams) (certificates.Event, error)
 }
 
 type IssuanceIssuerStore interface {
 	Get(context.Context, string) (issuerdomain.Issuer, error)
 	GetActiveACMEAccount(context.Context, string) (issuerdomain.ACMEAccount, error)
+	GetVaultAuthEncrypted(context.Context, string) (string, error)
+}
+
+// VaultPKI is the Vault PKI client of vault issuers. vaultpki.Client
+// implements it.
+type VaultPKI interface {
+	Login(ctx context.Context, address, authMount string, creds vaultpki.Credentials) (vaultpki.Token, error)
+	Sign(ctx context.Context, req vaultpki.SignRequest) (vaultpki.SignResult, error)
+	Revoke(ctx context.Context, address string, token vaultpki.Token, mount, serial string) error
+	RevokeSelf(ctx context.Context, address string, token vaultpki.Token) error
 }
 
 type IssuanceDNSStore interface {
@@ -79,6 +92,7 @@ type CertificateIssuanceService struct {
 	Issuers              IssuanceIssuerStore
 	DNSProviders         IssuanceDNSStore
 	OrderManager         acmedomain.OrderManager
+	Vault                VaultPKI
 	Cloudflare           dnsdomain.CloudflareChallengeOperator
 	ArvanCloud           dnsdomain.ArvanCloudChallengeOperator
 	KeySet               *security.KeySet
@@ -372,6 +386,8 @@ func (s *CertificateIssuanceService) ready() error {
 	switch {
 	case s == nil, s.Certificates == nil, s.Issuers == nil, s.DNSProviders == nil, s.OrderManager == nil, s.KeySet == nil:
 		return fmt.Errorf("certificate issuance service dependencies are required")
+	case s.Vault == nil:
+		return fmt.Errorf("vault pki client is required")
 	case s.Cloudflare == nil:
 		return fmt.Errorf("cloudflare challenge operator is required")
 	case s.ArvanCloud == nil:
@@ -420,6 +436,9 @@ func (s *CertificateIssuanceService) completeClaimedJob(ctx context.Context, wor
 	// issuers cannot issue, also when their ACME account is still active.
 	if issuer.Status != issuerdomain.StatusActive {
 		return issuanceFailure{code: "issuer_not_configured", err: fmt.Errorf("certificate issuer status is %s; only an active issuer can issue", issuer.Status)}
+	}
+	if issuer.Type == issuerdomain.TypeVault {
+		return s.completeVaultIssuance(ctx, workerID, job, cert, version, issuer)
 	}
 	account, err := s.Issuers.GetActiveACMEAccount(ctx, issuer.ID)
 	if err != nil {
@@ -495,7 +514,7 @@ func (s *CertificateIssuanceService) completeClaimedJob(ctx context.Context, wor
 	_ = s.recordVersionEvent(ctx, job, version.ID, completionEvent, certificates.EventResultSuccess, map[string]any{
 		"certificate_url": bundle.CertificateURL,
 	})
-	material, err := materialFromBundle(bundle, privateKeyPEM, keyFingerprint, s.KeySet)
+	material, err := materialFromDERChain(bundle.DERChain, privateKeyPEM, keyFingerprint, s.KeySet)
 	if err != nil {
 		return err
 	}
@@ -634,6 +653,9 @@ func (s *CertificateIssuanceService) completeRevocationRetry(ctx context.Context
 	if err != nil {
 		return issuanceFailure{code: "issuer_not_configured", err: err}
 	}
+	if issuer.Type == issuerdomain.TypeVault {
+		return s.completeVaultRevocation(ctx, cert, issuer)
+	}
 	account, err := s.Issuers.GetActiveACMEAccount(ctx, issuer.ID)
 	if err != nil {
 		return issuanceFailure{code: "issuer_account_not_configured", err: err}
@@ -659,14 +681,14 @@ func (s *CertificateIssuanceService) completeRevocationRetry(ctx context.Context
 		if version.Status != certificates.VersionStatusRevoked || version.CertPEM == nil {
 			continue
 		}
-		if version.ACMERevocationStatus != nil && *version.ACMERevocationStatus == certificates.ACMERemoteRevocationSucceeded {
+		if version.IssuerRevocationStatus != nil && *version.IssuerRevocationStatus == certificates.IssuerRevocationSucceeded {
 			continue
 		}
 		certDER, err := firstCertificateDER(*version.CertPEM)
 		if err != nil {
 			msg := optionalMessage(err)
-			_, _ = s.Certificates.MarkACMERevocationFailed(ctx, certificates.MarkACMERevocationParams{CertificateVersionID: version.ID, FailureCode: "acme_revocation_certificate_invalid", FailureMessage: msg})
-			retryErr = errors.Join(retryErr, issuanceFailure{code: "acme_revocation_certificate_invalid", err: err})
+			_, _ = s.Certificates.MarkIssuerRevocationFailed(ctx, certificates.MarkIssuerRevocationParams{CertificateVersionID: version.ID, FailureCode: "issuer_revocation_certificate_invalid", FailureMessage: msg})
+			retryErr = errors.Join(retryErr, issuanceFailure{code: "issuer_revocation_certificate_invalid", err: err})
 			continue
 		}
 		orderCtx, cancel := s.orderContext(ctx)
@@ -678,12 +700,12 @@ func (s *CertificateIssuanceService) completeRevocationRetry(ctx context.Context
 		cancel()
 		if err != nil {
 			msg := optionalMessage(err)
-			_, _ = s.Certificates.MarkACMERevocationFailed(ctx, certificates.MarkACMERevocationParams{CertificateVersionID: version.ID, FailureCode: "acme_revocation_failed", FailureMessage: msg})
+			_, _ = s.Certificates.MarkIssuerRevocationFailed(ctx, certificates.MarkIssuerRevocationParams{CertificateVersionID: version.ID, FailureCode: "acme_revocation_failed", FailureMessage: msg})
 			retryErr = errors.Join(retryErr, issuanceFailure{code: "acme_revocation_failed", err: err})
 			continue
 		}
-		if _, err := s.Certificates.MarkACMERevocationSucceeded(ctx, certificates.MarkACMERevocationParams{CertificateVersionID: version.ID}); err != nil {
-			retryErr = errors.Join(retryErr, issuanceFailure{code: "acme_revocation_record_failed", err: err})
+		if _, err := s.Certificates.MarkIssuerRevocationSucceeded(ctx, certificates.MarkIssuerRevocationParams{CertificateVersionID: version.ID}); err != nil {
+			retryErr = errors.Join(retryErr, issuanceFailure{code: "issuer_revocation_record_failed", err: err})
 		}
 	}
 	return retryErr
@@ -960,6 +982,11 @@ func (s *CertificateIssuanceService) markJobChallengesCleanupPending(ctx context
 // jobs that wait for a retry, are never touched.
 func (s *CertificateIssuanceService) cleanupFinishedJobChallenges(ctx context.Context, certificateID string) error {
 	var cleanupErr error
+	// List all records first, then clean each record once. A record that
+	// fails changes to cleanup_failed; cleaning while listing used to find it
+	// again in the cleanup_failed pass and clean it twice in one run.
+	var records []certificates.DNSChallengeRecord
+	seen := map[string]bool{}
 	for _, status := range []certificates.DNSChallengeStatus{
 		certificates.DNSChallengeStatusPresented,
 		certificates.DNSChallengeStatusValidated,
@@ -967,7 +994,7 @@ func (s *CertificateIssuanceService) cleanupFinishedJobChallenges(ctx context.Co
 		certificates.DNSChallengeStatusCleanupFailed,
 	} {
 		status := status
-		records, err := s.Certificates.ListDNSChallenges(ctx, certificates.ListDNSChallengesParams{
+		listed, err := s.Certificates.ListDNSChallenges(ctx, certificates.ListDNSChallengesParams{
 			CertificateID:             &certificateID,
 			Status:                    &status,
 			ExcludeActiveIssuanceJobs: true,
@@ -977,9 +1004,14 @@ func (s *CertificateIssuanceService) cleanupFinishedJobChallenges(ctx context.Co
 			cleanupErr = errors.Join(cleanupErr, issuanceFailure{code: "dns_challenge_record_read_failed", err: err})
 			continue
 		}
-		cleanupErr = errors.Join(cleanupErr, s.cleanupChallenges(ctx, records))
+		for _, record := range listed {
+			if !seen[record.ID] {
+				seen[record.ID] = true
+				records = append(records, record)
+			}
+		}
 	}
-	return cleanupErr
+	return errors.Join(cleanupErr, s.cleanupChallenges(ctx, records))
 }
 
 func (s *CertificateIssuanceService) cleanupChallenges(ctx context.Context, records []certificates.DNSChallengeRecord) error {
@@ -1382,16 +1414,18 @@ type parsedMaterial struct {
 	etag         string
 }
 
-func materialFromBundle(bundle acmedomain.CertificateBundle, privateKeyPEM, keyFingerprint string, keys *security.KeySet) (parsedMaterial, error) {
-	if len(bundle.DERChain) == 0 {
+// materialFromDERChain builds the stored material from a DER chain: the
+// leaf first, then the CA certificates. ACME and vault issuers share it.
+func materialFromDERChain(derChain [][]byte, privateKeyPEM, keyFingerprint string, keys *security.KeySet) (parsedMaterial, error) {
+	if len(derChain) == 0 {
 		return parsedMaterial{}, issuanceFailure{code: "acme_certificate_empty", err: errors.New("acme returned no certificate chain")}
 	}
-	leaf, err := x509.ParseCertificate(bundle.DERChain[0])
+	leaf, err := x509.ParseCertificate(derChain[0])
 	if err != nil {
 		return parsedMaterial{}, issuanceFailure{code: "acme_certificate_invalid", err: err}
 	}
 	var certPEM, chainPEM, fullchainPEM strings.Builder
-	for i, der := range bundle.DERChain {
+	for i, der := range derChain {
 		encoded := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
 		if i == 0 {
 			certPEM.WriteString(encoded)
@@ -1455,7 +1489,8 @@ func retryableIssuanceFailure(code string) bool {
 		"dns_provider_credentials_unavailable", "dns_provider_zone_not_found", "dns_propagation_timeout",
 		"acme_order_fetch_failed", "acme_order_create_failed", "acme_order_wait_failed", "acme_authorization_fetch_failed",
 		"acme_finalize_failed", "acme_certificate_fetch_failed", "issuer_account_unavailable",
-		"acme_revocation_failed", "acme_revocation_record_failed", "dns_challenge_cleanup_failed":
+		"acme_revocation_failed", "issuer_revocation_record_failed", "dns_challenge_cleanup_failed",
+		"vault_login_failed", "vault_sign_failed", "vault_revocation_failed":
 		return true
 	default:
 		return false
@@ -1496,14 +1531,45 @@ func sanitizedFailure(err error) (string, string) {
 		code = failure.code
 		redactions = failure.redactions
 	}
-	message := security.RedactValues(err.Error(), redactions...)
+	message := singleLineMessage(security.RedactValues(err.Error(), redactions...), maxFailureMessageBytes)
 	if message == "" {
 		message = code
 	}
-	if len(message) > 2048 {
-		message = message[:2048]
-	}
 	return code, message
+}
+
+// maxFailureMessageBytes is the limit of the stored failure messages.
+const maxFailureMessageBytes = 2048
+
+// singleLineMessage makes an error text safe to store. errors.Join puts each
+// error on its own line, and the repository and the database refuse control
+// characters, so a multi-line message used to fail FailIssuanceJob and left
+// the job running until its lease ended. It joins the lines with "; ",
+// replaces other control characters with spaces, and cuts the text at a
+// character boundary, so the result is valid UTF-8 and at most maxBytes long.
+func singleLineMessage(value string, maxBytes int) string {
+	lines := strings.Split(value, "\n")
+	parts := make([]string, 0, len(lines))
+	for _, line := range lines {
+		line = strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) {
+				return ' '
+			}
+			return r
+		}, line)
+		if line = strings.Join(strings.Fields(line), " "); line != "" {
+			parts = append(parts, line)
+		}
+	}
+	out := strings.Join(parts, "; ")
+	if len(out) > maxBytes {
+		cut := maxBytes
+		for cut > 0 && !utf8.RuneStart(out[cut]) {
+			cut--
+		}
+		out = out[:cut]
+	}
+	return out
 }
 
 func issuanceFailureMetadata(err error) map[string]any {

@@ -56,32 +56,32 @@ type apiCertificate struct {
 }
 
 type apiCertificateVersion struct {
-	ID                           string     `json:"id"`
-	CertificateID                string     `json:"certificate_id"`
-	Version                      int        `json:"version"`
-	Status                       string     `json:"status"`
-	Reason                       string     `json:"reason"`
-	NotBefore                    *time.Time `json:"not_before,omitempty"`
-	NotAfter                     *time.Time `json:"not_after,omitempty"`
-	SerialNumber                 *string    `json:"serial_number,omitempty"`
-	FingerprintSHA256            *string    `json:"fingerprint_sha256,omitempty"`
-	KeyFingerprintSHA256         *string    `json:"key_fingerprint_sha256,omitempty"`
-	MaterialETag                 *string    `json:"material_etag,omitempty"`
-	RevocationReason             *string    `json:"revocation_reason,omitempty"`
-	RevokedAt                    *time.Time `json:"revoked_at,omitempty"`
-	RevokedByUserID              *string    `json:"revoked_by_user_id,omitempty"`
-	ACMERevocationStatus         *string    `json:"acme_revocation_status,omitempty"`
-	ACMERevocationAttempts       int        `json:"acme_revocation_attempts"`
-	ACMERevokedAt                *time.Time `json:"acme_revoked_at,omitempty"`
-	ACMERevocationFailureCode    *string    `json:"acme_revocation_failure_code,omitempty"`
-	ACMERevocationFailureMessage *string    `json:"acme_revocation_failure_message,omitempty"`
-	CreatedAt                    time.Time  `json:"created_at"`
-	UpdatedAt                    time.Time  `json:"updated_at"`
-	StartedAt                    *time.Time `json:"started_at,omitempty"`
-	CompletedAt                  *time.Time `json:"completed_at,omitempty"`
-	IssuedAt                     *time.Time `json:"issued_at,omitempty"`
-	FailureCode                  *string    `json:"failure_code,omitempty"`
-	FailureMessage               *string    `json:"failure_message,omitempty"`
+	ID                             string     `json:"id"`
+	CertificateID                  string     `json:"certificate_id"`
+	Version                        int        `json:"version"`
+	Status                         string     `json:"status"`
+	Reason                         string     `json:"reason"`
+	NotBefore                      *time.Time `json:"not_before,omitempty"`
+	NotAfter                       *time.Time `json:"not_after,omitempty"`
+	SerialNumber                   *string    `json:"serial_number,omitempty"`
+	FingerprintSHA256              *string    `json:"fingerprint_sha256,omitempty"`
+	KeyFingerprintSHA256           *string    `json:"key_fingerprint_sha256,omitempty"`
+	MaterialETag                   *string    `json:"material_etag,omitempty"`
+	RevocationReason               *string    `json:"revocation_reason,omitempty"`
+	RevokedAt                      *time.Time `json:"revoked_at,omitempty"`
+	RevokedByUserID                *string    `json:"revoked_by_user_id,omitempty"`
+	IssuerRevocationStatus         *string    `json:"issuer_revocation_status,omitempty"`
+	IssuerRevocationAttempts       int        `json:"issuer_revocation_attempts"`
+	IssuerRevokedAt                *time.Time `json:"issuer_revoked_at,omitempty"`
+	IssuerRevocationFailureCode    *string    `json:"issuer_revocation_failure_code,omitempty"`
+	IssuerRevocationFailureMessage *string    `json:"issuer_revocation_failure_message,omitempty"`
+	CreatedAt                      time.Time  `json:"created_at"`
+	UpdatedAt                      time.Time  `json:"updated_at"`
+	StartedAt                      *time.Time `json:"started_at,omitempty"`
+	CompletedAt                    *time.Time `json:"completed_at,omitempty"`
+	IssuedAt                       *time.Time `json:"issued_at,omitempty"`
+	FailureCode                    *string    `json:"failure_code,omitempty"`
+	FailureMessage                 *string    `json:"failure_message,omitempty"`
 }
 
 type apiCertificateEvent struct {
@@ -568,6 +568,11 @@ func writeCertificateError(w http.ResponseWriter, err error) (int, string) {
 		status, code, message = http.StatusForbidden, "application_access_denied", "The authenticated identity is not allowed to access this resource."
 	case errors.Is(err, certdomain.ErrDomainNotAuthorized):
 		status, code, message = http.StatusForbidden, "domain_not_authorized", "Requested domains are not authorized for this Application."
+	case errors.Is(err, certdomain.ErrIssuerNotAuthorized):
+		status, code, message = http.StatusForbidden, "issuer_not_authorized", "The issuer is not on this Application's issuer allowlist."
+	case errors.Is(err, certdomain.ErrKeyTypeNotSupported):
+		status, code, message = http.StatusBadRequest, "invalid_request", "The issuer does not support this key_type."
+		details = map[string]any{"fields": []map[string]any{{"field": "key_type", "code": "unsupported_key_type", "message": "Vault issuers support only ecdsa-p256 and ecdsa-p384."}}}
 	case errors.Is(err, certdomain.ErrNotFound):
 		status, code, message = http.StatusNotFound, "certificate_not_found", "Resource does not exist or is not visible."
 	case errors.Is(err, certdomain.ErrIssuerNotConfigured):
@@ -753,34 +758,34 @@ func serializeCertificate(cert certdomain.Certificate) apiCertificate {
 
 func serializeCertificateVersion(version certdomain.CertificateVersion) apiCertificateVersion {
 	out := apiCertificateVersion{
-		ID:                           version.ID,
-		CertificateID:                version.CertificateID,
-		Version:                      version.Version,
-		Status:                       string(version.Status),
-		Reason:                       string(version.Reason),
-		NotBefore:                    version.NotBefore,
-		NotAfter:                     version.NotAfter,
-		SerialNumber:                 version.SerialNumber,
-		FingerprintSHA256:            version.FingerprintSHA256,
-		KeyFingerprintSHA256:         version.KeyFingerprintSHA256,
-		MaterialETag:                 version.MaterialETag,
-		RevokedAt:                    version.RevokedAt,
-		RevokedByUserID:              version.RevokedByUserID,
-		ACMERevocationAttempts:       version.ACMERevocationAttempts,
-		ACMERevokedAt:                version.ACMERevokedAt,
-		ACMERevocationFailureCode:    version.ACMERevocationFailureCode,
-		ACMERevocationFailureMessage: version.ACMERevocationFailureMessage,
-		CreatedAt:                    version.CreatedAt,
-		UpdatedAt:                    version.UpdatedAt,
-		StartedAt:                    version.StartedAt,
-		CompletedAt:                  version.CompletedAt,
-		IssuedAt:                     version.IssuedAt,
-		FailureCode:                  version.FailureCode,
-		FailureMessage:               version.FailureMessage,
+		ID:                             version.ID,
+		CertificateID:                  version.CertificateID,
+		Version:                        version.Version,
+		Status:                         string(version.Status),
+		Reason:                         string(version.Reason),
+		NotBefore:                      version.NotBefore,
+		NotAfter:                       version.NotAfter,
+		SerialNumber:                   version.SerialNumber,
+		FingerprintSHA256:              version.FingerprintSHA256,
+		KeyFingerprintSHA256:           version.KeyFingerprintSHA256,
+		MaterialETag:                   version.MaterialETag,
+		RevokedAt:                      version.RevokedAt,
+		RevokedByUserID:                version.RevokedByUserID,
+		IssuerRevocationAttempts:       version.IssuerRevocationAttempts,
+		IssuerRevokedAt:                version.IssuerRevokedAt,
+		IssuerRevocationFailureCode:    version.IssuerRevocationFailureCode,
+		IssuerRevocationFailureMessage: version.IssuerRevocationFailureMessage,
+		CreatedAt:                      version.CreatedAt,
+		UpdatedAt:                      version.UpdatedAt,
+		StartedAt:                      version.StartedAt,
+		CompletedAt:                    version.CompletedAt,
+		IssuedAt:                       version.IssuedAt,
+		FailureCode:                    version.FailureCode,
+		FailureMessage:                 version.FailureMessage,
 	}
-	if version.ACMERevocationStatus != nil {
-		raw := string(*version.ACMERevocationStatus)
-		out.ACMERevocationStatus = &raw
+	if version.IssuerRevocationStatus != nil {
+		raw := string(*version.IssuerRevocationStatus)
+		out.IssuerRevocationStatus = &raw
 	}
 	if version.RevocationReason != nil {
 		raw := string(*version.RevocationReason)

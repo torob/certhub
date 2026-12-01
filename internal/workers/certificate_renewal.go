@@ -24,6 +24,7 @@ type CertificateRenewalStore interface {
 
 type CertificateRenewalApplicationStore interface {
 	ListDomainScopes(context.Context, string, storage.ListOptions) ([]appdomain.DomainScope, error)
+	ApplicationIssuerAllowed(context.Context, string, string) (bool, error)
 }
 
 type CertificateRenewalConfig struct {
@@ -116,6 +117,15 @@ func enqueueDueCertificateRenewals(ctx context.Context, store CertificateRenewal
 			continue
 		}
 		if !covered {
+			continue
+		}
+		// An application renews only with an issuer on its allowlist.
+		allowed, err := apps.ApplicationIssuerAllowed(ctx, candidate.ApplicationID, candidate.IssuerID)
+		if err != nil {
+			joined = errors.Join(joined, err)
+			continue
+		}
+		if !allowed {
 			continue
 		}
 		version, err := store.CreateIssuingVersion(ctx, certificates.CreateIssuingVersionParams{

@@ -168,6 +168,9 @@ type DeleteApplicationResult struct {
 	TokenCount       int64
 	UserGrantCount   int64
 	CertificateCount int64
+	// AllowedIssuerCount is the number of issuer allowlist entries that the
+	// delete removes (by cascade).
+	AllowedIssuerCount int64
 }
 
 func (r Repository) Create(ctx context.Context, params CreateApplicationParams) (Application, error) {
@@ -283,7 +286,7 @@ for update`, applicationID)
 	}
 
 	var activeJobs, issuingVersions, uncleanChallenges, activeCertificates int64
-	var domainScopes, tokens, userGrants, certificates int64
+	var domainScopes, tokens, userGrants, certificates, allowedIssuers int64
 	if err := r.db.QueryRow(ctx, `
 select
     (select count(*)
@@ -323,7 +326,8 @@ select
     (select count(*) from application_domain_scopes where application_id = $1),
     (select count(*) from application_tokens where application_id = $1),
     (select count(*) from application_user_grants where application_id = $1),
-    (select count(*) from certificates where application_id = $1)`, applicationID).
+    (select count(*) from certificates where application_id = $1),
+    (select count(*) from application_issuers where application_id = $1)`, applicationID).
 		Scan(
 			&activeJobs,
 			&issuingVersions,
@@ -333,6 +337,7 @@ select
 			&tokens,
 			&userGrants,
 			&certificates,
+			&allowedIssuers,
 		); err != nil {
 		return DeleteApplicationResult{}, fmt.Errorf("inspect application deletion blockers: %w", err)
 	}
@@ -353,6 +358,8 @@ select
 		TokenCount:       tokens,
 		UserGrantCount:   userGrants,
 		CertificateCount: certificates,
+
+		AllowedIssuerCount: allowedIssuers,
 	}
 	tag, err := r.db.Exec(ctx, `delete from applications where id = $1`, applicationID)
 	if err != nil {

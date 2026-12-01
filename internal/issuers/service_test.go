@@ -10,7 +10,9 @@ import (
 	"github.com/torob/certhub/internal/acme"
 	"github.com/torob/certhub/internal/audit"
 	security "github.com/torob/certhub/internal/crypto"
+	"github.com/torob/certhub/internal/storage"
 	"github.com/torob/certhub/internal/users"
+	"github.com/torob/certhub/internal/vaultpki"
 )
 
 func TestCreateIssuerCreatesEncryptedACMEAccountAndAuditsNoSecret(t *testing.T) {
@@ -117,26 +119,54 @@ func (s staticRegistrar) RegisterOrReuseAccount(context.Context, acme.AccountReg
 }
 
 type issuerServiceStore struct {
-	now     time.Time
-	issuer  Issuer
-	created CreateIssuerParams
-	account CreateACMEAccountParams
+	now          time.Time
+	issuer       Issuer
+	created      CreateIssuerParams
+	createCalls  int
+	updateCalls  int
+	account      CreateACMEAccountParams
+	vaultAuth    string
+	replacedAuth []string
 }
 
 func (s *issuerServiceStore) Create(_ context.Context, params CreateIssuerParams) (Issuer, error) {
 	s.created = params
+	s.createCalls++
+	if params.ID == "" {
+		params.ID = "22345678-1234-4234-9234-123456789abc"
+	}
+	if err := validateCreateIssuer(&params); err != nil {
+		return Issuer{}, err
+	}
 	s.issuer = Issuer{
-		ID:                   "22345678-1234-4234-9234-123456789abc",
+		ID:                   params.ID,
 		Name:                 params.Name,
 		Type:                 params.Type,
 		DirectoryURL:         params.DirectoryURL,
 		IsDefault:            params.IsDefault,
 		Status:               params.Status,
-		RenewalWindowSeconds: 2592000,
+		RenewalWindowSeconds: params.RenewalWindowSeconds,
 		ContactEmail:         strings.ToLower(params.ContactEmail),
 		CreatedAt:            s.now,
 		UpdatedAt:            s.now,
 	}
+	if params.Vault != nil {
+		s.vaultAuth = params.Vault.AuthEncrypted
+		s.issuer.Vault = &VaultConfig{Address: params.Vault.Address, Mount: params.Vault.Mount, Role: params.Vault.Role, AuthMount: params.Vault.AuthMount, AuthUpdatedAt: s.now}
+	}
+	return s.issuer, nil
+}
+
+func (s *issuerServiceStore) GetVaultAuthEncrypted(context.Context, string) (string, error) {
+	if s.vaultAuth == "" {
+		return "", storage.ErrNoRows
+	}
+	return s.vaultAuth, nil
+}
+
+func (s *issuerServiceStore) ReplaceVaultAuth(_ context.Context, _ string, encrypted string) (Issuer, error) {
+	s.vaultAuth = encrypted
+	s.replacedAuth = append(s.replacedAuth, encrypted)
 	return s.issuer, nil
 }
 
@@ -149,6 +179,13 @@ func (s *issuerServiceStore) List(context.Context, ListIssuersParams) ([]Issuer,
 func (s *issuerServiceStore) Count(context.Context, ListIssuersParams) (int64, error) { return 1, nil }
 
 func (s *issuerServiceStore) Update(_ context.Context, _ string, params UpdateIssuerParams) (Issuer, error) {
+	s.updateCalls++
+	if params.VaultAddress.Set {
+		s.issuer.Vault.Address = *params.VaultAddress.Value
+	}
+	if params.VaultAuthMount.Set {
+		s.issuer.Vault.AuthMount = *params.VaultAuthMount.Value
+	}
 	if params.IsDefault.Set {
 		s.issuer.IsDefault = params.IsDefault.Value
 	}
@@ -180,4 +217,248 @@ type issuerAuditStore struct {
 func (s *issuerAuditStore) Append(_ context.Context, params audit.AppendEventParams) (audit.Event, error) {
 	s.events = append(s.events, params)
 	return audit.Event{}, nil
+}
+
+const (
+	vaultRoleIDCanary   = "role-id-SERVICE-CANARY"
+	vaultSecretIDCanary = "secret-id-SERVICE-CANARY"
+)
+
+type fakeVaultAuthenticator struct {
+	err         error
+	logins      []string
+	revokedSelf int
+	lastCreds   vaultpki.Credentials
+}
+
+func (f *fakeVaultAuthenticator) Login(_ context.Context, address, authMount string, creds vaultpki.Credentials) (vaultpki.Token, error) {
+	f.logins = append(f.logins, address+"|"+authMount)
+	f.lastCreds = creds
+	if f.err != nil {
+		return vaultpki.Token{}, f.err
+	}
+	return vaultpki.Token{}, nil
+}
+
+func (f *fakeVaultAuthenticator) RevokeSelf(context.Context, string, vaultpki.Token) error {
+	f.revokedSelf++
+	return nil
+}
+
+func newVaultIssuerService(t *testing.T, vault *fakeVaultAuthenticator) (*Service, *issuerServiceStore, *issuerAuditStore, *security.KeySet) {
+	t.Helper()
+	keys, err := security.NewKeySet(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &issuerServiceStore{now: time.Now().UTC()}
+	auditRepo := &issuerAuditStore{}
+	return NewService(ServiceConfig{Repository: store, AuditRepository: auditRepo, VaultAuthenticator: vault, KeySet: keys}), store, auditRepo, keys
+}
+
+func adminActor() Actor {
+	return Actor{ID: "12345678-1234-4234-9234-123456789abc", GlobalRole: users.GlobalRoleAdmin}
+}
+
+func vaultCreateParams() CreateIssuerParams {
+	return CreateIssuerParams{
+		Name:                 "torob_pki_trob_ir",
+		Type:                 TypeVault,
+		RenewalWindowSeconds: 1296000,
+		Vault: &CreateVaultParams{
+			Address:     "https://vault-pki.torob.ir:8443",
+			Mount:       "torob-intermediates",
+			Role:        "leaf-trob-ir",
+			Credentials: vaultpki.Credentials{RoleID: vaultRoleIDCanary, SecretID: vaultSecretIDCanary},
+		},
+	}
+}
+
+func TestCreateVaultIssuerTestsLoginAndStoresSealedCredentials(t *testing.T) {
+	vault := &fakeVaultAuthenticator{}
+	service, store, auditRepo, keys := newVaultIssuerService(t, vault)
+	issuer, err := service.CreateIssuer(context.Background(), adminActor(), vaultCreateParams(), AuditContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if issuer.Type != TypeVault || issuer.Status != StatusActive || issuer.IsDefault {
+		t.Fatalf("issuer = %#v", issuer)
+	}
+	if len(vault.logins) != 1 || vault.logins[0] != "https://vault-pki.torob.ir:8443|approle" || vault.revokedSelf != 1 {
+		t.Fatalf("login test = %#v revoke-self=%d", vault.logins, vault.revokedSelf)
+	}
+	if store.created.Vault.Credentials != (vaultpki.Credentials{}) {
+		t.Fatal("plain credentials reached the repository")
+	}
+	if strings.Contains(store.vaultAuth, vaultSecretIDCanary) || strings.Contains(store.vaultAuth, vaultRoleIDCanary) {
+		t.Fatalf("credentials were not sealed: %s", store.vaultAuth)
+	}
+	creds, err := OpenVaultCredentials(keys, issuer.ID, store.vaultAuth)
+	if err != nil || creds.RoleID != vaultRoleIDCanary || creds.SecretID != vaultSecretIDCanary {
+		t.Fatalf("sealed credentials do not open with the issuer AAD: %v", err)
+	}
+	if _, err := OpenVaultCredentials(keys, "32345678-1234-4234-9234-123456789abc", store.vaultAuth); err == nil {
+		t.Fatal("sealed credentials opened with another issuer ID")
+	}
+	auditJSON, _ := json.Marshal(auditRepo.events)
+	for _, canary := range []string{vaultRoleIDCanary, vaultSecretIDCanary, store.vaultAuth} {
+		if strings.Contains(string(auditJSON), canary) {
+			t.Fatalf("audit leaks credentials: %s", auditJSON)
+		}
+	}
+	if len(auditRepo.events) != 1 || auditRepo.events[0].Action != "issuer_created" {
+		t.Fatalf("audit events = %#v", auditRepo.events)
+	}
+}
+
+func TestCreateVaultIssuerRefusesWhenLoginFails(t *testing.T) {
+	for name, tt := range map[string]struct {
+		err  error
+		want error
+	}{
+		"rejected":    {err: &vaultpki.Error{Op: vaultpki.OpLogin, StatusCode: 400}, want: ErrVaultLoginRejected},
+		"unavailable": {err: &vaultpki.Error{Op: vaultpki.OpLogin, StatusCode: 503}, want: ErrUpstreamDependency},
+		"network":     {err: &vaultpki.Error{Op: vaultpki.OpLogin}, want: ErrUpstreamDependency},
+	} {
+		t.Run(name, func(t *testing.T) {
+			service, store, _, _ := newVaultIssuerService(t, &fakeVaultAuthenticator{err: tt.err})
+			_, err := service.CreateIssuer(context.Background(), adminActor(), vaultCreateParams(), AuditContext{})
+			if err != tt.want {
+				t.Fatalf("err = %v, want %v", err, tt.want)
+			}
+			if store.createCalls != 0 {
+				t.Fatal("issuer was stored after a failed login test")
+			}
+		})
+	}
+}
+
+func TestCreateVaultIssuerRefusesInvalidInputBeforeLogin(t *testing.T) {
+	for name, mutate := range map[string]func(*CreateIssuerParams){
+		"default":             func(p *CreateIssuerParams) { p.IsDefault = true },
+		"contact email":       func(p *CreateIssuerParams) { p.ContactEmail = "ops@example.com" },
+		"directory url":       func(p *CreateIssuerParams) { p.DirectoryURL = "https://acme.example/dir" },
+		"no renewal window":   func(p *CreateIssuerParams) { p.RenewalWindowSeconds = 0 },
+		"empty secret id":     func(p *CreateIssuerParams) { p.Vault.Credentials.SecretID = "" },
+		"secret with newline": func(p *CreateIssuerParams) { p.Vault.Credentials.SecretID = "a\nb" },
+		"untrimmed role id":   func(p *CreateIssuerParams) { p.Vault.Credentials.RoleID = " role" },
+		"bad mount":           func(p *CreateIssuerParams) { p.Vault.Mount = "pki/int" },
+		"no vault fields":     func(p *CreateIssuerParams) { p.Vault = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			vault := &fakeVaultAuthenticator{}
+			service, store, _, _ := newVaultIssuerService(t, vault)
+			params := vaultCreateParams()
+			mutate(&params)
+			if _, err := service.CreateIssuer(context.Background(), adminActor(), params, AuditContext{}); err != ErrInvalidRequest {
+				t.Fatalf("err = %v", err)
+			}
+			if len(vault.logins) != 0 || store.createCalls != 0 {
+				t.Fatalf("invalid input reached Vault (%d) or the store (%d)", len(vault.logins), store.createCalls)
+			}
+		})
+	}
+}
+
+func TestCreateVaultIssuerRequiresAdmin(t *testing.T) {
+	vault := &fakeVaultAuthenticator{}
+	service, _, _, _ := newVaultIssuerService(t, vault)
+	_, err := service.CreateIssuer(context.Background(), Actor{ID: "12345678-1234-4234-9234-123456789abc", GlobalRole: users.GlobalRoleUser}, vaultCreateParams(), AuditContext{})
+	if err != ErrForbidden || len(vault.logins) != 0 {
+		t.Fatalf("err = %v logins = %d", err, len(vault.logins))
+	}
+}
+
+func TestUpdateVaultIssuerReplacesCredentialsTogetherAfterLoginTest(t *testing.T) {
+	vault := &fakeVaultAuthenticator{}
+	service, store, auditRepo, keys := newVaultIssuerService(t, vault)
+	issuer, err := service.CreateIssuer(context.Background(), adminActor(), vaultCreateParams(), AuditContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditRepo.events = nil
+	newCreds := vaultpki.Credentials{RoleID: "new-role-id", SecretID: "new-secret-id-CANARY"}
+	if _, err := service.UpdateIssuer(context.Background(), adminActor(), issuer.ID, UpdateIssuerParams{VaultCredentials: &newCreds}, AuditContext{}); err != nil {
+		t.Fatal(err)
+	}
+	if vault.lastCreds != newCreds || len(store.replacedAuth) != 1 {
+		t.Fatalf("login used %v, replaced %d", vault.lastCreds.RoleID, len(store.replacedAuth))
+	}
+	opened, err := OpenVaultCredentials(keys, issuer.ID, store.vaultAuth)
+	if err != nil || opened != newCreds {
+		t.Fatalf("stored credentials = %v, %v", opened.RoleID, err)
+	}
+	if store.updateCalls != 0 {
+		t.Fatal("a credentials-only change must not run a field update")
+	}
+	if len(auditRepo.events) != 1 || auditRepo.events[0].Action != "issuer_credentials_replaced" {
+		t.Fatalf("audit events = %#v", auditRepo.events)
+	}
+	if strings.Contains(string(auditRepo.events[0].Metadata), "CANARY") {
+		t.Fatalf("audit leaks credentials: %s", auditRepo.events[0].Metadata)
+	}
+}
+
+func TestUpdateVaultIssuerAddressTestsLoginWithStoredCredentials(t *testing.T) {
+	vault := &fakeVaultAuthenticator{}
+	service, store, _, _ := newVaultIssuerService(t, vault)
+	issuer, err := service.CreateIssuer(context.Background(), adminActor(), vaultCreateParams(), AuditContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newAddress := "https://vault-pki-2.torob.ir:8443"
+	if _, err := service.UpdateIssuer(context.Background(), adminActor(), issuer.ID, UpdateIssuerParams{VaultAddress: storage.SetString(newAddress)}, AuditContext{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := vault.logins[len(vault.logins)-1]; got != newAddress+"|approle" || vault.lastCreds.SecretID != vaultSecretIDCanary {
+		t.Fatalf("login = %s", got)
+	}
+	if len(store.replacedAuth) != 0 || store.issuer.Vault.Address != newAddress {
+		t.Fatalf("address update: replaced=%d address=%s", len(store.replacedAuth), store.issuer.Vault.Address)
+	}
+	// A failed login test refuses the change.
+	vault.err = &vaultpki.Error{Op: vaultpki.OpLogin, StatusCode: 403}
+	if _, err := service.UpdateIssuer(context.Background(), adminActor(), issuer.ID, UpdateIssuerParams{VaultAuthMount: storage.SetString("approle2")}, AuditContext{}); err != ErrVaultLoginRejected {
+		t.Fatalf("err = %v", err)
+	}
+	if store.issuer.Vault.AuthMount != "approle" {
+		t.Fatal("auth mount changed after a failed login test")
+	}
+}
+
+func TestUpdateVaultIssuerRefusesDefaultAndContactEmail(t *testing.T) {
+	vault := &fakeVaultAuthenticator{}
+	service, _, _, _ := newVaultIssuerService(t, vault)
+	issuer, err := service.CreateIssuer(context.Background(), adminActor(), vaultCreateParams(), AuditContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, params := range map[string]UpdateIssuerParams{
+		"default":       {IsDefault: storage.SetBool(true)},
+		"contact email": {ContactEmail: storage.SetString("ops@example.com")},
+		"bad address":   {VaultAddress: storage.SetString("http://vault.example.com")},
+		"bad secret":    {VaultCredentials: &vaultpki.Credentials{RoleID: "r", SecretID: ""}},
+	} {
+		if _, err := service.UpdateIssuer(context.Background(), adminActor(), issuer.ID, params, AuditContext{}); err != ErrInvalidRequest {
+			t.Fatalf("%s: err = %v", name, err)
+		}
+	}
+	// default=false is allowed: a vault issuer is never the default.
+	if _, err := service.UpdateIssuer(context.Background(), adminActor(), issuer.ID, UpdateIssuerParams{IsDefault: storage.SetBool(false)}, AuditContext{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUpdateACMEIssuerRefusesVaultFields(t *testing.T) {
+	service, store, _, _ := newVaultIssuerService(t, &fakeVaultAuthenticator{})
+	store.issuer = Issuer{ID: "22345678-1234-4234-9234-123456789abc", Type: TypeACME}
+	for _, params := range []UpdateIssuerParams{
+		{VaultAddress: storage.SetString("https://vault.example.com")},
+		{VaultAuthMount: storage.SetString("approle")},
+		{VaultCredentials: &vaultpki.Credentials{RoleID: "r", SecretID: "s"}},
+	} {
+		if _, err := service.UpdateIssuer(context.Background(), adminActor(), store.issuer.ID, params, AuditContext{}); err != ErrInvalidRequest {
+			t.Fatalf("err = %v", err)
+		}
+	}
 }

@@ -392,10 +392,13 @@ func (r *Reconciler) handleBackendError(ctx context.Context, cert *CerthubCertif
 			r.emit(ctx, cert, "Warning", "CertificateRevoked", apiErr.Envelope.Message)
 		}
 		return backendResult(resultReason, code, 0), nil
-	case certerrors.CodeDomainNotAuthorized, certerrors.CodeApplicationSourceIPDenied, certerrors.CodeApplicationTokenRequired, certerrors.CodeInvalidToken:
+	case certerrors.CodeDomainNotAuthorized, certerrors.CodeIssuerNotAuthorized, certerrors.CodeApplicationSourceIPDenied, certerrors.CodeApplicationTokenRequired, certerrors.CodeInvalidToken:
 		message := "Certhub Application is not authorized for this certificate"
-		if code == certerrors.CodeApplicationSourceIPDenied {
+		switch code {
+		case certerrors.CodeApplicationSourceIPDenied:
 			message = "operator source IP is outside the Certhub Application trusted source CIDRs"
+		case certerrors.CodeIssuerNotAuthorized:
+			message = "the issuer is not on the Certhub Application issuer allowlist"
 		}
 		previousStatus := cloneCertificateStatus(cert.Status)
 		r.setStatus(cert, PhaseFailed, message,

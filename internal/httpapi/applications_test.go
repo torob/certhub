@@ -421,6 +421,7 @@ func httpFakeApplication(now time.Time, cidrs []string) appdomain.Application {
 }
 
 type httpAppFakeStore struct {
+	issuerEntries []appdomain.ApplicationIssuer
 	application   appdomain.Application
 	tokenIdentity appdomain.TokenIdentity
 	createdToken  appdomain.CreateTokenParams
@@ -573,4 +574,28 @@ type httpAppFakeAudit struct {
 func (f *httpAppFakeAudit) Append(_ context.Context, params auditdomain.AppendEventParams) (auditdomain.Event, error) {
 	f.events = append(f.events, params)
 	return auditdomain.Event{}, nil
+}
+
+func (f *httpAppFakeStore) AddApplicationIssuer(_ context.Context, params appdomain.AddApplicationIssuerParams) (appdomain.ApplicationIssuer, error) {
+	entry := appdomain.ApplicationIssuer{ApplicationID: params.ApplicationID, IssuerID: params.IssuerID, IssuerName: "pebble_e2e", IssuerType: "acme", IssuerStatus: "active", CreatedAt: time.Now().UTC(), CreatedByUserID: params.CreatedByUserID}
+	f.issuerEntries = append(f.issuerEntries, entry)
+	return entry, nil
+}
+
+func (f *httpAppFakeStore) ListApplicationIssuers(context.Context, string, storage.ListOptions) ([]appdomain.ApplicationIssuer, error) {
+	return append([]appdomain.ApplicationIssuer(nil), f.issuerEntries...), nil
+}
+
+func (f *httpAppFakeStore) CountApplicationIssuers(context.Context, string) (int64, error) {
+	return int64(len(f.issuerEntries)), nil
+}
+
+func (f *httpAppFakeStore) DeleteApplicationIssuer(_ context.Context, _ string, issuerID string) (bool, error) {
+	for i, entry := range f.issuerEntries {
+		if entry.IssuerID == issuerID {
+			f.issuerEntries = append(f.issuerEntries[:i], f.issuerEntries[i+1:]...)
+			return true, nil
+		}
+	}
+	return false, nil
 }

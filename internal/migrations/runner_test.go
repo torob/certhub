@@ -20,12 +20,12 @@ import (
 	migrationfs "github.com/torob/certhub/migrations/postgres"
 )
 
-func TestLatestVersionFindsCertificateSANsByteOrderMigration(t *testing.T) {
+func TestLatestVersionFindsApplicationIssuerAllowlistMigration(t *testing.T) {
 	latest, err := NewRunner(DefaultDir).LatestVersion()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if latest != 6 {
+	if latest != 9 {
 		t.Fatalf("latest version = %d", latest)
 	}
 }
@@ -35,7 +35,7 @@ func TestEmbeddedPostgresMigrationsAreOrdered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"00001_initial_schema.sql", "00002_certificate_enabled.sql", "00003_certificate_hard_delete.sql", "00004_audit_independence_and_hard_delete.sql", "00005_application_hard_delete.sql", "00006_certificate_sans_byte_order.sql"}
+	want := []string{"00001_initial_schema.sql", "00002_certificate_enabled.sql", "00003_certificate_hard_delete.sql", "00004_audit_independence_and_hard_delete.sql", "00005_application_hard_delete.sql", "00006_certificate_sans_byte_order.sql", "00007_vault_issuers.sql", "00008_issuer_revocation_names.sql", "00009_application_issuer_allowlist.sql"}
 	if len(matches) != len(want) {
 		t.Fatalf("embedded migrations = %#v", matches)
 	}
@@ -230,7 +230,7 @@ func TestPostgresMigrationsApplyIdempotently(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if before.CurrentVersion != 1 || before.LatestVersion != 6 || before.Pending != 5 || before.Compatible {
+	if before.CurrentVersion != 1 || before.LatestVersion != 9 || before.Pending != 8 || before.Compatible {
 		t.Fatalf("version 1 status = %#v", before)
 	}
 	var enabledColumns int
@@ -294,7 +294,7 @@ insert into audit_events (
 	if first.LatestVersion != second.CurrentVersion || second.Pending != 0 || !second.Compatible {
 		t.Fatalf("first=%#v second=%#v", first, second)
 	}
-	if first.CurrentVersion != 6 || first.Pending != 0 || !first.Compatible {
+	if first.CurrentVersion != 9 || first.Pending != 0 || !first.Compatible {
 		t.Fatalf("upgraded status = %#v", first)
 	}
 	var nullable, columnDefault string
@@ -308,6 +308,32 @@ where table_schema = 'public'
 	}
 	if nullable != "NO" || !strings.Contains(columnDefault, "true") {
 		t.Fatalf("enabled column nullable=%q default=%q", nullable, columnDefault)
+	}
+	// 00009 allows each application the issuers that its certificates use.
+	var allowlisted int
+	if err := db.QueryRowContext(ctx, `
+select count(*)
+from application_issuers
+where application_id = '10000000-0000-4000-8000-000000000001'
+  and issuer_id = '20000000-0000-4000-8000-000000000001'`).Scan(&allowlisted); err != nil {
+		t.Fatal(err)
+	}
+	if allowlisted != 1 {
+		t.Fatalf("migrated application issuer allowlist rows = %d", allowlisted)
+	}
+	// 00008 renamed the revocation columns.
+	var renamedColumns, oldColumns int
+	if err := db.QueryRowContext(ctx, `
+select
+  count(*) filter (where column_name like 'issuer_revo%'),
+  count(*) filter (where column_name like 'acme_revo%')
+from information_schema.columns
+where table_schema = 'public'
+  and table_name = 'certificate_versions'`).Scan(&renamedColumns, &oldColumns); err != nil {
+		t.Fatal(err)
+	}
+	if renamedColumns != 5 || oldColumns != 0 {
+		t.Fatalf("revocation columns: issuer_revo*=%d acme_revo*=%d", renamedColumns, oldColumns)
 	}
 	var auditForeignKeys, auditScopeIndexes int
 	if err := db.QueryRowContext(ctx, `
@@ -528,7 +554,8 @@ values
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !status.Compatible || status.Pending != 0 {
+	// Later migrations stay pending: this test stops at the SAN migration.
+	if status.CurrentVersion != sanOrderMigrationVersion || status.Pending != int(status.LatestVersion-sanOrderMigrationVersion) {
 		t.Fatalf("status after SAN byte order migration = %#v", status)
 	}
 	if got := loadCertificateSnapshot(ctx, t, db); !sameStringList(got, existing) {

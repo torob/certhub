@@ -33,8 +33,122 @@ func TestCreateIssuerNormalizesEmailAndDefaultsDisabled(t *testing.T) {
 	if strings.Contains(db.query, "ADMIN@Example.COM") {
 		t.Fatalf("query contains unsanitized email: %s", db.query)
 	}
-	if db.args[5] != string(StatusDisabled) || db.args[7] != "admin@example.com" {
+	if db.args[5] != string(StatusDisabled) || *db.args[7].(*string) != "admin@example.com" {
 		t.Fatalf("args = %#v", db.args)
+	}
+	for i := 8; i <= 12; i++ {
+		if v, ok := db.args[i].(*string); !ok || v != nil {
+			t.Fatalf("acme issuer arg %d must be a nil vault field: %#v", i, db.args[i])
+		}
+	}
+}
+
+const testVaultAuthEnvelope = `{"version":"1","alg":"AES-256-GCM","key_id":"default","nonce":"n","ciphertext":"c","aad_context":"a"}`
+
+func validVaultCreateParams() CreateIssuerParams {
+	return CreateIssuerParams{
+		ID:                   "12345678-1234-4234-9234-123456789abc",
+		Name:                 "torob_pki_trob_ir",
+		Type:                 TypeVault,
+		Status:               StatusActive,
+		RenewalWindowSeconds: 1296000,
+		Vault: &CreateVaultParams{
+			Address:       "https://vault-pki.torob.ir:8443",
+			Mount:         "torob-intermediates",
+			Role:          "leaf-trob-ir",
+			AuthEncrypted: testVaultAuthEnvelope,
+		},
+	}
+}
+
+func TestCreateVaultIssuerStoresVaultFieldsAndNoACMEFields(t *testing.T) {
+	now := time.Now()
+	db := &fakeDB{row: fakeRow{values: vaultIssuerRowValues(now)}}
+	repo := NewRepository(db)
+	issuer, err := repo.Create(context.Background(), validVaultCreateParams())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if issuer.Type != TypeVault || issuer.Vault == nil || issuer.Vault.Role != "leaf-trob-ir" || issuer.DirectoryURL != "" || issuer.ContactEmail != "" {
+		t.Fatalf("issuer = %#v", issuer)
+	}
+	if v := db.args[3].(*string); v != nil {
+		t.Fatalf("directory_url arg = %v", *v)
+	}
+	if v := db.args[7].(*string); v != nil {
+		t.Fatalf("contact_email arg = %v", *v)
+	}
+	want := []string{"https://vault-pki.torob.ir:8443", "torob-intermediates", "leaf-trob-ir", "approle", testVaultAuthEnvelope}
+	for i, value := range want {
+		if got := db.args[8+i].(*string); got == nil || *got != value {
+			t.Fatalf("vault arg %d = %v, want %q", i, got, value)
+		}
+	}
+	if db.args[5] != string(StatusActive) {
+		t.Fatalf("a vault issuer can be created active: args = %#v", db.args)
+	}
+}
+
+func TestCreateVaultIssuerRejectsInvalidFields(t *testing.T) {
+	for name, mutate := range map[string]func(*CreateIssuerParams){
+		"default":                func(p *CreateIssuerParams) { p.IsDefault = true },
+		"directory url":          func(p *CreateIssuerParams) { p.DirectoryURL = "https://acme.example.com/dir" },
+		"contact email":          func(p *CreateIssuerParams) { p.ContactEmail = "ops@example.com" },
+		"missing renewal window": func(p *CreateIssuerParams) { p.RenewalWindowSeconds = 0 },
+		"short renewal window":   func(p *CreateIssuerParams) { p.RenewalWindowSeconds = 3600 },
+		"missing vault fields":   func(p *CreateIssuerParams) { p.Vault = nil },
+		"plain http address":     func(p *CreateIssuerParams) { p.Vault.Address = "http://vault.example.com" },
+		"loopback address":       func(p *CreateIssuerParams) { p.Vault.Address = "https://127.0.0.1:8200" },
+		"mount with a path":      func(p *CreateIssuerParams) { p.Vault.Mount = "pki/int" },
+		"role with a path":       func(p *CreateIssuerParams) { p.Vault.Role = "../sys" },
+		"auth mount with a path": func(p *CreateIssuerParams) { p.Vault.AuthMount = "auth/approle" },
+		"credentials not sealed": func(p *CreateIssuerParams) { p.Vault.AuthEncrypted = "role-id:secret-id" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := &fakeDB{}
+			params := validVaultCreateParams()
+			mutate(&params)
+			if _, err := NewRepository(db).Create(context.Background(), params); err == nil {
+				t.Fatal("invalid vault issuer was accepted")
+			}
+			if db.query != "" {
+				t.Fatalf("invalid vault issuer reached the database: %s", db.query)
+			}
+		})
+	}
+}
+
+func TestCreateACMEIssuerRejectsVaultFields(t *testing.T) {
+	_, err := NewRepository(&fakeDB{}).Create(context.Background(), CreateIssuerParams{
+		ID:           "12345678-1234-4234-9234-123456789abc",
+		Name:         "letsencrypt_staging",
+		DirectoryURL: "https://acme-staging-v02.api.letsencrypt.org/directory",
+		ContactEmail: "admin@example.com",
+		Vault:        &CreateVaultParams{Address: "https://vault.example.com", Mount: "pki", Role: "r", AuthEncrypted: testVaultAuthEnvelope},
+	})
+	if err == nil {
+		t.Fatal("acme issuer with vault fields was accepted")
+	}
+}
+
+func TestIssuerQueriesNeverSelectVaultCredentials(t *testing.T) {
+	for _, query := range []string{issuerSelectColumnsSQL(), issuerReturningSQL()} {
+		if strings.Contains(query, "vault_auth_encrypted") {
+			t.Fatalf("issuer query reads the vault credentials: %s", query)
+		}
+	}
+}
+
+func TestReplaceVaultAuthOnlyTouchesVaultIssuers(t *testing.T) {
+	db := &fakeDB{row: fakeRow{values: vaultIssuerRowValues(time.Now())}}
+	if _, err := NewRepository(db).ReplaceVaultAuth(context.Background(), "12345678-1234-4234-9234-123456789abc", testVaultAuthEnvelope); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(db.query, "type = 'vault'") || !strings.Contains(db.query, "vault_auth_updated_at = now()") {
+		t.Fatalf("query = %s", db.query)
+	}
+	if _, err := NewRepository(&fakeDB{}).ReplaceVaultAuth(context.Background(), "12345678-1234-4234-9234-123456789abc", "plain"); err == nil {
+		t.Fatal("an unsealed credential was accepted")
 	}
 }
 
@@ -150,6 +264,12 @@ func (r fakeRow) Scan(dest ...any) error {
 			} else {
 				*d = sql.NullString{String: r.values[i].(string), Valid: true}
 			}
+		case *sql.NullTime:
+			if r.values[i] == nil {
+				*d = sql.NullTime{}
+			} else {
+				*d = sql.NullTime{Time: r.values[i].(time.Time), Valid: true}
+			}
 		default:
 			return errors.New("unsupported scan target")
 		}
@@ -171,6 +291,25 @@ func issuerRowValues(now time.Time, email, status string) []any {
 		now,
 		int64(0),
 		false,
+		nil, nil, nil, nil, nil,
+	}
+}
+
+func vaultIssuerRowValues(now time.Time) []any {
+	return []any{
+		"12345678-1234-4234-9234-123456789abc",
+		"torob_pki_trob_ir",
+		string(TypeVault),
+		nil,
+		false,
+		string(StatusActive),
+		1296000,
+		nil,
+		now,
+		now,
+		int64(0),
+		false,
+		"https://vault-pki.torob.ir:8443", "torob-intermediates", "leaf-trob-ir", "approle", now,
 	}
 }
 

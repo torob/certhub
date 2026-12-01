@@ -106,6 +106,9 @@ type OutboundHTTPConfig struct {
 	Cloudflare string
 	ArvanCloud string
 	OIDCProxy  string
+	// VaultProxy is the named proxy for Vault PKI issuer requests. Empty
+	// means a direct connection.
+	VaultProxy string
 	Retry      netretry.Policy
 }
 
@@ -235,6 +238,7 @@ type rawOutboundHTTP struct {
 	ACME         rawProxyRef         `yaml:"acme"`
 	DNSProviders rawDNSProviders     `yaml:"dns_providers"`
 	OIDC         rawProxyRef         `yaml:"oidc"`
+	Vault        rawProxyRef         `yaml:"vault"`
 	Retry        rawRetryPolicy      `yaml:"retry"`
 }
 
@@ -482,6 +486,7 @@ func normalize(raw rawConfig, path string, env func(string) (string, bool)) (*Co
 	cfg.OutboundHTTP.Cloudflare = raw.OutboundHTTP.DNSProviders.Cloudflare.Proxy
 	cfg.OutboundHTTP.ArvanCloud = raw.OutboundHTTP.DNSProviders.ArvanCloud.Proxy
 	cfg.OutboundHTTP.OIDCProxy = raw.OutboundHTTP.OIDC.Proxy
+	cfg.OutboundHTTP.VaultProxy = raw.OutboundHTTP.Vault.Proxy
 	if raw.OutboundHTTP.Retry.MaxAttempts != nil {
 		cfg.OutboundHTTP.Retry.MaxAttempts = *raw.OutboundHTTP.Retry.MaxAttempts
 	}
@@ -499,6 +504,7 @@ func normalize(raw rawConfig, path string, env func(string) (string, bool)) (*Co
 		"outbound_http.dns_providers.cloudflare.proxy": cfg.OutboundHTTP.Cloudflare,
 		"outbound_http.dns_providers.arvancloud.proxy": cfg.OutboundHTTP.ArvanCloud,
 		"outbound_http.oidc.proxy":                     cfg.OutboundHTTP.OIDCProxy,
+		"outbound_http.vault.proxy":                    cfg.OutboundHTTP.VaultProxy,
 	} {
 		if ref != "" {
 			if _, ok := cfg.OutboundHTTP.Proxies[ref]; !ok {
@@ -978,7 +984,7 @@ func stringField(path string) bool {
 		"self_certificate.output_dir", "self_certificate.issuer", "self_certificate.key_type",
 		"log.level", "outbound_http.acme.proxy",
 		"outbound_http.dns_providers.cloudflare.proxy", "outbound_http.dns_providers.arvancloud.proxy",
-		"outbound_http.oidc.proxy", "auth.oidc.issuer_url", "auth.oidc.client_id", "auth.oidc.redirect_url":
+		"outbound_http.oidc.proxy", "outbound_http.vault.proxy", "auth.oidc.issuer_url", "auth.oidc.client_id", "auth.oidc.redirect_url":
 		return true
 	default:
 		return false

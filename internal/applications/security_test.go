@@ -70,3 +70,46 @@ func (s *scopeSecurityStore) ListDomainScopes(context.Context, string, storage.L
 func (s *scopeSecurityStore) CountDomainScopes(context.Context, string, storage.ListOptions) (int64, error) {
 	return 1, nil
 }
+
+func TestOnlyAdministratorsCanChangeTheIssuerAllowlist(t *testing.T) {
+	const issuerID = "52345678-1234-4234-9234-123456789abc"
+	for _, role := range []GrantRole{GrantRoleViewer, GrantRoleCertificateReader, GrantRoleManager} {
+		t.Run(string(role), func(t *testing.T) {
+			store := &scopeSecurityStore{serviceFakeStore: &serviceFakeStore{application: Application{ID: "22345678-1234-4234-9234-123456789abc", Status: StatusActive}}, role: role}
+			auditRepo := &serviceFakeAudit{}
+			svc := NewService(ServiceConfig{Repository: store, AuditRepository: auditRepo, KeySet: serviceTestKeySet(t)})
+			actor := Actor{ID: "12345678-1234-4234-9234-123456789abc", GlobalRole: users.GlobalRoleUser}
+			if _, err := svc.AddApplicationIssuer(context.Background(), actor, store.application.ID, issuerID, AuditContext{}); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("application role %s added an issuer: %v", role, err)
+			}
+			if err := svc.RemoveApplicationIssuer(context.Background(), actor, store.application.ID, issuerID, AuditContext{}); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("application role %s removed an issuer: %v", role, err)
+			}
+			if len(store.issuerEntries) != 0 || len(auditRepo.events) != 0 {
+				t.Fatal("rejected request changed the issuer allowlist")
+			}
+			if role == GrantRoleManager {
+				if _, err := svc.ListApplicationIssuers(context.Background(), actor, store.application.ID, storage.ListOptions{}); err != nil {
+					t.Fatalf("manager cannot read the issuer allowlist: %v", err)
+				}
+			}
+			actor.GlobalRole = users.GlobalRoleAdmin
+			entry, err := svc.AddApplicationIssuer(context.Background(), actor, store.application.ID, issuerID, AuditContext{})
+			if err != nil || entry.IssuerID != issuerID {
+				t.Fatalf("administrator could not add an issuer: %v", err)
+			}
+			if _, err := svc.AddApplicationIssuer(context.Background(), actor, store.application.ID, issuerID, AuditContext{}); !errors.Is(err, ErrConflict) {
+				t.Fatalf("duplicate issuer: err = %v", err)
+			}
+			if err := svc.RemoveApplicationIssuer(context.Background(), actor, store.application.ID, issuerID, AuditContext{}); err != nil {
+				t.Fatalf("administrator could not remove an issuer: %v", err)
+			}
+			if err := svc.RemoveApplicationIssuer(context.Background(), actor, store.application.ID, issuerID, AuditContext{}); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("missing entry: err = %v", err)
+			}
+			if len(auditRepo.events) != 2 || auditRepo.events[0].Action != "application_issuer_added" || auditRepo.events[1].Action != "application_issuer_removed" {
+				t.Fatalf("audit events = %#v", auditRepo.events)
+			}
+		})
+	}
+}

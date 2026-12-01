@@ -24,7 +24,7 @@ tags:
   - name: Applications
     description: Application identities, tokens, domain scopes, and User grants.
   - name: Issuers
-    description: ACME issuer configuration and lifecycle.
+    description: Issuer configuration and lifecycle. An issuer is an ACME CA (for example, Let's Encrypt) or a HashiCorp Vault PKI role (type vault).
   - name: DNS Providers
     description: DNS provider configuration, zone management, and zone discovery.
   - name: Audit
@@ -2254,6 +2254,123 @@ paths:
         '409':
           $ref: '#/components/responses/Conflict'
 
+  /v1/applications/{application_id}/issuers:
+    parameters:
+      - $ref: '#/components/parameters/XRequestID'
+      - $ref: '#/components/parameters/ApplicationID'
+    get:
+      tags: [Applications]
+      operationId: listApplicationIssuers
+      summary: List the issuer allowlist of an Application.
+      description: >-
+        An Application can create, renew, and read certificates only with the issuers on this list (also the
+        default issuer). The certhub_server system Application is exempt. An admin or an Application manager
+        can read the list.
+      security:
+        - UserBearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Issuer allowlist.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            Pragma:
+              $ref: '#/components/headers/PragmaNoCache'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApplicationIssuerListResponse'
+              examples:
+                issuers:
+                  $ref: '#/components/examples/ApplicationIssuerListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    post:
+      tags: [Applications]
+      operationId: addApplicationIssuer
+      summary: Add an issuer to the issuer allowlist of an Application.
+      description: Requires a global administrator. An unknown issuer gives 404; an issuer that is already on the list gives 409.
+      security:
+        - UserBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ApplicationIssuerCreateRequest'
+            examples:
+              issuer:
+                $ref: '#/components/examples/ApplicationIssuerCreateRequest'
+      responses:
+        '201':
+          description: Issuer added to the allowlist.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            Pragma:
+              $ref: '#/components/headers/PragmaNoCache'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApplicationIssuerResponse'
+              examples:
+                issuer:
+                  $ref: '#/components/examples/ApplicationIssuerResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /v1/applications/{application_id}/issuers/{issuer_id}:
+    parameters:
+      - $ref: '#/components/parameters/XRequestID'
+      - $ref: '#/components/parameters/ApplicationID'
+      - $ref: '#/components/parameters/IssuerID'
+    delete:
+      tags: [Applications]
+      operationId: removeApplicationIssuer
+      summary: Remove an issuer from the issuer allowlist of an Application.
+      description: Requires a global administrator. The Application then cannot create, renew, or read certificates of this issuer.
+      security:
+        - UserBearerAuth: []
+      responses:
+        '204':
+          description: Issuer removed from the allowlist.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            Pragma:
+              $ref: '#/components/headers/PragmaNoCache'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
   /v1/applications/{application_id}/users:
     parameters:
       - $ref: '#/components/parameters/XRequestID'
@@ -2387,7 +2504,7 @@ paths:
     get:
       tags: [Issuers]
       operationId: listIssuers
-      summary: List configured ACME issuers.
+      summary: List configured issuers.
       security:
         - UserBearerAuth: []
       parameters:
@@ -2426,7 +2543,12 @@ paths:
     post:
       tags: [Issuers]
       operationId: createIssuer
-      summary: Create an ACME issuer and let Certhub create or reuse its ACME account.
+      summary: Create an ACME issuer or a Vault PKI issuer.
+      description: >-
+        For type acme, Certhub creates or reuses the ACME account. For type vault, Certhub tests an AppRole
+        login with vault.auth (then revokes the token) before it stores the issuer; Vault refusing the login
+        gives 400 invalid_request. The AppRole role_id and secret_id are write-only and never returned.
+        A vault issuer cannot be the default issuer and requires renewal_window_seconds.
       security:
         - UserBearerAuth: []
       requestBody:
@@ -2438,9 +2560,11 @@ paths:
             examples:
               letsencrypt:
                 $ref: '#/components/examples/IssuerCreateRequest'
+              vault:
+                $ref: '#/components/examples/VaultIssuerCreateRequest'
       responses:
         '201':
-          description: Issuer created and ACME account available.
+          description: Issuer created. For type acme, the ACME account is available.
           headers:
             X-Request-ID:
               $ref: '#/components/headers/XRequestID'
@@ -2455,6 +2579,8 @@ paths:
               examples:
                 issuer:
                   $ref: '#/components/examples/IssuerResponse'
+                vault:
+                  $ref: '#/components/examples/VaultIssuerResponse'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -2505,6 +2631,11 @@ paths:
       tags: [Issuers]
       operationId: updateIssuer
       summary: Update mutable issuer operational fields or disable an issuer.
+      description: >-
+        For a vault issuer, vault.mount and vault.role are immutable, default must stay false, and
+        contact_email is not allowed. vault.auth.role_id and vault.auth.secret_id are replaced together and
+        write an issuer_credentials_replaced audit event. A change of vault.address, vault.auth.mount, or the
+        credentials is tested with an AppRole login first.
       security:
         - UserBearerAuth: []
       requestBody:
@@ -2516,6 +2647,8 @@ paths:
             examples:
               update:
                 $ref: '#/components/examples/IssuerPatchRequest'
+              replaceVaultCredentials:
+                $ref: '#/components/examples/VaultIssuerPatchRequest'
       responses:
         '200':
           description: Updated issuer metadata.
@@ -3498,7 +3631,7 @@ components:
       enum: [active, disabled]
     IssuerType:
       type: string
-      enum: [acme]
+      enum: [acme, vault]
     DNSProviderType:
       type: string
       enum: [cloudflare, arvancloud]
@@ -3524,7 +3657,7 @@ components:
       type: string
       enum: [key_compromise, superseded, cessation_of_operation, unspecified]
       default: unspecified
-    ACMERevocationStatus:
+    IssuerRevocationStatus:
       type: string
       enum: [pending, succeeded, failed, not_required]
     AuditIdentityType:
@@ -3562,6 +3695,9 @@ components:
         - application_access_revoked
         - issuer_created
         - issuer_updated
+        - issuer_credentials_replaced
+        - application_issuer_added
+        - application_issuer_removed
         - issuer_disabled
         - acme_account_created
         - dns_provider_created
@@ -3606,6 +3742,7 @@ components:
         - application_access_denied
         - private_key_access_denied
         - domain_not_authorized
+        - issuer_not_authorized
         - password_auth_disabled
         - password_2fa_required
         - user_disabled
@@ -4565,6 +4702,56 @@ components:
         value:
           $ref: '#/components/schemas/CertificateIdentifier'
 
+    ApplicationIssuer:
+      type: object
+      additionalProperties: false
+      required: [application_id, issuer_id, issuer_name, issuer_type, issuer_status, created_at]
+      properties:
+        application_id:
+          type: string
+          format: uuid
+        issuer_id:
+          type: string
+          format: uuid
+        issuer_name:
+          $ref: '#/components/schemas/MachineName'
+        issuer_type:
+          $ref: '#/components/schemas/IssuerType'
+        issuer_status:
+          $ref: '#/components/schemas/OperationalStatus'
+        created_at:
+          type: string
+          format: date-time
+        created_by_user_id:
+          type: string
+          format: uuid
+    ApplicationIssuerResponse:
+      type: object
+      additionalProperties: false
+      required: [issuer]
+      properties:
+        issuer:
+          $ref: '#/components/schemas/ApplicationIssuer'
+    ApplicationIssuerListResponse:
+      type: object
+      additionalProperties: false
+      required: [issuers, pagination]
+      properties:
+        issuers:
+          type: array
+          items:
+            $ref: '#/components/schemas/ApplicationIssuer'
+        pagination:
+          $ref: '#/components/schemas/PageMeta'
+    ApplicationIssuerCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [issuer_id]
+      properties:
+        issuer_id:
+          type: string
+          format: uuid
+
     ApplicationUserGrant:
       type: object
       additionalProperties: false
@@ -4796,19 +4983,19 @@ components:
           type: string
           format: uuid
           nullable: true
-        acme_revocation_status:
-          $ref: '#/components/schemas/ACMERevocationStatus'
-        acme_revocation_attempts:
+        issuer_revocation_status:
+          $ref: '#/components/schemas/IssuerRevocationStatus'
+        issuer_revocation_attempts:
           type: integer
           minimum: 0
-        acme_revoked_at:
+        issuer_revoked_at:
           type: string
           format: date-time
           nullable: true
-        acme_revocation_failure_code:
+        issuer_revocation_failure_code:
           type: string
           nullable: true
-        acme_revocation_failure_message:
+        issuer_revocation_failure_message:
           type: string
           maxLength: 2048
           nullable: true
@@ -4963,7 +5150,8 @@ components:
     Issuer:
       type: object
       additionalProperties: false
-      required: [id, name, type, directory_url, default, status, renewal_window_seconds, contact_email, created_at, updated_at]
+      description: An ACME issuer has directory_url and contact_email. A vault issuer has vault instead.
+      required: [id, name, type, default, status, renewal_window_seconds, created_at, updated_at]
       properties:
         id:
           type: string
@@ -4986,6 +5174,8 @@ components:
           $ref: '#/components/schemas/Email'
         acme_account_status:
           $ref: '#/components/schemas/OperationalStatus'
+        vault:
+          $ref: '#/components/schemas/VaultIssuerConfig'
         created_at:
           type: string
           format: date-time
@@ -5011,6 +5201,10 @@ components:
         pagination:
           $ref: '#/components/schemas/PageMeta'
     IssuerCreateRequest:
+      oneOf:
+        - $ref: '#/components/schemas/AcmeIssuerCreateRequest'
+        - $ref: '#/components/schemas/VaultIssuerCreateRequest'
+    AcmeIssuerCreateRequest:
       type: object
       additionalProperties: false
       required: [name, type, directory_url, contact_email]
@@ -5018,7 +5212,8 @@ components:
         name:
           $ref: '#/components/schemas/MachineName'
         type:
-          $ref: '#/components/schemas/IssuerType'
+          type: string
+          enum: [acme]
         directory_url:
           $ref: '#/components/schemas/HTTPSURL'
         default:
@@ -5032,6 +5227,80 @@ components:
           default: 2592000
         contact_email:
           $ref: '#/components/schemas/Email'
+    VaultIssuerCreateRequest:
+      type: object
+      additionalProperties: false
+      description: >-
+        A HashiCorp Vault PKI issuer. Certhub signs leaves with POST /v1/{vault.mount}/sign/{vault.role}
+        after an AppRole login. Default status is active. The issuer is never the default issuer.
+      required: [name, type, renewal_window_seconds, vault]
+      properties:
+        name:
+          $ref: '#/components/schemas/MachineName'
+        type:
+          type: string
+          enum: [vault]
+        status:
+          $ref: '#/components/schemas/OperationalStatus'
+        renewal_window_seconds:
+          type: integer
+          minimum: 86400
+          description: Required. Set it to about half of the Vault role ttl (for example 1296000 for a 30-day ttl).
+        vault:
+          $ref: '#/components/schemas/VaultIssuerCreateConfig'
+    VaultPathSegment:
+      type: string
+      minLength: 1
+      maxLength: 128
+      pattern: '^[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,126}[A-Za-z0-9_])?$'
+      description: One Vault path segment (a mount or a role name). No "/".
+    VaultIssuerCreateConfig:
+      type: object
+      additionalProperties: false
+      required: [address, mount, role, auth]
+      properties:
+        address:
+          $ref: '#/components/schemas/HTTPSURL'
+        mount:
+          $ref: '#/components/schemas/VaultPathSegment'
+        role:
+          $ref: '#/components/schemas/VaultPathSegment'
+        auth:
+          type: object
+          additionalProperties: false
+          required: [role_id, secret_id]
+          properties:
+            mount:
+              allOf:
+                - $ref: '#/components/schemas/VaultPathSegment'
+              default: approle
+            role_id:
+              $ref: '#/components/schemas/SecretString'
+            secret_id:
+              $ref: '#/components/schemas/SecretString'
+    VaultIssuerConfig:
+      type: object
+      additionalProperties: false
+      description: The Vault fields of a vault issuer. The AppRole role_id and secret_id are write-only and never returned.
+      required: [address, mount, role, auth]
+      properties:
+        address:
+          $ref: '#/components/schemas/HTTPSURL'
+        mount:
+          $ref: '#/components/schemas/VaultPathSegment'
+        role:
+          $ref: '#/components/schemas/VaultPathSegment'
+        auth:
+          type: object
+          additionalProperties: false
+          required: [mount, updated_at]
+          properties:
+            mount:
+              $ref: '#/components/schemas/VaultPathSegment'
+            updated_at:
+              type: string
+              format: date-time
+              description: When the AppRole credentials were last set.
     IssuerPatchRequest:
       type: object
       additionalProperties: false
@@ -5046,6 +5315,26 @@ components:
           minimum: 86400
         contact_email:
           $ref: '#/components/schemas/Email'
+        vault:
+          type: object
+          additionalProperties: false
+          minProperties: 1
+          description: Mutable vault issuer fields. vault.mount and vault.role are immutable.
+          properties:
+            address:
+              $ref: '#/components/schemas/HTTPSURL'
+            auth:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              description: role_id and secret_id must be sent together.
+              properties:
+                mount:
+                  $ref: '#/components/schemas/VaultPathSegment'
+                role_id:
+                  $ref: '#/components/schemas/SecretString'
+                secret_id:
+                  $ref: '#/components/schemas/SecretString'
 
     DNSProvider:
       type: object
@@ -5793,6 +6082,33 @@ components:
           kind: wildcard
           created_at: '2026-06-24T12:00:00Z'
           created_by_user_id: 018f6a8e-4f7d-7c2b-a4b9-7c771a4f1d50
+    ApplicationIssuerListResponse:
+      value:
+        issuers:
+          - application_id: 018f6a8e-4f7d-7c2b-a4b9-7c771a4f1d42
+            issuer_id: 018f6a8e-4f7d-7c2b-a4b9-7c771a4f1d44
+            issuer_name: torob_pki_trob_ir
+            issuer_type: vault
+            issuer_status: active
+            created_at: '2026-12-01T09:00:00Z'
+            created_by_user_id: 018f6a8e-4f7d-7c2b-a4b9-7c771a4f1d50
+        pagination:
+          limit: 50
+          offset: 0
+          total: 1
+    ApplicationIssuerCreateRequest:
+      value:
+        issuer_id: 018f6a8e-4f7d-7c2b-a4b9-7c771a4f1d44
+    ApplicationIssuerResponse:
+      value:
+        issuer:
+          application_id: 018f6a8e-4f7d-7c2b-a4b9-7c771a4f1d42
+          issuer_id: 018f6a8e-4f7d-7c2b-a4b9-7c771a4f1d44
+          issuer_name: torob_pki_trob_ir
+          issuer_type: vault
+          issuer_status: active
+          created_at: '2026-12-01T09:00:00Z'
+          created_by_user_id: 018f6a8e-4f7d-7c2b-a4b9-7c771a4f1d50
     ApplicationUserGrantListResponse:
       value:
         grants:
@@ -5877,6 +6193,44 @@ components:
       value:
         default: true
         status: active
+    VaultIssuerCreateRequest:
+      value:
+        name: torob_pki_trob_ir
+        type: vault
+        status: active
+        renewal_window_seconds: 1296000
+        vault:
+          address: https://vault-pki.torob.ir:8443
+          mount: torob-intermediates
+          role: leaf-trob-ir
+          auth:
+            mount: approle
+            role_id: 8f2a1c3e-role-id-example
+            secret_id: 6c1b9d2e-secret-id-example
+    VaultIssuerResponse:
+      value:
+        issuer:
+          id: 018f6a8e-4f7d-7c2b-a4b9-7c771a4f1d44
+          name: torob_pki_trob_ir
+          type: vault
+          default: false
+          status: active
+          renewal_window_seconds: 1296000
+          vault:
+            address: https://vault-pki.torob.ir:8443
+            mount: torob-intermediates
+            role: leaf-trob-ir
+            auth:
+              mount: approle
+              updated_at: '2026-12-01T09:00:00Z'
+          created_at: '2026-12-01T09:00:00Z'
+          updated_at: '2026-12-01T09:00:00Z'
+    VaultIssuerPatchRequest:
+      value:
+        vault:
+          auth:
+            role_id: 8f2a1c3e-role-id-example
+            secret_id: 9d3e1a7b-new-secret-id-example
     DNSProviderListResponse:
       value:
         dns_providers:

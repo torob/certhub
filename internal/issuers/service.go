@@ -29,6 +29,8 @@ type Store interface {
 	Count(context.Context, ListIssuersParams) (int64, error)
 	Update(context.Context, string, UpdateIssuerParams) (Issuer, error)
 	EnsureACMEAccount(context.Context, CreateACMEAccountParams) (ACMEAccount, error)
+	GetVaultAuthEncrypted(context.Context, string) (string, error)
+	ReplaceVaultAuth(context.Context, string, string) (Issuer, error)
 }
 
 type AuditRepository interface {
@@ -51,14 +53,17 @@ type ServiceConfig struct {
 	Repository       Store
 	AuditRepository  AuditRepository
 	AccountRegistrar acme.AccountRegistrar
-	KeySet           *security.KeySet
-	Storage          storage.Beginner
+	// VaultAuthenticator tests the AppRole login of vault issuers.
+	VaultAuthenticator VaultAuthenticator
+	KeySet             *security.KeySet
+	Storage            storage.Beginner
 }
 
 type Service struct {
 	repo      Store
 	auditRepo AuditRepository
 	accounts  acme.AccountRegistrar
+	vault     VaultAuthenticator
 	keys      *security.KeySet
 	tx        storage.Beginner
 }
@@ -71,7 +76,7 @@ type ListIssuersResult struct {
 }
 
 func NewService(cfg ServiceConfig) *Service {
-	return &Service{repo: cfg.Repository, auditRepo: cfg.AuditRepository, accounts: cfg.AccountRegistrar, keys: cfg.KeySet, tx: cfg.Storage}
+	return &Service{repo: cfg.Repository, auditRepo: cfg.AuditRepository, accounts: cfg.AccountRegistrar, vault: cfg.VaultAuthenticator, keys: cfg.KeySet, tx: cfg.Storage}
 }
 
 func (s *Service) ListIssuers(ctx context.Context, actor Actor, params ListIssuersParams) (ListIssuersResult, error) {
@@ -112,6 +117,13 @@ func (s *Service) GetIssuer(ctx context.Context, actor Actor, id string) (Issuer
 }
 
 func (s *Service) CreateIssuer(ctx context.Context, actor Actor, params CreateIssuerParams, auditCtx AuditContext) (Issuer, error) {
+	if params.Type == TypeVault {
+		if err := s.prepareVaultCreate(ctx, actor, &params); err != nil {
+			return Issuer{}, err
+		}
+	} else if params.Vault != nil {
+		return Issuer{}, ErrInvalidRequest
+	}
 	var result Issuer
 	err := s.withWriteTx(ctx, func(txsvc *Service) error {
 		issuer, err := txsvc.createIssuer(ctx, actor, params, auditCtx)
@@ -126,6 +138,9 @@ func (s *Service) CreateIssuer(ctx context.Context, actor Actor, params CreateIs
 func (s *Service) createIssuer(ctx context.Context, actor Actor, params CreateIssuerParams, auditCtx AuditContext) (Issuer, error) {
 	if err := s.ready(); err != nil {
 		return Issuer{}, err
+	}
+	if params.Type == TypeVault {
+		return s.createVaultIssuer(ctx, actor, params, auditCtx)
 	}
 	if s.accounts == nil || s.keys == nil {
 		return Issuer{}, ErrIssuerServiceUnavailable
@@ -194,9 +209,13 @@ func (s *Service) createIssuer(ctx context.Context, actor Actor, params CreateIs
 }
 
 func (s *Service) UpdateIssuer(ctx context.Context, actor Actor, id string, params UpdateIssuerParams, auditCtx AuditContext) (Issuer, error) {
+	vault, err := s.prepareVaultUpdate(ctx, actor, id, &params)
+	if err != nil {
+		return Issuer{}, err
+	}
 	var result Issuer
-	err := s.withWriteTx(ctx, func(txsvc *Service) error {
-		issuer, err := txsvc.updateIssuer(ctx, actor, id, params, auditCtx)
+	err = s.withWriteTx(ctx, func(txsvc *Service) error {
+		issuer, err := txsvc.updateIssuer(ctx, actor, id, params, vault, auditCtx)
 		if err == nil {
 			result = issuer
 		}
@@ -205,25 +224,77 @@ func (s *Service) UpdateIssuer(ctx context.Context, actor Actor, id string, para
 	return result, err
 }
 
-func (s *Service) updateIssuer(ctx context.Context, actor Actor, id string, params UpdateIssuerParams, auditCtx AuditContext) (Issuer, error) {
+func (s *Service) updateIssuer(ctx context.Context, actor Actor, id string, params UpdateIssuerParams, vault vaultUpdate, auditCtx AuditContext) (Issuer, error) {
 	if err := s.ready(); err != nil {
 		return Issuer{}, err
 	}
 	if !actor.admin() {
 		return Issuer{}, ErrForbidden
 	}
-	issuer, err := s.repo.Update(ctx, id, params)
+	fieldsChanged := params.IsDefault.Set || params.Status.Set || params.RenewalWindowSeconds.Set ||
+		params.ContactEmail.Set || params.VaultAddress.Set || params.VaultAuthMount.Set
+	var issuer Issuer
+	if fieldsChanged || vault.sealedCredentials == "" {
+		updated, err := s.repo.Update(ctx, id, params)
+		if err != nil {
+			return Issuer{}, classifyWriteError(err)
+		}
+		issuer = updated
+		if err := s.auditIssuerEvent(ctx, actor, "issuer_updated", &issuer.ID, auditCtx, map[string]any{
+			"name":    issuer.Name,
+			"default": issuer.IsDefault,
+			"status":  string(issuer.Status),
+		}); err != nil {
+			return Issuer{}, err
+		}
+	}
+	if vault.sealedCredentials != "" {
+		replaced, err := s.repo.ReplaceVaultAuth(ctx, id, vault.sealedCredentials)
+		if err != nil {
+			return Issuer{}, classifyWriteError(err)
+		}
+		issuer = replaced
+		// The metadata never holds the credentials.
+		if err := s.auditIssuerEvent(ctx, actor, "issuer_credentials_replaced", &issuer.ID, auditCtx, map[string]any{
+			"name": issuer.Name,
+			"type": string(issuer.Type),
+		}); err != nil {
+			return Issuer{}, err
+		}
+	}
+	return issuer, nil
+}
+
+// createVaultIssuer stores a vault issuer that prepareVaultCreate checked.
+func (s *Service) createVaultIssuer(ctx context.Context, actor Actor, params CreateIssuerParams, auditCtx AuditContext) (Issuer, error) {
+	if !actor.admin() {
+		return Issuer{}, ErrForbidden
+	}
+	if params.Vault == nil || params.Vault.AuthEncrypted == "" {
+		return Issuer{}, ErrInvalidRequest
+	}
+	issuer, err := s.repo.Create(ctx, params)
 	if err != nil {
 		return Issuer{}, classifyWriteError(err)
 	}
-	if err := s.auditIssuerEvent(ctx, actor, "issuer_updated", &issuer.ID, auditCtx, map[string]any{
+	metadata := map[string]any{
 		"name":    issuer.Name,
+		"type":    string(issuer.Type),
 		"default": issuer.IsDefault,
 		"status":  string(issuer.Status),
-	}); err != nil {
+	}
+	if issuer.Vault != nil {
+		metadata["vault_mount"] = issuer.Vault.Mount
+		metadata["vault_role"] = issuer.Vault.Role
+	}
+	if err := s.auditIssuerEvent(ctx, actor, "issuer_created", &issuer.ID, auditCtx, metadata); err != nil {
 		return Issuer{}, err
 	}
 	return issuer, nil
+}
+
+func newIssuerID() (string, error) {
+	return storage.NewUUID()
 }
 
 func (s *Service) ready() error {

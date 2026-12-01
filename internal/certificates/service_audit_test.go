@@ -264,14 +264,14 @@ func TestStartLifecycleAlreadyInProgressWritesNoAudit(t *testing.T) {
 }
 
 func TestRevokeCertificateVersionWritesAudit(t *testing.T) {
-	pending := ACMERemoteRevocationPending
-	failed := ACMERemoteRevocationFailed
-	succeeded := ACMERemoteRevocationSucceeded
-	notRequired := ACMERemoteRevocationNotRequired
+	pending := IssuerRevocationPending
+	failed := IssuerRevocationFailed
+	succeeded := IssuerRevocationSucceeded
+	notRequired := IssuerRevocationNotRequired
 	tests := []struct {
 		name       string
 		changed    bool
-		acmeStatus *ACMERemoteRevocationStatus
+		acmeStatus *IssuerRevocationStatus
 		action     string
 	}{
 		{name: "first revoke", changed: true, acmeStatus: &pending, action: "certificate_revoked"},
@@ -287,7 +287,7 @@ func TestRevokeCertificateVersionWritesAudit(t *testing.T) {
 			revoked.Status = VersionStatusRevoked
 			reason := RevocationReasonKeyCompromise
 			revoked.RevocationReason = &reason
-			revoked.ACMERevocationStatus = tc.acmeStatus
+			revoked.IssuerRevocationStatus = tc.acmeStatus
 			fixture.store.revokeResult = revoked
 			fixture.store.revokeChanged = tc.changed
 
@@ -309,9 +309,9 @@ func TestRevokeCertificateVersionWritesAudit(t *testing.T) {
 				applicationID: fixture.store.cert.ApplicationID,
 				certificateID: fixture.store.cert.ID,
 				metadata: map[string]any{
-					"certificate_version_id": revoked.ID,
-					"revocation_reason":      string(RevocationReasonKeyCompromise),
-					"acme_revocation_status": string(*tc.acmeStatus),
+					"certificate_version_id":   revoked.ID,
+					"revocation_reason":        string(RevocationReasonKeyCompromise),
+					"issuer_revocation_status": string(*tc.acmeStatus),
 				},
 			})
 		})

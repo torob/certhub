@@ -6,6 +6,7 @@ import { auditTargetTypeOptions } from "../src/audit-targets.ts";
 // - internal/users/service.go: "user"
 // - internal/auth/service.go: "user", "user_session"
 // - internal/applications/service.go: "application", "application_token", "domain_scope", "application_access"
+// - internal/applications/issuers.go: "application_issuer"
 // - internal/certificates/service.go: "certificate", "certificate_version"
 // - internal/selfcert/service.go: "certificate_version"
 // - internal/issuers/service.go: "issuer"
@@ -17,6 +18,7 @@ const serverTargetTypes = [
   "application_token",
   "application_access",
   "domain_scope",
+  "application_issuer",
   "certificate",
   "certificate_version",
   "issuer",

@@ -974,6 +974,61 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/applications/{application_id}/issuers": {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional caller-provided correlation ID. Invalid values are ignored and replaced by the server. */
+                "X-Request-ID"?: components["parameters"]["XRequestID"];
+            };
+            path: {
+                application_id: components["parameters"]["ApplicationID"];
+            };
+            cookie?: never;
+        };
+        /**
+         * List the issuer allowlist of an Application.
+         * @description An Application can create, renew, and read certificates only with the issuers on this list (also the default issuer). The certhub_server system Application is exempt. An admin or an Application manager can read the list.
+         */
+        get: operations["listApplicationIssuers"];
+        put?: never;
+        /**
+         * Add an issuer to the issuer allowlist of an Application.
+         * @description Requires a global administrator. An unknown issuer gives 404; an issuer that is already on the list gives 409.
+         */
+        post: operations["addApplicationIssuer"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/applications/{application_id}/issuers/{issuer_id}": {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional caller-provided correlation ID. Invalid values are ignored and replaced by the server. */
+                "X-Request-ID"?: components["parameters"]["XRequestID"];
+            };
+            path: {
+                application_id: components["parameters"]["ApplicationID"];
+                issuer_id: components["parameters"]["IssuerID"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove an issuer from the issuer allowlist of an Application.
+         * @description Requires a global administrator. The Application then cannot create, renew, or read certificates of this issuer.
+         */
+        delete: operations["removeApplicationIssuer"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/applications/{application_id}/users": {
         parameters: {
             query?: never;
@@ -1030,10 +1085,13 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List configured ACME issuers. */
+        /** List configured issuers. */
         get: operations["listIssuers"];
         put?: never;
-        /** Create an ACME issuer and let Certhub create or reuse its ACME account. */
+        /**
+         * Create an ACME issuer or a Vault PKI issuer.
+         * @description For type acme, Certhub creates or reuses the ACME account. For type vault, Certhub tests an AppRole login with vault.auth (then revokes the token) before it stores the issuer; Vault refusing the login gives 400 invalid_request. The AppRole role_id and secret_id are write-only and never returned. A vault issuer cannot be the default issuer and requires renewal_window_seconds.
+         */
         post: operations["createIssuer"];
         delete?: never;
         options?: never;
@@ -1060,7 +1118,10 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        /** Update mutable issuer operational fields or disable an issuer. */
+        /**
+         * Update mutable issuer operational fields or disable an issuer.
+         * @description For a vault issuer, vault.mount and vault.role are immutable, default must stay false, and contact_email is not allowed. vault.auth.role_id and vault.auth.secret_id are replaced together and write an issuer_credentials_replaced audit event. A change of vault.address, vault.auth.mount, or the credentials is tested with an AppRole login first.
+         */
         patch: operations["updateIssuer"];
         trace?: never;
     };
@@ -1279,7 +1340,7 @@ export interface components {
         /** @enum {string} */
         OperationalStatus: "active" | "disabled";
         /** @enum {string} */
-        IssuerType: "acme";
+        IssuerType: "acme" | "vault";
         /** @enum {string} */
         DNSProviderType: "cloudflare" | "arvancloud";
         /** @enum {string} */
@@ -1300,15 +1361,15 @@ export interface components {
          */
         RevocationReason: "key_compromise" | "superseded" | "cessation_of_operation" | "unspecified";
         /** @enum {string} */
-        ACMERevocationStatus: "pending" | "succeeded" | "failed" | "not_required";
+        IssuerRevocationStatus: "pending" | "succeeded" | "failed" | "not_required";
         /** @enum {string} */
         AuditIdentityType: "user" | "application" | "system";
         /** @enum {string} */
         AuditResult: "success" | "failure";
         /** @enum {string} */
-        AuditAction: "bootstrap_admin_created" | "user_created" | "user_invite_created" | "user_invite_signup_started" | "user_invite_consumed" | "user_updated" | "user_login_succeeded" | "user_login_failed" | "user_session_created" | "user_session_refreshed" | "user_session_revoked" | "password_2fa_setup_started" | "password_2fa_enabled" | "password_2fa_disabled" | "application_created" | "application_updated" | "application_deleted" | "application_token_created" | "application_token_rotated" | "application_token_revoked" | "domain_scope_created" | "domain_scope_deleted" | "application_access_granted" | "application_access_revoked" | "issuer_created" | "issuer_updated" | "issuer_disabled" | "acme_account_created" | "dns_provider_created" | "dns_provider_updated" | "dns_provider_credentials_replaced" | "dns_provider_zone_added" | "dns_provider_zone_removed" | "dns_provider_zone_refresh_started" | "dns_provider_zone_refreshed" | "dns_zone_discovery_failed" | "certificate_created" | "certificate_enabled" | "certificate_disabled" | "certificate_issuance_started" | "certificate_issuance_succeeded" | "certificate_issuance_failed" | "certificate_renewal_started" | "certificate_renewal_succeeded" | "certificate_renewal_failed" | "certificate_key_rotation_started" | "certificate_key_rotation_succeeded" | "certificate_key_rotation_failed" | "certificate_revoked" | "certificate_revocation_retried" | "certificate_revocation_failed" | "certificate_deleted" | "private_key_read" | "server_self_certificate_synced";
+        AuditAction: "bootstrap_admin_created" | "user_created" | "user_invite_created" | "user_invite_signup_started" | "user_invite_consumed" | "user_updated" | "user_login_succeeded" | "user_login_failed" | "user_session_created" | "user_session_refreshed" | "user_session_revoked" | "password_2fa_setup_started" | "password_2fa_enabled" | "password_2fa_disabled" | "application_created" | "application_updated" | "application_deleted" | "application_token_created" | "application_token_rotated" | "application_token_revoked" | "domain_scope_created" | "domain_scope_deleted" | "application_access_granted" | "application_access_revoked" | "issuer_created" | "issuer_updated" | "issuer_credentials_replaced" | "application_issuer_added" | "application_issuer_removed" | "issuer_disabled" | "acme_account_created" | "dns_provider_created" | "dns_provider_updated" | "dns_provider_credentials_replaced" | "dns_provider_zone_added" | "dns_provider_zone_removed" | "dns_provider_zone_refresh_started" | "dns_provider_zone_refreshed" | "dns_zone_discovery_failed" | "certificate_created" | "certificate_enabled" | "certificate_disabled" | "certificate_issuance_started" | "certificate_issuance_succeeded" | "certificate_issuance_failed" | "certificate_renewal_started" | "certificate_renewal_succeeded" | "certificate_renewal_failed" | "certificate_key_rotation_started" | "certificate_key_rotation_succeeded" | "certificate_key_rotation_failed" | "certificate_revoked" | "certificate_revocation_retried" | "certificate_revocation_failed" | "certificate_deleted" | "private_key_read" | "server_self_certificate_synced";
         /** @enum {string} */
-        ErrorCode: "invalid_domain" | "invalid_request" | "invalid_token" | "invalid_credentials" | "session_expired" | "invalid_2fa_code" | "oidc_auth_failed" | "application_token_required" | "user_token_required" | "application_source_ip_denied" | "application_access_denied" | "private_key_access_denied" | "domain_not_authorized" | "password_auth_disabled" | "password_2fa_required" | "user_disabled" | "user_not_provisioned" | "invalid_invite" | "certificate_not_found" | "certificate_not_ready" | "certificate_expired" | "certificate_issuance_failed" | "certificate_revoked" | "certificate_no_active_version" | "certificate_disabled" | "not_acceptable" | "renewal_overlap_exists" | "renewal_not_due" | "system_managed_resource" | "application_busy" | "application_has_active_certificates" | "conflict" | "issuer_not_configured" | "service_unavailable" | "issuer_unavailable" | "dns_provider_not_found" | "dns_provider_zone_conflict" | "dns_provider_unavailable" | "dns_zone_discovery_failed" | "dns_validation_failed" | "rate_limited";
+        ErrorCode: "invalid_domain" | "invalid_request" | "invalid_token" | "invalid_credentials" | "session_expired" | "invalid_2fa_code" | "oidc_auth_failed" | "application_token_required" | "user_token_required" | "application_source_ip_denied" | "application_access_denied" | "private_key_access_denied" | "domain_not_authorized" | "issuer_not_authorized" | "password_auth_disabled" | "password_2fa_required" | "user_disabled" | "user_not_provisioned" | "invalid_invite" | "certificate_not_found" | "certificate_not_ready" | "certificate_expired" | "certificate_issuance_failed" | "certificate_revoked" | "certificate_no_active_version" | "certificate_disabled" | "not_acceptable" | "renewal_overlap_exists" | "renewal_not_due" | "system_managed_resource" | "application_busy" | "application_has_active_certificates" | "conflict" | "issuer_not_configured" | "service_unavailable" | "issuer_unavailable" | "dns_provider_not_found" | "dns_provider_zone_conflict" | "dns_provider_unavailable" | "dns_zone_discovery_failed" | "dns_validation_failed" | "rate_limited";
         ErrorResponse: {
             error: components["schemas"]["ErrorEnvelope"];
         };
@@ -1727,6 +1788,30 @@ export interface components {
         DomainScopeCreateRequest: {
             value: components["schemas"]["CertificateIdentifier"];
         };
+        ApplicationIssuer: {
+            /** Format: uuid */
+            application_id: string;
+            /** Format: uuid */
+            issuer_id: string;
+            issuer_name: components["schemas"]["MachineName"];
+            issuer_type: components["schemas"]["IssuerType"];
+            issuer_status: components["schemas"]["OperationalStatus"];
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            created_by_user_id?: string;
+        };
+        ApplicationIssuerResponse: {
+            issuer: components["schemas"]["ApplicationIssuer"];
+        };
+        ApplicationIssuerListResponse: {
+            issuers: components["schemas"]["ApplicationIssuer"][];
+            pagination: components["schemas"]["PageMeta"];
+        };
+        ApplicationIssuerCreateRequest: {
+            /** Format: uuid */
+            issuer_id: string;
+        };
         ApplicationUserGrant: {
             /** Format: uuid */
             id: string;
@@ -1830,12 +1915,12 @@ export interface components {
             revoked_at?: string | null;
             /** Format: uuid */
             revoked_by_user_id?: string | null;
-            acme_revocation_status?: components["schemas"]["ACMERevocationStatus"];
-            acme_revocation_attempts?: number;
+            issuer_revocation_status?: components["schemas"]["IssuerRevocationStatus"];
+            issuer_revocation_attempts?: number;
             /** Format: date-time */
-            acme_revoked_at?: string | null;
-            acme_revocation_failure_code?: string | null;
-            acme_revocation_failure_message?: string | null;
+            issuer_revoked_at?: string | null;
+            issuer_revocation_failure_code?: string | null;
+            issuer_revocation_failure_message?: string | null;
             /** Format: date-time */
             created_at: string;
             /** Format: date-time */
@@ -1900,18 +1985,20 @@ export interface components {
             reason: components["schemas"]["RevocationReason"];
             note?: string;
         };
+        /** @description An ACME issuer has directory_url and contact_email. A vault issuer has vault instead. */
         Issuer: {
             /** Format: uuid */
             id: string;
             name: components["schemas"]["MachineName"];
             type: components["schemas"]["IssuerType"];
-            directory_url: components["schemas"]["HTTPSURL"];
+            directory_url?: components["schemas"]["HTTPSURL"];
             default: boolean;
             status: components["schemas"]["OperationalStatus"];
             /** @default 2592000 */
             renewal_window_seconds: number;
-            contact_email: components["schemas"]["Email"];
+            contact_email?: components["schemas"]["Email"];
             acme_account_status?: components["schemas"]["OperationalStatus"];
+            vault?: components["schemas"]["VaultIssuerConfig"];
             /** Format: date-time */
             created_at: string;
             /** Format: date-time */
@@ -1924,9 +2011,11 @@ export interface components {
             issuers: components["schemas"]["Issuer"][];
             pagination: components["schemas"]["PageMeta"];
         };
-        IssuerCreateRequest: {
+        IssuerCreateRequest: components["schemas"]["AcmeIssuerCreateRequest"] | components["schemas"]["VaultIssuerCreateRequest"];
+        AcmeIssuerCreateRequest: {
             name: components["schemas"]["MachineName"];
-            type: components["schemas"]["IssuerType"];
+            /** @enum {string} */
+            type: "acme";
             directory_url: components["schemas"]["HTTPSURL"];
             /** @default false */
             default: boolean;
@@ -1935,11 +2024,58 @@ export interface components {
             renewal_window_seconds: number;
             contact_email: components["schemas"]["Email"];
         };
+        /** @description A HashiCorp Vault PKI issuer. Certhub signs leaves with POST /v1/{vault.mount}/sign/{vault.role} after an AppRole login. Default status is active. The issuer is never the default issuer. */
+        VaultIssuerCreateRequest: {
+            name: components["schemas"]["MachineName"];
+            /** @enum {string} */
+            type: "vault";
+            status?: components["schemas"]["OperationalStatus"];
+            /** @description Required. Set it to about half of the Vault role ttl (for example 1296000 for a 30-day ttl). */
+            renewal_window_seconds: number;
+            vault: components["schemas"]["VaultIssuerCreateConfig"];
+        };
+        /** @description One Vault path segment (a mount or a role name). No "/". */
+        VaultPathSegment: string;
+        VaultIssuerCreateConfig: {
+            address: components["schemas"]["HTTPSURL"];
+            mount: components["schemas"]["VaultPathSegment"];
+            role: components["schemas"]["VaultPathSegment"];
+            auth: {
+                /** @default approle */
+                mount: components["schemas"]["VaultPathSegment"];
+                role_id: components["schemas"]["SecretString"];
+                secret_id: components["schemas"]["SecretString"];
+            };
+        };
+        /** @description The Vault fields of a vault issuer. The AppRole role_id and secret_id are write-only and never returned. */
+        VaultIssuerConfig: {
+            address: components["schemas"]["HTTPSURL"];
+            mount: components["schemas"]["VaultPathSegment"];
+            role: components["schemas"]["VaultPathSegment"];
+            auth: {
+                mount: components["schemas"]["VaultPathSegment"];
+                /**
+                 * Format: date-time
+                 * @description When the AppRole credentials were last set.
+                 */
+                updated_at: string;
+            };
+        };
         IssuerPatchRequest: {
             default?: boolean;
             status?: components["schemas"]["OperationalStatus"];
             renewal_window_seconds?: number;
             contact_email?: components["schemas"]["Email"];
+            /** @description Mutable vault issuer fields. vault.mount and vault.role are immutable. */
+            vault?: {
+                address?: components["schemas"]["HTTPSURL"];
+                /** @description role_id and secret_id must be sent together. */
+                auth?: {
+                    mount?: components["schemas"]["VaultPathSegment"];
+                    role_id?: components["schemas"]["SecretString"];
+                    secret_id?: components["schemas"]["SecretString"];
+                };
+            };
         };
         DNSProvider: {
             /** Format: uuid */
@@ -4118,6 +4254,109 @@ export interface operations {
             409: components["responses"]["Conflict"];
         };
     };
+    listApplicationIssuers: {
+        parameters: {
+            query?: {
+                limit?: components["parameters"]["Limit"];
+                offset?: components["parameters"]["Offset"];
+            };
+            header?: {
+                /** @description Optional caller-provided correlation ID. Invalid values are ignored and replaced by the server. */
+                "X-Request-ID"?: components["parameters"]["XRequestID"];
+            };
+            path: {
+                application_id: components["parameters"]["ApplicationID"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Issuer allowlist. */
+            200: {
+                headers: {
+                    "X-Request-ID": components["headers"]["XRequestID"];
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    Pragma: components["headers"]["PragmaNoCache"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApplicationIssuerListResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    addApplicationIssuer: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional caller-provided correlation ID. Invalid values are ignored and replaced by the server. */
+                "X-Request-ID"?: components["parameters"]["XRequestID"];
+            };
+            path: {
+                application_id: components["parameters"]["ApplicationID"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApplicationIssuerCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Issuer added to the allowlist. */
+            201: {
+                headers: {
+                    "X-Request-ID": components["headers"]["XRequestID"];
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    Pragma: components["headers"]["PragmaNoCache"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApplicationIssuerResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    removeApplicationIssuer: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional caller-provided correlation ID. Invalid values are ignored and replaced by the server. */
+                "X-Request-ID"?: components["parameters"]["XRequestID"];
+            };
+            path: {
+                application_id: components["parameters"]["ApplicationID"];
+                issuer_id: components["parameters"]["IssuerID"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Issuer removed from the allowlist. */
+            204: {
+                headers: {
+                    "X-Request-ID": components["headers"]["XRequestID"];
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    Pragma: components["headers"]["PragmaNoCache"];
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
     listApplicationUserGrants: {
         parameters: {
             query?: {
@@ -4284,7 +4523,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Issuer created and ACME account available. */
+            /** @description Issuer created. For type acme, the ACME account is available. */
             201: {
                 headers: {
                     "X-Request-ID": components["headers"]["XRequestID"];

@@ -458,6 +458,12 @@ func (s *lifecycleStore) DeleteCertificate(context.Context, DeleteCertificatePar
 type lifecycleApps struct {
 	app    appdomain.Application
 	scopes []appdomain.DomainScope
+	// deniedIssuers are issuer IDs that are not on the allowlist.
+	deniedIssuers map[string]bool
+}
+
+func (a lifecycleApps) ApplicationIssuerAllowed(_ context.Context, _ string, issuerID string) (bool, error) {
+	return !a.deniedIssuers[issuerID], nil
 }
 
 func (a lifecycleApps) Get(context.Context, string) (appdomain.Application, error) {

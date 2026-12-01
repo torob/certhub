@@ -12,6 +12,7 @@ import (
 	dnsdomain "github.com/torob/certhub/internal/dnsproviders"
 	issuerdomain "github.com/torob/certhub/internal/issuers"
 	"github.com/torob/certhub/internal/storage"
+	"github.com/torob/certhub/internal/vaultpki"
 )
 
 type issuerCreateRequest struct {
@@ -22,20 +23,50 @@ type issuerCreateRequest struct {
 	Status               string `json:"status"`
 	RenewalWindowSeconds int    `json:"renewal_window_seconds"`
 	ContactEmail         string `json:"contact_email"`
+	// Vault is required for type vault and not allowed for type acme.
+	Vault *issuerVaultRequest `json:"vault"`
+}
+
+type issuerVaultRequest struct {
+	Address string                  `json:"address"`
+	Mount   string                  `json:"mount"`
+	Role    string                  `json:"role"`
+	Auth    *issuerVaultAuthRequest `json:"auth"`
+}
+
+type issuerVaultAuthRequest struct {
+	Mount    string `json:"mount"`
+	RoleID   string `json:"role_id"`
+	SecretID string `json:"secret_id"`
 }
 
 type apiIssuer struct {
-	ID                   string    `json:"id"`
-	Name                 string    `json:"name"`
-	Type                 string    `json:"type"`
-	DirectoryURL         string    `json:"directory_url"`
-	Default              bool      `json:"default"`
-	Status               string    `json:"status"`
-	RenewalWindowSeconds int       `json:"renewal_window_seconds"`
-	ContactEmail         string    `json:"contact_email"`
-	ACMEAccountStatus    string    `json:"acme_account_status,omitempty"`
-	CreatedAt            time.Time `json:"created_at"`
-	UpdatedAt            time.Time `json:"updated_at"`
+	ID                   string          `json:"id"`
+	Name                 string          `json:"name"`
+	Type                 string          `json:"type"`
+	DirectoryURL         string          `json:"directory_url,omitempty"`
+	Default              bool            `json:"default"`
+	Status               string          `json:"status"`
+	RenewalWindowSeconds int             `json:"renewal_window_seconds"`
+	ContactEmail         string          `json:"contact_email,omitempty"`
+	ACMEAccountStatus    string          `json:"acme_account_status,omitempty"`
+	Vault                *apiIssuerVault `json:"vault,omitempty"`
+	CreatedAt            time.Time       `json:"created_at"`
+	UpdatedAt            time.Time       `json:"updated_at"`
+}
+
+// apiIssuerVault never holds the AppRole role_id or secret_id. They are
+// write-only.
+type apiIssuerVault struct {
+	Address string             `json:"address"`
+	Mount   string             `json:"mount"`
+	Role    string             `json:"role"`
+	Auth    apiIssuerVaultAuth `json:"auth"`
+}
+
+type apiIssuerVaultAuth struct {
+	Mount     string    `json:"mount"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 type dnsProviderCreateRequest struct {
@@ -152,10 +183,10 @@ func (s *Server) handleCreateIssuer(w http.ResponseWriter, r *http.Request, reqc
 		return status, code
 	}
 	var body issuerCreateRequest
-	if err := decodeJSONBody(r, &body); err != nil || body.Name == "" || body.Type == "" || body.DirectoryURL == "" || body.ContactEmail == "" {
+	if err := decodeJSONBody(r, &body); err != nil || !validIssuerCreateRequest(body) {
 		return writeIssuerError(w, issuerdomain.ErrInvalidRequest)
 	}
-	issuer, err := s.issuers.CreateIssuer(r.Context(), issuerActor(current), issuerdomain.CreateIssuerParams{
+	params := issuerdomain.CreateIssuerParams{
 		Name:                 body.Name,
 		Type:                 issuerdomain.Type(body.Type),
 		DirectoryURL:         body.DirectoryURL,
@@ -163,7 +194,17 @@ func (s *Server) handleCreateIssuer(w http.ResponseWriter, r *http.Request, reqc
 		Status:               issuerdomain.Status(body.Status),
 		RenewalWindowSeconds: body.RenewalWindowSeconds,
 		ContactEmail:         body.ContactEmail,
-	}, issuerAuditContext(reqctx))
+	}
+	if body.Vault != nil {
+		params.Vault = &issuerdomain.CreateVaultParams{
+			Address:     body.Vault.Address,
+			Mount:       body.Vault.Mount,
+			Role:        body.Vault.Role,
+			AuthMount:   body.Vault.Auth.Mount,
+			Credentials: vaultpki.Credentials{RoleID: body.Vault.Auth.RoleID, SecretID: body.Vault.Auth.SecretID},
+		}
+	}
+	issuer, err := s.issuers.CreateIssuer(r.Context(), issuerActor(current), params, issuerAuditContext(reqctx))
 	if err != nil {
 		return writeIssuerError(w, err)
 	}
@@ -443,12 +484,32 @@ func parseListDNSProvidersParams(r *http.Request) (dnsdomain.ListProvidersParams
 	return params, nil
 }
 
+// validIssuerCreateRequest checks the fields that each issuer type requires
+// and refuses the fields of the other type.
+func validIssuerCreateRequest(body issuerCreateRequest) bool {
+	if body.Name == "" {
+		return false
+	}
+	switch issuerdomain.Type(body.Type) {
+	case issuerdomain.TypeACME:
+		return body.DirectoryURL != "" && body.ContactEmail != "" && body.Vault == nil
+	case issuerdomain.TypeVault:
+		if body.DirectoryURL != "" || body.ContactEmail != "" || body.Default || body.RenewalWindowSeconds == 0 {
+			return false
+		}
+		v := body.Vault
+		return v != nil && v.Address != "" && v.Mount != "" && v.Role != "" && v.Auth != nil && v.Auth.RoleID != "" && v.Auth.SecretID != ""
+	default:
+		return false
+	}
+}
+
 func decodeIssuerPatch(r *http.Request) (issuerdomain.UpdateIssuerParams, error) {
 	var raw map[string]json.RawMessage
 	if err := decodeJSONBody(r, &raw); err != nil || len(raw) == 0 {
 		return issuerdomain.UpdateIssuerParams{}, errors.New("invalid patch")
 	}
-	allowed := map[string]bool{"default": true, "status": true, "renewal_window_seconds": true, "contact_email": true}
+	allowed := map[string]bool{"default": true, "status": true, "renewal_window_seconds": true, "contact_email": true, "vault": true}
 	var out issuerdomain.UpdateIssuerParams
 	for key, value := range raw {
 		if !allowed[key] {
@@ -479,9 +540,64 @@ func decodeIssuerPatch(r *http.Request) (issuerdomain.UpdateIssuerParams, error)
 				return out, err
 			}
 			out.ContactEmail = storage.SetString(v)
+		case "vault":
+			if err := decodeIssuerVaultPatch(value, &out); err != nil {
+				return out, err
+			}
 		}
 	}
 	return out, nil
+}
+
+// decodeIssuerVaultPatch reads the mutable vault fields: address, auth.mount,
+// and auth.role_id with auth.secret_id (together). vault.mount and vault.role
+// are immutable.
+func decodeIssuerVaultPatch(value json.RawMessage, out *issuerdomain.UpdateIssuerParams) error {
+	var vault map[string]json.RawMessage
+	if err := json.Unmarshal(value, &vault); err != nil || len(vault) == 0 {
+		return errors.New("invalid vault patch")
+	}
+	for key, item := range vault {
+		switch key {
+		case "address":
+			var v string
+			if err := json.Unmarshal(item, &v); err != nil {
+				return err
+			}
+			out.VaultAddress = storage.SetString(v)
+		case "auth":
+			var auth map[string]json.RawMessage
+			if err := json.Unmarshal(item, &auth); err != nil || len(auth) == 0 {
+				return errors.New("invalid vault auth patch")
+			}
+			var roleID, secretID *string
+			for authKey, authItem := range auth {
+				var v string
+				if err := json.Unmarshal(authItem, &v); err != nil {
+					return err
+				}
+				switch authKey {
+				case "mount":
+					out.VaultAuthMount = storage.SetString(v)
+				case "role_id":
+					roleID = &v
+				case "secret_id":
+					secretID = &v
+				default:
+					return errors.New("immutable or unknown field")
+				}
+			}
+			if (roleID == nil) != (secretID == nil) {
+				return errors.New("vault.auth.role_id and vault.auth.secret_id must be replaced together")
+			}
+			if roleID != nil {
+				out.VaultCredentials = &vaultpki.Credentials{RoleID: *roleID, SecretID: *secretID}
+			}
+		default:
+			return errors.New("immutable or unknown field")
+		}
+	}
+	return nil
 }
 
 func decodeDNSProviderPatch(r *http.Request) (dnsdomain.UpdateProviderServiceParams, error) {
@@ -570,7 +686,7 @@ func serializeIssuer(issuer issuerdomain.Issuer) apiIssuer {
 	if issuer.ActiveACMEAccount {
 		status = "active"
 	}
-	return apiIssuer{
+	out := apiIssuer{
 		ID:                   issuer.ID,
 		Name:                 issuer.Name,
 		Type:                 string(issuer.Type),
@@ -583,6 +699,15 @@ func serializeIssuer(issuer issuerdomain.Issuer) apiIssuer {
 		CreatedAt:            issuer.CreatedAt,
 		UpdatedAt:            issuer.UpdatedAt,
 	}
+	if issuer.Vault != nil {
+		out.Vault = &apiIssuerVault{
+			Address: issuer.Vault.Address,
+			Mount:   issuer.Vault.Mount,
+			Role:    issuer.Vault.Role,
+			Auth:    apiIssuerVaultAuth{Mount: issuer.Vault.AuthMount, UpdatedAt: issuer.Vault.AuthUpdatedAt},
+		}
+	}
+	return out
 }
 
 func serializeDNSProvider(provider dnsdomain.Provider) apiDNSProvider {
@@ -652,6 +777,8 @@ func domainError(err error, unavailableCode string) (int, string, string) {
 		return http.StatusNotFound, "certificate_not_found", "Resource does not exist or is not visible."
 	case errors.Is(err, issuerdomain.ErrConflict), errors.Is(err, dnsdomain.ErrConflict):
 		return http.StatusConflict, "conflict", "Resource state conflicts with this request."
+	case errors.Is(err, issuerdomain.ErrVaultLoginRejected):
+		return http.StatusBadRequest, "invalid_request", "Vault refused the AppRole login with the given address, auth mount, and credentials."
 	case errors.Is(err, issuerdomain.ErrInvalidRequest), errors.Is(err, dnsdomain.ErrInvalidRequest):
 		return http.StatusBadRequest, "invalid_request", "Request body or query parameters are invalid."
 	case errors.Is(err, issuerdomain.ErrUpstreamDependency):

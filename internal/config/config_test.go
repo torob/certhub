@@ -425,6 +425,51 @@ outbound_http:
 	}
 }
 
+func TestLoadVaultProxyReference(t *testing.T) {
+	loadEnv := LoadOptions{Env: env(map[string]string{
+		"CERTHUB_DATABASE_URL":   "postgres://certhub:secret@db.example/certhub",
+		"CERTHUB_ENCRYPTION_KEY": validKey(),
+	})}
+	cfg, err := Load([]byte(validYAML()), "/safe/server.yaml", loadEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.OutboundHTTP.VaultProxy != "" {
+		t.Fatalf("default vault proxy = %q, want direct", cfg.OutboundHTTP.VaultProxy)
+	}
+	valid := validYAML() + `
+outbound_http:
+  proxies:
+    corp_proxy:
+      url: "http://proxy.example.com:8080"
+  vault:
+    proxy: "corp_proxy"
+`
+	cfg, err = Load([]byte(valid), "/safe/server.yaml", loadEnv)
+	if err != nil {
+		t.Fatalf("Load(vault proxy) error = %v", err)
+	}
+	if cfg.OutboundHTTP.VaultProxy != "corp_proxy" {
+		t.Fatalf("vault proxy = %q", cfg.OutboundHTTP.VaultProxy)
+	}
+	unknown := validYAML() + `
+outbound_http:
+  vault:
+    proxy: "missing_proxy"
+`
+	if _, err := Load([]byte(unknown), "/safe/server.yaml", loadEnv); err == nil || !strings.Contains(err.Error(), "outbound_http.vault.proxy") {
+		t.Fatalf("Load(unknown vault proxy) error = %v", err)
+	}
+	notString := validYAML() + `
+outbound_http:
+  vault:
+    proxy: 12
+`
+	if _, err := Load([]byte(notString), "/safe/server.yaml", loadEnv); err == nil {
+		t.Fatal("Load(non-string vault proxy) must fail")
+	}
+}
+
 func TestLoadFileSafety(t *testing.T) {
 	dir := t.TempDir()
 	// The system temp parent is commonly world-writable, so place a private

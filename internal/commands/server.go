@@ -38,6 +38,7 @@ import (
 	"github.com/torob/certhub/internal/selfcert"
 	"github.com/torob/certhub/internal/storage"
 	"github.com/torob/certhub/internal/users"
+	"github.com/torob/certhub/internal/vaultpki"
 	"github.com/torob/certhub/internal/workers"
 )
 
@@ -204,6 +205,12 @@ func (r ServerRunner) run(ctx context.Context, configPath string, applyMigration
 		fmt.Fprintf(r.Stderr, "outbound http validation failed: %s\n", security.RedactString(err.Error()))
 		return 1
 	}
+	vaultHTTP, err := config.NewOutboundHTTPClient(cfg.OutboundHTTP, cfg.OutboundHTTP.VaultProxy, outboundLogger)
+	if err != nil {
+		fmt.Fprintf(r.Stderr, "outbound http validation failed: %s\n", security.RedactString(err.Error()))
+		return 1
+	}
+	vaultClient := vaultpki.NewClient(vaultHTTP)
 	appService := applications.NewService(applications.ServiceConfig{
 		Repository:      appRepo,
 		UserRepository:  userRepo,
@@ -235,11 +242,12 @@ func (r ServerRunner) run(ctx context.Context, configPath string, applyMigration
 		ApplicationReader: appService,
 	})
 	issuerService := issuers.NewService(issuers.ServiceConfig{
-		Repository:       issuerRepo,
-		AuditRepository:  auditRepo,
-		AccountRegistrar: acmedomain.NewAccountClient(acmeHTTP, cfg.OutboundHTTP.Retry),
-		KeySet:           resources.KeySet,
-		Storage:          resources.Storage,
+		Repository:         issuerRepo,
+		AuditRepository:    auditRepo,
+		AccountRegistrar:   acmedomain.NewAccountClient(acmeHTTP, cfg.OutboundHTTP.Retry),
+		VaultAuthenticator: vaultClient,
+		KeySet:             resources.KeySet,
+		Storage:            resources.Storage,
 	})
 	cloudflareClient := dnsproviders.NewCloudflareClient(cloudflareHTTP, cfg.OutboundHTTP.Retry)
 	arvanCloudClient := dnsproviders.NewArvanCloudClient(arvanHTTP, cfg.OutboundHTTP.Retry)
@@ -329,6 +337,7 @@ func (r ServerRunner) run(ctx context.Context, configPath string, applyMigration
 			Issuers:              issuerRepo,
 			DNSProviders:         dnsRepo,
 			OrderManager:         acmedomain.NewOrderClient(acmeHTTP, cfg.OutboundHTTP.Retry),
+			Vault:                vaultClient,
 			Cloudflare:           cloudflareClient,
 			ArvanCloud:           arvanCloudClient,
 			KeySet:               resources.KeySet,

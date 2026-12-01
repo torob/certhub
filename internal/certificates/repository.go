@@ -59,6 +59,7 @@ type ListVersionsParams struct {
 type RenewalCandidate struct {
 	CertificateID    string
 	ApplicationID    string
+	IssuerID         string
 	NormalizedSANs   []string
 	ActiveVersion    CertificateVersion
 	RenewalNotBefore time.Time
@@ -157,7 +158,7 @@ type FailIssuanceJobParams struct {
 	RetryAfter     time.Duration
 }
 
-type MarkACMERevocationParams struct {
+type MarkIssuerRevocationParams struct {
 	CertificateVersionID string
 	FailureCode          string
 	FailureMessage       *string
@@ -341,7 +342,8 @@ with latest as (
 select `+certificateVersionSelectSQL("latest")+`,
        latest.not_after - (i.renewal_window_seconds * interval '1 second') as renewal_not_before,
        c.application_id,
-       c.normalized_sans
+       c.normalized_sans,
+       c.issuer_id
 from certificates c
 join latest on latest.certificate_id = c.id
 join issuers i on i.id = c.issuer_id
@@ -555,7 +557,7 @@ func (r Repository) PrepareIssuingVersion(ctx context.Context, params PrepareIss
 update certificate_versions v
 set private_key_pem = coalesce(v.private_key_pem, $2),
     key_fingerprint_sha256 = coalesce(v.key_fingerprint_sha256, $3),
-    acme_order_url = coalesce(v.acme_order_url, $4),
+    acme_order_url = coalesce(v.acme_order_url, nullif($4, '')),
     updated_at = now()
 where v.id = $1
   and v.status = 'issuing'
@@ -742,9 +744,9 @@ with target as (
         revocation_reason = coalesce(v.revocation_reason, $3),
         revoked_at = coalesce(v.revoked_at, now()),
         revoked_by_user_id = coalesce(v.revoked_by_user_id, $4),
-        acme_revocation_status = case
-            when v.acme_revocation_status = 'succeeded' then v.acme_revocation_status
-            else coalesce(v.acme_revocation_status, 'pending')
+        issuer_revocation_status = case
+            when v.issuer_revocation_status = 'succeeded' then v.issuer_revocation_status
+            else coalesce(v.issuer_revocation_status, 'pending')
         end,
         completed_at = coalesce(v.completed_at, now()),
         updated_at = now()
@@ -833,17 +835,17 @@ select
 	return cert, nil
 }
 
-func (r Repository) MarkACMERevocationSucceeded(ctx context.Context, params MarkACMERevocationParams) (CertificateVersion, error) {
+func (r Repository) MarkIssuerRevocationSucceeded(ctx context.Context, params MarkIssuerRevocationParams) (CertificateVersion, error) {
 	if err := storage.ValidateUUID(params.CertificateVersionID, "certificate_version_id"); err != nil {
 		return CertificateVersion{}, err
 	}
 	version, err := scanCertificateVersion(r.db.QueryRow(ctx, `
 update certificate_versions v
-set acme_revocation_status = 'succeeded',
-    acme_revocation_attempts = acme_revocation_attempts + 1,
-    acme_revoked_at = now(),
-    acme_revocation_failure_code = null,
-    acme_revocation_failure_message = null,
+set issuer_revocation_status = 'succeeded',
+    issuer_revocation_attempts = issuer_revocation_attempts + 1,
+    issuer_revoked_at = now(),
+    issuer_revocation_failure_code = null,
+    issuer_revocation_failure_message = null,
     updated_at = now()
 where v.id = $1
 returning `+certificateVersionSelectSQL("v"), params.CertificateVersionID))
@@ -853,22 +855,22 @@ returning `+certificateVersionSelectSQL("v"), params.CertificateVersionID))
 	return version, nil
 }
 
-func (r Repository) MarkACMERevocationFailed(ctx context.Context, params MarkACMERevocationParams) (CertificateVersion, error) {
+func (r Repository) MarkIssuerRevocationFailed(ctx context.Context, params MarkIssuerRevocationParams) (CertificateVersion, error) {
 	if err := storage.ValidateUUID(params.CertificateVersionID, "certificate_version_id"); err != nil {
 		return CertificateVersion{}, err
 	}
 	if err := validateFailureCode(params.FailureCode); err != nil {
 		return CertificateVersion{}, err
 	}
-	if err := storage.ValidateOptionalHumanString(params.FailureMessage, "acme_revocation_failure_message", 2048); err != nil {
+	if err := storage.ValidateOptionalHumanString(params.FailureMessage, "issuer_revocation_failure_message", 2048); err != nil {
 		return CertificateVersion{}, err
 	}
 	version, err := scanCertificateVersion(r.db.QueryRow(ctx, `
 update certificate_versions v
-set acme_revocation_status = 'failed',
-    acme_revocation_attempts = acme_revocation_attempts + 1,
-    acme_revocation_failure_code = $2,
-    acme_revocation_failure_message = $3,
+set issuer_revocation_status = 'failed',
+    issuer_revocation_attempts = issuer_revocation_attempts + 1,
+    issuer_revocation_failure_code = $2,
+    issuer_revocation_failure_message = $3,
     updated_at = now()
 where v.id = $1
 returning `+certificateVersionSelectSQL("v"), params.CertificateVersionID, params.FailureCode, params.FailureMessage))
@@ -1385,8 +1387,8 @@ func certificateVersionSelectSQL(prefix string) string {
 		prefix + `.serial_number, ` + prefix + `.fingerprint_sha256, ` + prefix + `.key_fingerprint_sha256, ` +
 		prefix + `.material_etag, ` + prefix + `.acme_order_url, ` + prefix + `.certificate_url, ` +
 		prefix + `.revocation_reason, ` + prefix + `.revoked_at, ` + prefix + `.revoked_by_user_id, ` +
-		prefix + `.acme_revocation_status, ` + prefix + `.acme_revocation_attempts, ` + prefix + `.acme_revoked_at, ` +
-		prefix + `.acme_revocation_failure_code, ` + prefix + `.acme_revocation_failure_message, ` +
+		prefix + `.issuer_revocation_status, ` + prefix + `.issuer_revocation_attempts, ` + prefix + `.issuer_revoked_at, ` +
+		prefix + `.issuer_revocation_failure_code, ` + prefix + `.issuer_revocation_failure_message, ` +
 		prefix + `.created_at, ` + prefix + `.updated_at, ` + prefix + `.started_at, ` + prefix + `.completed_at, ` +
 		prefix + `.issued_at, ` + prefix + `.failure_code, ` + prefix + `.failure_message`
 }
@@ -1395,8 +1397,8 @@ func certificateVersionReturningSQL() string {
 	return `id, certificate_id, version, status, reason, cert_pem, chain_pem, fullchain_pem,
 	    private_key_pem, not_before, not_after, serial_number, fingerprint_sha256, key_fingerprint_sha256,
 	    material_etag, acme_order_url, certificate_url, revocation_reason, revoked_at, revoked_by_user_id,
-	    acme_revocation_status, acme_revocation_attempts,
-	    acme_revoked_at, acme_revocation_failure_code, acme_revocation_failure_message,
+	    issuer_revocation_status, issuer_revocation_attempts,
+	    issuer_revoked_at, issuer_revocation_failure_code, issuer_revocation_failure_message,
 	    created_at, updated_at, started_at, completed_at, issued_at, failure_code, failure_message`
 }
 
@@ -1481,11 +1483,11 @@ func scanCertificateVersionWith(row scanner, extraDestinations ...any) (Certific
 	var status, reason string
 	var certPEM, chainPEM, fullchainPEM, privateKeyPEM sql.NullString
 	var serialNumber, fingerprint, keyFingerprint, etag sql.NullString
-	var acmeOrderURL, certificateURL, acmeRevocationStatus sql.NullString
+	var acmeOrderURL, certificateURL, issuerRevocationStatus sql.NullString
 	var revocationReason, revokedByUserID sql.NullString
 	var revocationFailureCode, revocationFailureMessage sql.NullString
 	var failureCode, failureMessage sql.NullString
-	var notBefore, notAfter, revokedAt, acmeRevokedAt, startedAt, completedAt, issuedAt sql.NullTime
+	var notBefore, notAfter, revokedAt, issuerRevokedAt, startedAt, completedAt, issuedAt sql.NullTime
 	destinations := []any{
 		&version.ID,
 		&version.CertificateID,
@@ -1507,9 +1509,9 @@ func scanCertificateVersionWith(row scanner, extraDestinations ...any) (Certific
 		&revocationReason,
 		&revokedAt,
 		&revokedByUserID,
-		&acmeRevocationStatus,
-		&version.ACMERevocationAttempts,
-		&acmeRevokedAt,
+		&issuerRevocationStatus,
+		&version.IssuerRevocationAttempts,
+		&issuerRevokedAt,
 		&revocationFailureCode,
 		&revocationFailureMessage,
 		&version.CreatedAt,
@@ -1544,13 +1546,13 @@ func scanCertificateVersionWith(row scanner, extraDestinations ...any) (Certific
 	}
 	version.RevokedAt = timePtr(revokedAt)
 	version.RevokedByUserID = stringPtr(revokedByUserID)
-	if acmeRevocationStatus.Valid {
-		value := ACMERemoteRevocationStatus(acmeRevocationStatus.String)
-		version.ACMERevocationStatus = &value
+	if issuerRevocationStatus.Valid {
+		value := IssuerRevocationStatus(issuerRevocationStatus.String)
+		version.IssuerRevocationStatus = &value
 	}
-	version.ACMERevokedAt = timePtr(acmeRevokedAt)
-	version.ACMERevocationFailureCode = stringPtr(revocationFailureCode)
-	version.ACMERevocationFailureMessage = stringPtr(revocationFailureMessage)
+	version.IssuerRevokedAt = timePtr(issuerRevokedAt)
+	version.IssuerRevocationFailureCode = stringPtr(revocationFailureCode)
+	version.IssuerRevocationFailureMessage = stringPtr(revocationFailureMessage)
 	version.StartedAt = timePtr(startedAt)
 	version.CompletedAt = timePtr(completedAt)
 	version.IssuedAt = timePtr(issuedAt)
@@ -1561,13 +1563,13 @@ func scanCertificateVersionWith(row scanner, extraDestinations ...any) (Certific
 
 func scanRenewalCandidate(row scanner) (RenewalCandidate, error) {
 	var renewalNotBefore time.Time
-	var applicationID string
+	var applicationID, issuerID string
 	var normalizedSANs []string
-	version, err := scanCertificateVersionWith(row, &renewalNotBefore, &applicationID, &normalizedSANs)
+	version, err := scanCertificateVersionWith(row, &renewalNotBefore, &applicationID, &normalizedSANs, &issuerID)
 	if err != nil {
 		return RenewalCandidate{}, err
 	}
-	return RenewalCandidate{CertificateID: version.CertificateID, ApplicationID: applicationID, NormalizedSANs: normalizedSANs, ActiveVersion: version, RenewalNotBefore: renewalNotBefore}, nil
+	return RenewalCandidate{CertificateID: version.CertificateID, ApplicationID: applicationID, IssuerID: issuerID, NormalizedSANs: normalizedSANs, ActiveVersion: version, RenewalNotBefore: renewalNotBefore}, nil
 }
 
 func scanIssuanceJob(row scanner) (IssuanceJob, error) {

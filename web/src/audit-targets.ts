@@ -11,6 +11,7 @@ export const auditTargetTypeOptions: ReadonlyArray<readonly [value: string, labe
   ["issuer", "Issuer"],
   ["dns_provider", "DNS provider"],
   ["domain_scope", "Domain scope"],
+  ["application_issuer", "Application issuer"],
   ["application_token", "Application token"],
   ["application_access", "Application access"],
   ["user_session", "User session"]

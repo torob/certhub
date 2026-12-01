@@ -9,11 +9,15 @@ import (
 	"time"
 
 	"github.com/torob/certhub/internal/storage"
+	"github.com/torob/certhub/internal/vaultpki"
 )
 
 type Type string
 
-const TypeACME Type = "acme"
+const (
+	TypeACME  Type = "acme"
+	TypeVault Type = "vault"
+)
 
 type Status string
 
@@ -42,6 +46,19 @@ type Issuer struct {
 	UpdatedAt            time.Time
 	ACMEAccountCount     int64
 	ActiveACMEAccount    bool
+	// Vault is set only for TypeVault issuers.
+	Vault *VaultConfig
+}
+
+// VaultConfig is the Vault PKI configuration of a vault issuer. The AppRole
+// credentials are not part of it: they are write-only and only
+// GetVaultAuthEncrypted reads them.
+type VaultConfig struct {
+	Address       string
+	Mount         string
+	Role          string
+	AuthMount     string
+	AuthUpdatedAt time.Time
 }
 
 type ACMEAccount struct {
@@ -72,6 +89,22 @@ type CreateIssuerParams struct {
 	Status               Status
 	RenewalWindowSeconds int
 	ContactEmail         string
+	// Vault is required for TypeVault issuers and must be nil for ACME issuers.
+	Vault *CreateVaultParams
+}
+
+// CreateVaultParams are the Vault fields of a new vault issuer.
+// AuthEncrypted is the sealed AppRole credentials envelope that the
+// repository stores. Credentials is the plain input of Service.CreateIssuer;
+// the service seals it into AuthEncrypted and clears it, and the repository
+// never stores it.
+type CreateVaultParams struct {
+	Address       string
+	Mount         string
+	Role          string
+	AuthMount     string
+	AuthEncrypted string
+	Credentials   vaultpki.Credentials
 }
 
 type UpdateIssuerParams struct {
@@ -79,6 +112,11 @@ type UpdateIssuerParams struct {
 	Status               storage.OptionalString
 	RenewalWindowSeconds storage.OptionalInt
 	ContactEmail         storage.OptionalString
+	VaultAddress         storage.OptionalString
+	VaultAuthMount       storage.OptionalString
+	// VaultCredentials replaces the role_id and secret_id together. Only
+	// Service.UpdateIssuer reads it; the repository ignores it.
+	VaultCredentials *vaultpki.Credentials
 }
 
 type ListIssuersParams struct {
@@ -115,14 +153,28 @@ func (r Repository) Create(ctx context.Context, params CreateIssuerParams) (Issu
 	if err := validateCreateIssuer(&params); err != nil {
 		return Issuer{}, err
 	}
+	var directoryURL, contactEmail, vaultAddress, vaultMount, vaultRole, vaultAuthMount, vaultAuth *string
+	if params.Type == TypeVault {
+		vaultAddress = &params.Vault.Address
+		vaultMount = &params.Vault.Mount
+		vaultRole = &params.Vault.Role
+		vaultAuthMount = &params.Vault.AuthMount
+		vaultAuth = &params.Vault.AuthEncrypted
+	} else {
+		directoryURL = &params.DirectoryURL
+		contactEmail = &params.ContactEmail
+	}
 	issuer, err := scanIssuer(r.db.QueryRow(ctx, `
 insert into issuers (
     id, name, type, directory_url, is_default,
-    status, renewal_window_seconds, contact_email
-) values ($1, $2, $3, $4, $5, $6, $7, $8)
+    status, renewal_window_seconds, contact_email,
+    vault_address, vault_mount, vault_role, vault_auth_mount, vault_auth_encrypted,
+    vault_auth_updated_at
+) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, case when $13::text is null then null else now() end)
 returning `+issuerReturningSQL(),
-		params.ID, params.Name, string(params.Type), params.DirectoryURL, params.IsDefault,
-		string(params.Status), params.RenewalWindowSeconds, params.ContactEmail))
+		params.ID, params.Name, string(params.Type), directoryURL, params.IsDefault,
+		string(params.Status), params.RenewalWindowSeconds, contactEmail,
+		vaultAddress, vaultMount, vaultRole, vaultAuthMount, vaultAuth))
 	if err != nil {
 		return Issuer{}, fmt.Errorf("create issuer: %w", err)
 	}
@@ -208,15 +260,28 @@ func (r Repository) Update(ctx context.Context, id string, params UpdateIssuerPa
 	if params.ContactEmail.Set {
 		add("contact_email", *params.ContactEmail.Value)
 	}
+	if params.VaultAddress.Set {
+		add("vault_address", *params.VaultAddress.Value)
+	}
+	if params.VaultAuthMount.Set {
+		add("vault_auth_mount", *params.VaultAuthMount.Value)
+	}
 	if len(sets) == 0 {
 		return r.Get(ctx, id)
 	}
 	if params.Status.Set && Status(*params.Status.Value) == StatusActive {
-		if _, err := r.GetActiveACMEAccount(ctx, id); err != nil {
-			if errors.Is(err, storage.ErrNoRows) {
-				return Issuer{}, errors.New("active issuers require an active ACME account")
-			}
+		current, err := r.Get(ctx, id)
+		if err != nil {
 			return Issuer{}, err
+		}
+		// Only ACME issuers need an active ACME account.
+		if current.Type == TypeACME {
+			if _, err := r.GetActiveACMEAccount(ctx, id); err != nil {
+				if errors.Is(err, storage.ErrNoRows) {
+					return Issuer{}, errors.New("active issuers require an active ACME account")
+				}
+				return Issuer{}, err
+			}
 		}
 	}
 	sets = append(sets, "updated_at = now()")
@@ -228,6 +293,41 @@ where id = $%d
 returning `+issuerReturningSQL(), strings.Join(sets, ", "), len(args)), args...))
 	if err != nil {
 		return Issuer{}, fmt.Errorf("update issuer: %w", err)
+	}
+	return issuer, nil
+}
+
+// GetVaultAuthEncrypted returns the sealed AppRole credentials of a vault
+// issuer. It is the only query that reads vault_auth_encrypted.
+func (r Repository) GetVaultAuthEncrypted(ctx context.Context, id string) (string, error) {
+	if err := storage.ValidateUUID(id, "issuer_id"); err != nil {
+		return "", err
+	}
+	var encrypted sql.NullString
+	if err := r.db.QueryRow(ctx, `select vault_auth_encrypted from issuers where id = $1 and type = 'vault'`, id).Scan(&encrypted); err != nil {
+		return "", fmt.Errorf("get vault issuer credentials: %w", err)
+	}
+	if !encrypted.Valid {
+		return "", storage.ErrNoRows
+	}
+	return encrypted.String, nil
+}
+
+// ReplaceVaultAuth replaces the sealed AppRole credentials of a vault issuer.
+func (r Repository) ReplaceVaultAuth(ctx context.Context, id, encrypted string) (Issuer, error) {
+	if err := storage.ValidateUUID(id, "issuer_id"); err != nil {
+		return Issuer{}, err
+	}
+	if err := storage.ValidateEncryptedEnvelope(&encrypted, "vault_auth_encrypted"); err != nil {
+		return Issuer{}, err
+	}
+	issuer, err := scanIssuer(r.db.QueryRow(ctx, `
+update issuers
+set vault_auth_encrypted = $1, vault_auth_updated_at = now(), updated_at = now()
+where id = $2 and type = 'vault'
+returning `+issuerReturningSQL(), encrypted, id))
+	if err != nil {
+		return Issuer{}, fmt.Errorf("replace vault issuer credentials: %w", err)
 	}
 	return issuer, nil
 }
@@ -421,18 +521,22 @@ func (r Repository) countQuery(params ListIssuersParams) (string, []any, error) 
 	return query, args, nil
 }
 
+// issuerSelectColumnsSQL never selects vault_auth_encrypted.
 func issuerSelectColumnsSQL() string {
 	return `i.id, i.name, i.type, i.directory_url, i.is_default, i.status,
     i.renewal_window_seconds, i.contact_email, i.created_at, i.updated_at,
     (select count(*) from acme_accounts where issuer_id = i.id)::bigint,
-    exists(select 1 from acme_accounts where issuer_id = i.id and status = 'active')`
+    exists(select 1 from acme_accounts where issuer_id = i.id and status = 'active'),
+    i.vault_address, i.vault_mount, i.vault_role, i.vault_auth_mount, i.vault_auth_updated_at`
 }
 
+// issuerReturningSQL never returns vault_auth_encrypted.
 func issuerReturningSQL() string {
 	return `id, name, type, directory_url, is_default, status,
     renewal_window_seconds, contact_email, created_at, updated_at,
     (select count(*) from acme_accounts where issuer_id = issuers.id)::bigint,
-    exists(select 1 from acme_accounts where issuer_id = issuers.id and status = 'active')`
+    exists(select 1 from acme_accounts where issuer_id = issuers.id and status = 'active'),
+    vault_address, vault_mount, vault_role, vault_auth_mount, vault_auth_updated_at`
 }
 
 func acmeAccountReturningSQL() string {
@@ -446,24 +550,42 @@ type scanner interface {
 func scanIssuer(row scanner) (Issuer, error) {
 	var issuer Issuer
 	var typ, status string
+	var directoryURL, contactEmail, vaultAddress, vaultMount, vaultRole, vaultAuthMount sql.NullString
+	var vaultAuthUpdatedAt sql.NullTime
 	if err := row.Scan(
 		&issuer.ID,
 		&issuer.Name,
 		&typ,
-		&issuer.DirectoryURL,
+		&directoryURL,
 		&issuer.IsDefault,
 		&status,
 		&issuer.RenewalWindowSeconds,
-		&issuer.ContactEmail,
+		&contactEmail,
 		&issuer.CreatedAt,
 		&issuer.UpdatedAt,
 		&issuer.ACMEAccountCount,
 		&issuer.ActiveACMEAccount,
+		&vaultAddress,
+		&vaultMount,
+		&vaultRole,
+		&vaultAuthMount,
+		&vaultAuthUpdatedAt,
 	); err != nil {
 		return Issuer{}, err
 	}
 	issuer.Type = Type(typ)
 	issuer.Status = Status(status)
+	issuer.DirectoryURL = directoryURL.String
+	issuer.ContactEmail = contactEmail.String
+	if issuer.Type == TypeVault {
+		issuer.Vault = &VaultConfig{
+			Address:       vaultAddress.String,
+			Mount:         vaultMount.String,
+			Role:          vaultRole.String,
+			AuthMount:     vaultAuthMount.String,
+			AuthUpdatedAt: vaultAuthUpdatedAt.Time,
+		}
+	}
 	return issuer, nil
 }
 
@@ -496,8 +618,19 @@ func validateCreateIssuer(params *CreateIssuerParams) error {
 	if params.Type == "" {
 		params.Type = TypeACME
 	}
-	if params.Type != TypeACME {
+	switch params.Type {
+	case TypeACME:
+		return validateCreateACMEIssuer(params)
+	case TypeVault:
+		return validateCreateVaultIssuer(params)
+	default:
 		return errors.New("issuer type is invalid")
+	}
+}
+
+func validateCreateACMEIssuer(params *CreateIssuerParams) error {
+	if params.Vault != nil {
+		return errors.New("vault fields are not allowed for an acme issuer")
 	}
 	if params.DirectoryURL == "" {
 		return errors.New("directory_url is required")
@@ -528,6 +661,59 @@ func validateCreateIssuer(params *CreateIssuerParams) error {
 	return nil
 }
 
+// validateCreateVaultIssuer checks a vault issuer. It has no directory URL,
+// no contact email, and is never the default. Its renewal window has no
+// default, because it must fit the Vault role ttl.
+func validateCreateVaultIssuer(params *CreateIssuerParams) error {
+	if params.DirectoryURL != "" || params.ContactEmail != "" {
+		return errors.New("directory_url and contact_email are not allowed for a vault issuer")
+	}
+	if params.IsDefault {
+		return errors.New("a vault issuer cannot be the default issuer")
+	}
+	if params.Vault == nil {
+		return errors.New("vault fields are required")
+	}
+	if err := validateVaultAddress(params.Vault.Address); err != nil {
+		return err
+	}
+	if !vaultpki.ValidPathSegment(params.Vault.Mount) {
+		return errors.New("vault.mount is invalid")
+	}
+	if !vaultpki.ValidPathSegment(params.Vault.Role) {
+		return errors.New("vault.role is invalid")
+	}
+	if params.Vault.AuthMount == "" {
+		params.Vault.AuthMount = vaultpki.DefaultAuthMount
+	}
+	if !vaultpki.ValidPathSegment(params.Vault.AuthMount) {
+		return errors.New("vault.auth.mount is invalid")
+	}
+	if err := storage.ValidateEncryptedEnvelope(&params.Vault.AuthEncrypted, "vault_auth_encrypted"); err != nil {
+		return err
+	}
+	if params.Status == "" {
+		params.Status = StatusDisabled
+	}
+	if err := validateStatus(params.Status); err != nil {
+		return err
+	}
+	if params.RenewalWindowSeconds == 0 {
+		return errors.New("renewal_window_seconds is required for a vault issuer")
+	}
+	if params.RenewalWindowSeconds < 86400 {
+		return errors.New("renewal_window_seconds must be at least 86400")
+	}
+	return nil
+}
+
+func validateVaultAddress(address string) error {
+	if address == "" {
+		return errors.New("vault.address is required")
+	}
+	return storage.ValidatePublicHTTPSURL(&address, "vault.address")
+}
+
 func validateUpdateIssuer(params *UpdateIssuerParams) error {
 	if params.Status.Set {
 		if params.Status.Value == nil {
@@ -549,6 +735,19 @@ func validateUpdateIssuer(params *UpdateIssuerParams) error {
 			return err
 		}
 		*params.ContactEmail.Value = email
+	}
+	if params.VaultAddress.Set {
+		if params.VaultAddress.Value == nil {
+			return errors.New("vault.address cannot be null")
+		}
+		if err := validateVaultAddress(*params.VaultAddress.Value); err != nil {
+			return err
+		}
+	}
+	if params.VaultAuthMount.Set {
+		if params.VaultAuthMount.Value == nil || !vaultpki.ValidPathSegment(*params.VaultAuthMount.Value) {
+			return errors.New("vault.auth.mount is invalid")
+		}
 	}
 	return nil
 }

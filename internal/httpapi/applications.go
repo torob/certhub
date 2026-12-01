@@ -135,6 +135,12 @@ func (s *Server) serveApplications(w http.ResponseWriter, r *http.Request, reqct
 		return s.handleCreateDomainScope(w, r, reqctx, applicationID)
 	case len(parts) == 3 && parts[1] == "domain-scopes" && r.Method == http.MethodDelete:
 		return s.handleDeleteDomainScope(w, r, reqctx, applicationID, parts[2])
+	case len(parts) == 2 && parts[1] == "issuers" && r.Method == http.MethodGet:
+		return s.handleListApplicationIssuers(w, r, applicationID)
+	case len(parts) == 2 && parts[1] == "issuers" && r.Method == http.MethodPost:
+		return s.handleAddApplicationIssuer(w, r, reqctx, applicationID)
+	case len(parts) == 3 && parts[1] == "issuers" && r.Method == http.MethodDelete:
+		return s.handleRemoveApplicationIssuer(w, r, reqctx, applicationID, parts[2])
 	case len(parts) == 2 && parts[1] == "users" && r.Method == http.MethodGet:
 		return s.handleListApplicationGrants(w, r, reqctx, applicationID)
 	case len(parts) == 3 && parts[1] == "users" && r.Method == http.MethodPut:

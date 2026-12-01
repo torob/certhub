@@ -29,15 +29,21 @@ var (
 	ErrIssuerNotConfigured           = errors.New("issuer not configured")
 	ErrIssuerDisabled                = errors.New("issuer disabled")
 	ErrDomainNotAuthorized           = errors.New("domain not authorized")
-	ErrSystemManagedResource         = errors.New("system managed resource")
-	ErrCertificateNotReady           = errors.New("certificate not ready")
-	ErrCertificateExpired            = errors.New("certificate expired")
-	ErrCertificateIssuanceFailed     = errors.New("certificate issuance failed")
-	ErrCertificateRevoked            = errors.New("certificate revoked")
-	ErrCertificateNoActiveVersion    = errors.New("certificate has no active valid version")
-	ErrCertificateDisabled           = errors.New("certificate is disabled")
-	ErrCertificateBusy               = errors.New("certificate has active work or unclean DNS challenges")
-	ErrCertificateHasValidVersions   = errors.New("certificate has valid versions")
+	// ErrIssuerNotAuthorized means that the issuer is not on the
+	// application's issuer allowlist.
+	ErrIssuerNotAuthorized = errors.New("issuer not authorized")
+	// ErrKeyTypeNotSupported means that the issuer cannot issue the key type,
+	// for example an RSA key for a vault issuer.
+	ErrKeyTypeNotSupported         = errors.New("key type not supported by issuer")
+	ErrSystemManagedResource       = errors.New("system managed resource")
+	ErrCertificateNotReady         = errors.New("certificate not ready")
+	ErrCertificateExpired          = errors.New("certificate expired")
+	ErrCertificateIssuanceFailed   = errors.New("certificate issuance failed")
+	ErrCertificateRevoked          = errors.New("certificate revoked")
+	ErrCertificateNoActiveVersion  = errors.New("certificate has no active valid version")
+	ErrCertificateDisabled         = errors.New("certificate is disabled")
+	ErrCertificateBusy             = errors.New("certificate has active work or unclean DNS challenges")
+	ErrCertificateHasValidVersions = errors.New("certificate has valid versions")
 )
 
 type CertificateBusyError struct {
@@ -81,6 +87,7 @@ type ApplicationReader interface {
 	GetGrant(context.Context, string, string) (appdomain.UserGrant, error)
 	ListAccessibleApplicationIDs(context.Context, string) ([]string, error)
 	ListDomainScopes(context.Context, string, storage.ListOptions) ([]appdomain.DomainScope, error)
+	ApplicationIssuerAllowed(context.Context, string, string) (bool, error)
 }
 
 type IssuerReader interface {
@@ -454,6 +461,9 @@ func (s *Service) MaterialForCriteria(ctx context.Context, actor ApplicationActo
 	if err != nil {
 		return MaterialResult{}, err
 	}
+	if err := s.requireIssuerAllowed(ctx, actor.ApplicationID, issuer.ID); err != nil {
+		return MaterialResult{}, err
+	}
 	if err := s.requireDomainCoverage(ctx, actor.ApplicationID, normalized.Domains); err != nil {
 		return MaterialResult{}, err
 	}
@@ -467,6 +477,9 @@ func (s *Service) MaterialForCriteria(ctx context.Context, actor ApplicationActo
 func (s *Service) MaterialMetadataForCriteria(ctx context.Context, actor ApplicationActor, criteria Criteria) (MaterialMetadataResult, error) {
 	normalized, issuer, err := s.normalizeLookupCriteria(ctx, criteria)
 	if err != nil {
+		return MaterialMetadataResult{}, err
+	}
+	if err := s.requireIssuerAllowed(ctx, actor.ApplicationID, issuer.ID); err != nil {
 		return MaterialMetadataResult{}, err
 	}
 	if err := s.requireDomainCoverage(ctx, actor.ApplicationID, normalized.Domains); err != nil {
@@ -572,6 +585,9 @@ func (s *Service) StartLifecycle(ctx context.Context, actor Actor, certificateID
 		}
 		if issuer.Status != issuerdomain.StatusActive {
 			return ErrIssuerDisabled
+		}
+		if err := txsvc.requireIssuerAllowed(ctx, cert.ApplicationID, issuer.ID); err != nil {
+			return err
 		}
 		if err := txsvc.requireDomainCoverage(ctx, cert.ApplicationID, cert.NormalizedSANs); err != nil {
 			return err
@@ -707,7 +723,7 @@ func (s *Service) RevokeCertificateVersion(ctx context.Context, actor Actor, cer
 			// A repeated request on a locally revoked version retries ACME
 			// revocation only while it is pending or failed. Otherwise it is
 			// an idempotent success and writes no audit event.
-			if version.ACMERevocationStatus == nil || (*version.ACMERevocationStatus != ACMERemoteRevocationPending && *version.ACMERevocationStatus != ACMERemoteRevocationFailed) {
+			if version.IssuerRevocationStatus == nil || (*version.IssuerRevocationStatus != IssuerRevocationPending && *version.IssuerRevocationStatus != IssuerRevocationFailed) {
 				return nil
 			}
 			action = "certificate_revocation_retried"
@@ -721,8 +737,8 @@ func (s *Service) RevokeCertificateVersion(ctx context.Context, actor Actor, cer
 			"version":                version.Version,
 			"revocation_reason":      string(revocationReason),
 		}
-		if version.ACMERevocationStatus != nil {
-			metadata["acme_revocation_status"] = string(*version.ACMERevocationStatus)
+		if version.IssuerRevocationStatus != nil {
+			metadata["issuer_revocation_status"] = string(*version.IssuerRevocationStatus)
 		}
 		return txsvc.appendCertificateAudit(ctx, auditIdentity{Type: auditdomain.IdentityTypeUser, ID: actor.ID, Context: auditCtx}, action, "certificate_version", version.ID, current, metadata)
 	})
@@ -783,6 +799,12 @@ func (s *Service) ensure(ctx context.Context, applicationID string, criteria Cri
 	err := s.withWriteTx(ctx, func(txsvc *Service) error {
 		normalized, issuer, err := txsvc.normalizeCriteria(ctx, criteria)
 		if err != nil {
+			return err
+		}
+		if err := txsvc.requireIssuerAllowed(ctx, applicationID, issuer.ID); err != nil {
+			return err
+		}
+		if err := requireIssuerKeyType(issuer, KeyType(normalized.KeyType)); err != nil {
 			return err
 		}
 		if err := txsvc.requireDomainCoverage(ctx, applicationID, normalized.Domains); err != nil {
@@ -1168,6 +1190,9 @@ func (s *Service) enqueueRenewalIfDue(ctx context.Context, cert Certificate, iss
 	if time.Now().UTC().Before(renewalNotBefore(*version.NotAfter, issuer)) {
 		return nil
 	}
+	if err := s.requireIssuerAllowed(ctx, cert.ApplicationID, issuer.ID); err != nil {
+		return nil
+	}
 	if err := s.requireDomainCoverage(ctx, cert.ApplicationID, cert.NormalizedSANs); err != nil {
 		return nil
 	}
@@ -1202,6 +1227,9 @@ func (s *Service) enqueueRenewalIfDue(ctx context.Context, cert Certificate, iss
 
 func (s *Service) enqueueRenewalRecovery(ctx context.Context, cert Certificate, issuer issuerdomain.Issuer) error {
 	if !cert.Enabled || issuer.Status != issuerdomain.StatusActive || cert.Status == StatusRevoked || cert.Status == StatusFailed || cert.Status == StatusDeleted || cert.DeletedAt != nil {
+		return nil
+	}
+	if err := s.requireIssuerAllowed(ctx, cert.ApplicationID, issuer.ID); err != nil {
 		return nil
 	}
 	if err := s.requireDomainCoverage(ctx, cert.ApplicationID, cert.NormalizedSANs); err != nil {
@@ -1336,6 +1364,34 @@ func (s *Service) requireApplicationRole(ctx context.Context, actor Actor, appli
 		return appdomain.Application{}, ErrForbidden
 	}
 	return app, nil
+}
+
+// requireIssuerAllowed checks the application's issuer allowlist. The
+// certhub_server system application is always allowed.
+func (s *Service) requireIssuerAllowed(ctx context.Context, applicationID, issuerID string) error {
+	allowed, err := s.apps.ApplicationIssuerAllowed(ctx, applicationID, issuerID)
+	if err != nil {
+		return classifyReadError(err)
+	}
+	if !allowed {
+		return ErrIssuerNotAuthorized
+	}
+	return nil
+}
+
+// requireIssuerKeyType refuses key types that the issuer cannot sign. A
+// vault issuer role accepts only ECDSA keys (key_type=ec), so an RSA request
+// fails here instead of at every issuance.
+func requireIssuerKeyType(issuer issuerdomain.Issuer, keyType KeyType) error {
+	if issuer.Type != issuerdomain.TypeVault {
+		return nil
+	}
+	switch keyType {
+	case KeyTypeECDSAP256, KeyTypeECDSAP384:
+		return nil
+	default:
+		return ErrKeyTypeNotSupported
+	}
 }
 
 func (s *Service) requireDomainCoverage(ctx context.Context, applicationID string, domains []string) error {

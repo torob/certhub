@@ -603,6 +603,7 @@ func TestReadyClearsLatchedFailureConditions(t *testing.T) {
 		message       string
 	}{
 		{"domain not authorized", http.StatusForbidden, certerrors.CodeDomainNotAuthorized, ConditionAuthorizationFailed, "Authorized", "Certhub Application is authorized for this certificate"},
+		{"issuer not authorized", http.StatusForbidden, certerrors.CodeIssuerNotAuthorized, ConditionAuthorizationFailed, "Authorized", "Certhub Application is authorized for this certificate"},
 		{"source IP denied", http.StatusForbidden, certerrors.CodeApplicationSourceIPDenied, ConditionAuthorizationFailed, "Authorized", "Certhub Application is authorized for this certificate"},
 		{"application token required", http.StatusForbidden, certerrors.CodeApplicationTokenRequired, ConditionAuthorizationFailed, "Authorized", "Certhub Application is authorized for this certificate"},
 		{"invalid token", http.StatusUnauthorized, certerrors.CodeInvalidToken, ConditionAuthorizationFailed, "Authorized", "Certhub Application is authorized for this certificate"},

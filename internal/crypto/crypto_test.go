@@ -107,6 +107,20 @@ func TestRedactionCanaries(t *testing.T) {
 	}
 }
 
+func TestRedactionCanariesForVaultSecrets(t *testing.T) {
+	input := `X-Vault-Token: SECRETHEADER role_id=SECRETROLE secret_id: SECRETID {"role_id":"SECRETJSONROLE","secret_id":"SECRETJSONID"} {"auth":{"client_token":"SECRETCLIENT"}} token hvs.CAESISECRETSERVICETOKEN0123 hvb.AAAAAQSECRETBATCHTOKEN0123 hvr.SECRETRECOVERYTOKEN0123456`
+	output := RedactString(input)
+	for _, canary := range []string{"SECRETHEADER", "SECRETROLE", "SECRETID", "SECRETJSONROLE", "SECRETJSONID", "SECRETCLIENT", "SECRETSERVICETOKEN", "SECRETBATCHTOKEN", "SECRETRECOVERYTOKEN"} {
+		if strings.Contains(output, canary) {
+			t.Fatalf("redaction leaked %s in %q", canary, output)
+		}
+	}
+	// Short words that only start like a Vault token stay readable.
+	if got := RedactString("hvs.short"); got != "hvs.short" {
+		t.Fatalf("short value was redacted: %q", got)
+	}
+}
+
 func TestTOTPSecretHelpersUseDatabaseEnvelope(t *testing.T) {
 	keys := testKeySet(t)
 	aad := "v1:table=users:column=pending_totp_secret_encrypted:row_id=22222222-2222-2222-2222-222222222222"

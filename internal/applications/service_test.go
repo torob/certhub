@@ -327,6 +327,7 @@ func TestDeleteApplicationPreservesDedicatedConflictsWithoutAudit(t *testing.T) 
 }
 
 type serviceFakeStore struct {
+	issuerEntries   []ApplicationIssuer
 	application     Application
 	tokenIdentity   TokenIdentity
 	lookupHash      string
@@ -496,4 +497,33 @@ func serviceTestKeySet(t *testing.T) *security.KeySet {
 
 func serviceTokenConfig() config.ApplicationTokenConfig {
 	return config.ApplicationTokenConfig{DefaultTTLSeconds: 3600, MaxTTLSeconds: 86400}
+}
+
+func (f *serviceFakeStore) AddApplicationIssuer(_ context.Context, params AddApplicationIssuerParams) (ApplicationIssuer, error) {
+	for _, entry := range f.issuerEntries {
+		if entry.IssuerID == params.IssuerID {
+			return ApplicationIssuer{}, errors.New("ERROR: duplicate key value violates unique constraint (SQLSTATE 23505)")
+		}
+	}
+	entry := ApplicationIssuer{ApplicationID: params.ApplicationID, IssuerID: params.IssuerID, IssuerName: "issuer_" + params.IssuerID[:4], IssuerType: "acme", IssuerStatus: "active", CreatedByUserID: params.CreatedByUserID}
+	f.issuerEntries = append(f.issuerEntries, entry)
+	return entry, nil
+}
+
+func (f *serviceFakeStore) ListApplicationIssuers(context.Context, string, storage.ListOptions) ([]ApplicationIssuer, error) {
+	return append([]ApplicationIssuer(nil), f.issuerEntries...), nil
+}
+
+func (f *serviceFakeStore) CountApplicationIssuers(context.Context, string) (int64, error) {
+	return int64(len(f.issuerEntries)), nil
+}
+
+func (f *serviceFakeStore) DeleteApplicationIssuer(_ context.Context, _ string, issuerID string) (bool, error) {
+	for i, entry := range f.issuerEntries {
+		if entry.IssuerID == issuerID {
+			f.issuerEntries = append(f.issuerEntries[:i], f.issuerEntries[i+1:]...)
+			return true, nil
+		}
+	}
+	return false, nil
 }

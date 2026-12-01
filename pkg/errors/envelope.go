@@ -14,6 +14,7 @@ const (
 	CodeUserTokenRequired          = "user_token_required"
 	CodeApplicationSourceIPDenied  = "application_source_ip_denied"
 	CodeDomainNotAuthorized        = "domain_not_authorized"
+	CodeIssuerNotAuthorized        = "issuer_not_authorized"
 	CodeCertificateNotFound        = "certificate_not_found"
 	CodeCertificateNotReady        = "certificate_not_ready"
 	CodeCertificateExpired         = "certificate_expired"
