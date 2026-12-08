@@ -187,7 +187,7 @@ function ExpiryForecast(props: { summary: any; loading: boolean }) {
         <div className="chart" onMouseLeave={() => setHover(null)}>
           <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`Bar chart: ${total} certificates expire in the next 12 weeks`}>
             <rect className="band" x={padL} y={padT - 6} width={Math.min(W - padL, (30 / 7) * cw)} height={H - padT - padB + 6} />
-            <text className="band-label" x={padL + 4} y={padT - 12}>Usual renewal window (30 days)</text>
+            <text className="band-label" x={padL + 4} y={padT - 12}>Next 30 days</text>
             {ticks.map((tick) => (
               <g key={tick} className="axis">
                 <line className="grid-line" x1={padL} x2={W} y1={y(tick)} y2={y(tick)} />

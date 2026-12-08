@@ -2,6 +2,7 @@
 // expiry display.
 import { AlertCircle, CheckCircle2, ChevronRight, Copy, Info, Loader2, RefreshCw, Search, X } from "lucide-react";
 import { useState } from "react";
+import { certificateExpiryTone } from "../expiry-tone";
 import { copyText } from "../lib/data";
 import { absDate, absTime, daysLeft, label } from "../lib/format";
 import { useApp } from "./context";
@@ -263,13 +264,6 @@ export function FilterSelect(props: { label: string; value: string; options: str
 
 /* ---------- Expiry ---------- */
 
-export function expiryTone(days?: number) {
-  if (days === undefined) return "none";
-  if (days < 7) return "bad";
-  if (days < 30) return "warn";
-  return "ok";
-}
-
 function shortLeft(days: number) {
   if (days < 0) return `${Math.max(1, Math.round(-days))}d ago`;
   if (days < 1) return `${Math.max(1, Math.round(days * 24))}h`;
@@ -277,8 +271,9 @@ function shortLeft(days: number) {
 }
 
 // The expiry of a certificate: days left, the date, and a bar of the part
-// of the validity that is left.
-export function ExpiryCell(props: { notBefore?: string | null; notAfter?: string | null; status?: string; renewalNotBefore?: string | null }) {
+// of the validity that is left. The color follows the issuer renewal window
+// (see certificateExpiryTone).
+export function ExpiryCell(props: { notBefore?: string | null; notAfter?: string | null; status?: string; renewalNotBefore?: string | null; attentionReasons?: readonly string[] | null }) {
   const days = daysLeft(props.notAfter);
   if (days === undefined) {
     return <span className="muted">{props.status === "revoked" ? "Revoked" : "Not issued"}</span>;
@@ -287,7 +282,7 @@ export function ExpiryCell(props: { notBefore?: string | null; notAfter?: string
   const end = new Date(props.notAfter!).getTime();
   const total = Number.isNaN(start) ? 90 * 86_400_000 : end - start;
   const pct = total > 0 ? Math.max(0, Math.min(100, ((end - Date.now()) / total) * 100)) : 0;
-  const tone = expiryTone(days);
+  const tone = certificateExpiryTone({ notAfter: props.notAfter, renewalNotBefore: props.renewalNotBefore, attentionReasons: props.attentionReasons });
   return (
     <div className={`expiry ${tone}`} title={`Not after ${absTime(props.notAfter)}`}>
       <div className="expiry-top">

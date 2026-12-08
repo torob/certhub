@@ -197,7 +197,7 @@ Detail views edit mutable metadata inline. The Edit action appears in the detail
 
 The Overview page (`/`) is the home page. It uses these requests (`web/src/home-requests.ts`):
 
-- `GET /v1/certificates/summary`: the count tiles (certificates, expiring within 30 days, in progress, need attention) and the expiry forecast chart (`expiry_weeks`, 12 weeks).
+- `GET /v1/certificates/summary`: the count tiles (certificates, expiring within 30 days, in progress, need attention) and the expiry forecast chart (`expiry_weeks`, 12 weeks). The 30-day tile and the chart band labeled "Next 30 days" are a fixed forecast for all issuers; they do not follow the issuer renewal windows.
 - `GET /v1/certificates?needs_attention=true&sort=expires_asc&limit=6`: the "Needs attention" list. Each row shows the `attention_reasons` as text.
 - `GET /v1/applications?limit=100`: Application names, and whether the User can create a certificate.
 - `GET /readyz`: the service health checks.
@@ -267,7 +267,7 @@ Columns:
 - Status.
 - Application.
 - Issuer.
-- Expires: days left, the `latest_version.not_after` date, and a bar of the validity that is left. The second line shows the renewal state from `renewal_not_before`.
+- Expires: days left, the `latest_version.not_after` date, and a bar of the validity that is left. The second line shows the renewal state from `renewal_not_before`. The color follows the expiry color rule of the certificate detail page.
 - Updated: `updated_at`.
 
 Quick views, with counts from `GET /v1/certificates/summary`:
@@ -304,7 +304,12 @@ Certificate detail page:
 - CertificateVersion issuance events.
 - Audit events for this certificate.
 - Archive download button only when the User has `certificate_reader`, `manager`, or global `admin`. The button opens a confirmation dialog that says the archive has the private key and that the download is audited.
-- A validity card with the days left, the validity bar, and the start of the renewal window (`renewal_not_before`).
+- A validity card with the days left, the validity bar, and the start of the renewal window (`renewal_not_before`). The card color follows the expiry color rule:
+  - Red: the certificate is expired, or `attention_reasons` has `renewal_overdue` or `expired`.
+  - Amber: `renewal_not_before` has passed. The renewal worker starts renewal when the window opens, so amber means that the renewal is late.
+  - Green: `renewal_not_before` is in the future.
+  - When `renewal_not_before` is null (no active valid version): red below 7 days and amber below 30 days.
+  - The same rule colors the Expires column of the certificate lists.
 - A callout for each `attention_reasons` value that needs operator action (failed issuance, failed renewal, overdue renewal, disabled issuer, failed issuer revocation).
 - Metadata-only Users can inspect certificate metadata but cannot download archives in v1 because current archive endpoints include private-key material.
 

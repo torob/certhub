@@ -73,7 +73,7 @@ export function certificateColumns(options: {
       onSort: options.onSortExpiry,
       render: (cert) => (
         <>
-          <ExpiryCell notBefore={cert.latest_version?.not_before} notAfter={cert.latest_version?.not_after} status={cert.status} />
+          <ExpiryCell notBefore={cert.latest_version?.not_before} notAfter={cert.latest_version?.not_after} status={cert.status} renewalNotBefore={cert.renewal_not_before} attentionReasons={cert.attention_reasons} />
           {cert.renewal_not_before && cert.enabled ? (
             <div className="cell-secondary" title={absTime(cert.renewal_not_before)}>
               {new Date(cert.renewal_not_before).getTime() <= Date.now() ? "Renewal window is open" : `Renews ${relTime(cert.renewal_not_before)}`}

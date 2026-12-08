@@ -7,11 +7,12 @@ import { blockingError, downloadArchive, errorText, initialLoading, loadingAny, 
 import { absDate, absTime, appLabel, appTitle, certificateLabel, certificateTitle, daysLeft, jsonBlock, label, parseMetadata, relTime } from "../lib/format";
 import { useAllPages, useAsync, useDebounced, usePagedList } from "../lib/hooks";
 import { domainCoveredByScope, listError, validateField } from "../lib/validation";
+import { certificateExpiryTone } from "../expiry-tone";
 import { versionRevokeBody, versionRevokeStep, type VersionRevokeEvent } from "../version-revoke";
 import type { PageProps } from "../routes";
 import {
   Badge, Callout, Card, CopyText, DetailList, EmptyState, ErrorBox, FilterSelect, Link, Loading, PageHeader, RefreshButton, SearchBox, Segmented,
-  StatusBadge, Tabs, ValidityTrack, expiryTone
+  StatusBadge, Tabs, ValidityTrack
 } from "../ui/core";
 import { FormSection, ListInput, RadioCards, SearchSelectField } from "../ui/fields";
 import { Menu, Modal } from "../ui/overlay";
@@ -370,7 +371,7 @@ function ValidityCard(props: { cert: any }) {
   if (!latest?.not_after || days === undefined) {
     return <p className="muted">{props.cert.status === "revoked" ? "All versions are revoked." : "No valid version yet."}</p>;
   }
-  const tone = expiryTone(days);
+  const tone = certificateExpiryTone({ notAfter: latest.not_after, renewalNotBefore: props.cert.renewal_not_before, attentionReasons: props.cert.attention_reasons });
   return (
     <div className={`validity ${tone}`}>
       <div className="validity-days">
