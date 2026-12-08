@@ -25,6 +25,7 @@ var (
 type Store interface {
 	Create(context.Context, CreateIssuerParams) (Issuer, error)
 	Get(context.Context, string) (Issuer, error)
+	GetForUpdate(context.Context, string) (Issuer, error)
 	List(context.Context, ListIssuersParams) ([]Issuer, error)
 	Count(context.Context, ListIssuersParams) (int64, error)
 	Update(context.Context, string, UpdateIssuerParams) (Issuer, error)
@@ -232,9 +233,15 @@ func (s *Service) updateIssuer(ctx context.Context, actor Actor, id string, para
 		return Issuer{}, ErrForbidden
 	}
 	fieldsChanged := params.IsDefault.Set || params.Status.Set || params.RenewalWindowSeconds.Set ||
-		params.ContactEmail.Set || params.VaultAddress.Set || params.VaultAuthMount.Set
+		params.ContactEmail.Set || params.VaultAddress.Set || params.VaultAuthMount.Set || params.VaultRole.Set
 	var issuer Issuer
 	if fieldsChanged || vault.sealedCredentials == "" {
+		// Lock the row first, so that the old values in the audit event are
+		// the values that this update replaces.
+		before, err := s.repo.GetForUpdate(ctx, id)
+		if err != nil {
+			return Issuer{}, classifyReadError(err)
+		}
 		updated, err := s.repo.Update(ctx, id, params)
 		if err != nil {
 			return Issuer{}, classifyWriteError(err)
@@ -244,6 +251,7 @@ func (s *Service) updateIssuer(ctx context.Context, actor Actor, id string, para
 			"name":    issuer.Name,
 			"default": issuer.IsDefault,
 			"status":  string(issuer.Status),
+			"changes": issuerChanges(before, issuer),
 		}); err != nil {
 			return Issuer{}, err
 		}
@@ -263,6 +271,29 @@ func (s *Service) updateIssuer(ctx context.Context, actor Actor, id string, para
 		}
 	}
 	return issuer, nil
+}
+
+// issuerChanges returns the old and new value of each mutable issuer field
+// that an update changed, keyed like the issuer_created metadata. Unchanged
+// fields are not in the result. The AppRole credentials are never part of it:
+// issuer_credentials_replaced records their replacement.
+func issuerChanges(before, after Issuer) map[string]any {
+	changes := map[string]any{}
+	record := func(key string, oldValue, newValue any) {
+		if oldValue != newValue {
+			changes[key] = map[string]any{"old": oldValue, "new": newValue}
+		}
+	}
+	record("default", before.IsDefault, after.IsDefault)
+	record("status", string(before.Status), string(after.Status))
+	record("renewal_window_seconds", before.RenewalWindowSeconds, after.RenewalWindowSeconds)
+	record("contact_email", before.ContactEmail, after.ContactEmail)
+	if before.Vault != nil && after.Vault != nil {
+		record("vault_address", before.Vault.Address, after.Vault.Address)
+		record("vault_auth_mount", before.Vault.AuthMount, after.Vault.AuthMount)
+		record("vault_role", before.Vault.Role, after.Vault.Role)
+	}
+	return changes
 }
 
 // createVaultIssuer stores a vault issuer that prepareVaultCreate checked.

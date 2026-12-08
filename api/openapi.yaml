@@ -2703,10 +2703,12 @@ paths:
       operationId: updateIssuer
       summary: Update mutable issuer operational fields or disable an issuer.
       description: >-
-        For a vault issuer, vault.mount and vault.role are immutable, default must stay false, and
-        contact_email is not allowed. vault.auth.role_id and vault.auth.secret_id are replaced together and
-        write an issuer_credentials_replaced audit event. A change of vault.address, vault.auth.mount, or the
-        credentials is tested with an AppRole login first.
+        For a vault issuer, vault.mount is immutable, default must stay false, and contact_email is not
+        allowed. vault.role is mutable; Certhub does not test it with Vault, and the next issuance, renewal,
+        reissue, or key rotation signs with it. vault.auth.role_id and vault.auth.secret_id are replaced
+        together and write an issuer_credentials_replaced audit event. A change of vault.address,
+        vault.auth.mount, or the credentials is tested with an AppRole login first. The issuer_updated audit
+        event holds metadata.changes with the old and new value of each changed field.
       security:
         - UserBearerAuth: []
       requestBody:
@@ -2720,6 +2722,8 @@ paths:
                 $ref: '#/components/examples/IssuerPatchRequest'
               replaceVaultCredentials:
                 $ref: '#/components/examples/VaultIssuerPatchRequest'
+              changeVaultRole:
+                $ref: '#/components/examples/VaultIssuerRolePatchRequest'
       responses:
         '200':
           description: Updated issuer metadata.
@@ -5517,10 +5521,12 @@ components:
           type: object
           additionalProperties: false
           minProperties: 1
-          description: Mutable vault issuer fields. vault.mount and vault.role are immutable.
+          description: Mutable vault issuer fields. vault.mount is immutable.
           properties:
             address:
               $ref: '#/components/schemas/HTTPSURL'
+            role:
+              $ref: '#/components/schemas/VaultPathSegment'
             auth:
               type: object
               additionalProperties: false
@@ -6511,6 +6517,10 @@ components:
           auth:
             role_id: 8f2a1c3e-role-id-example
             secret_id: 9d3e1a7b-new-secret-id-example
+    VaultIssuerRolePatchRequest:
+      value:
+        vault:
+          role: leaf-trob-ir-v2
     DNSProviderListResponse:
       value:
         dns_providers:

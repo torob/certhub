@@ -148,7 +148,8 @@ type vaultUpdate struct {
 // prepareVaultUpdate checks an update of a vault issuer. When the address,
 // the auth mount, or the credentials change, it tests a login with the new
 // values (and the stored credentials when only the address or the auth mount
-// changes). It seals new credentials.
+// changes). It seals new credentials. A role change is checked only for its
+// format.
 func (s *Service) prepareVaultUpdate(ctx context.Context, actor Actor, id string, params *UpdateIssuerParams) (vaultUpdate, error) {
 	if err := s.ready(); err != nil {
 		return vaultUpdate{}, err
@@ -163,7 +164,7 @@ func (s *Service) prepareVaultUpdate(ctx context.Context, actor Actor, id string
 	newCreds := params.VaultCredentials
 	params.VaultCredentials = nil
 	if current.Type != TypeVault {
-		if params.VaultAddress.Set || params.VaultAuthMount.Set || newCreds != nil {
+		if params.VaultAddress.Set || params.VaultAuthMount.Set || params.VaultRole.Set || newCreds != nil {
 			return vaultUpdate{}, ErrInvalidRequest
 		}
 		return vaultUpdate{}, nil
@@ -175,6 +176,8 @@ func (s *Service) prepareVaultUpdate(ctx context.Context, actor Actor, id string
 	if err := validateUpdateIssuer(&check); err != nil {
 		return vaultUpdate{}, ErrInvalidRequest
 	}
+	// A role change alone makes no Vault call: Certhub cannot test a role
+	// without a real sign call. The next issuance uses the new role.
 	if !params.VaultAddress.Set && !params.VaultAuthMount.Set && newCreds == nil {
 		return vaultUpdate{}, nil
 	}

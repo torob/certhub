@@ -3019,9 +3019,11 @@ Summary: Update mutable issuer operational fields or disable an issuer.
 Description and notes:
 
 - Admin-only in v1.
-- Mutable fields are `default`, `status`, `renewal_window_seconds`, and `contact_email` for ACME issuers, and `status`, `renewal_window_seconds`, `vault.address`, `vault.auth.mount`, and `vault.auth.role_id` with `vault.auth.secret_id` for vault issuers.
-- Immutable fields are `name`, `type`, `directory_url`, `vault.mount`, and `vault.role`; changing them requires creating a new issuer.
+- Mutable fields are `default`, `status`, `renewal_window_seconds`, and `contact_email` for ACME issuers, and `status`, `renewal_window_seconds`, `vault.address`, `vault.role`, `vault.auth.mount`, and `vault.auth.role_id` with `vault.auth.secret_id` for vault issuers.
+- Immutable fields are `name`, `type`, `directory_url`, and `vault.mount`; changing them requires creating a new issuer. `vault.mount` stays immutable because revocation of existing CertificateVersions calls `POST /v1/<mount>/revoke` with the current mount.
 - Vault issuers refuse `default=true` and `contact_email`. `vault.auth.role_id` and `vault.auth.secret_id` must be replaced together; the replacement writes an `issuer_credentials_replaced` audit event without the credentials. A change of `vault.address`, `vault.auth.mount`, or the credentials is tested with an AppRole login before it is stored.
+- A change of `vault.role` is checked only for its format. Certhub does not test it with Vault, because only a real sign call can test a role. The AppRole policy must allow `<mount>/sign/<new role>`, and the Vault VM reverse proxy must allow that path. The next issuance, renewal, reissue, or key rotation of the issuer signs with the new role; a wrong role shows as a failed job. Existing CertificateVersions do not change, and their revocation does not use the role.
+- Each PATCH that changes issuer fields writes one `issuer_updated` audit event. Its metadata holds `name`, `default`, `status`, and `changes`. `changes` maps each changed field (`default`, `status`, `renewal_window_seconds`, `contact_email`, `vault_address`, `vault_auth_mount`, `vault_role`) to `{"old": <value>, "new": <value>}`. Unchanged fields are not in `changes`; a PATCH without a real change gives an empty object. The update locks the issuer row before it reads the old values. Credentials never appear in `changes`.
 - Setting `status=active` on an ACME issuer requires a usable active ACME account.
 - Setting `default=true` must preserve the constraint that at most one active issuer is default.
 - Disabling an issuer prevents new issuance and renewal selection for that issuer but does not delete historical Certificates, CertificateVersions, ACME accounts, or audit events.
@@ -3974,7 +3976,7 @@ Configured issuers: ACME CAs (`type=acme`) and HashiCorp Vault PKI roles (`type=
 | `directory_url` | string | Required for `acme`, null for `vault`, format `https_url` | ACME directory URL. |
 | `vault_address` | string | Required for `vault`, null for `acme`, format `https_url` | Vault API address (the Vault VM reverse proxy). |
 | `vault_mount` | string | Required for `vault`, null for `acme`, one Vault path segment, immutable | PKI mount that holds the role and its intermediate. |
-| `vault_role` | string | Required for `vault`, null for `acme`, one Vault path segment, immutable | PKI role; Certhub calls `sign/<role>`. |
+| `vault_role` | string | Required for `vault`, null for `acme`, one Vault path segment, mutable | PKI role; Certhub calls `sign/<role>`. A change applies to the next sign call. |
 | `vault_auth_mount` | string | Required for `vault`, null for `acme`, one Vault path segment | AppRole auth mount, default `approle`. |
 | `vault_auth_encrypted` | string | Required for `vault`, null for `acme`, encryption envelope | AppRole `role_id` and `secret_id`. Never selected by issuer reads. |
 | `vault_auth_updated_at` | timestamptz | Required for `vault`, null for `acme` | When the AppRole credentials were last set. |
@@ -3990,8 +3992,8 @@ Constraints:
 - At most one active issuer may have `default=true`; enforce with a partial unique constraint.
 - Requests that omit issuer require exactly one active default issuer. If no active default issuer exists or more than one active issuer is marked default, omitted-issuer requests fail with `issuer_not_configured`.
 - `renewal_window_seconds` must be lower than the shortest certificate lifetime this issuer is allowed to produce.
-- `default`, `status`, `renewal_window_seconds`, and `contact_email` are mutable through `PATCH /v1/issuers/{issuer_id}`.
-- `name`, `type`, `directory_url`, `vault_mount`, and `vault_role` are immutable after creation.
+- `default`, `status`, `renewal_window_seconds`, and `contact_email` are mutable through `PATCH /v1/issuers/{issuer_id}`; for `vault` issuers, also `vault_address`, `vault_role`, `vault_auth_mount`, and the AppRole credentials.
+- `name`, `type`, `directory_url`, and `vault_mount` are immutable after creation. The `certhub_reject_issuer_immutable_update` trigger enforces this (migration `00010` removed `vault_role` from it).
 - CHECK `issuers_type_fields`: each type has exactly its own fields, and a `vault` issuer is never the default.
 - The active-issuer ACME account trigger applies only to `type=acme`.
 

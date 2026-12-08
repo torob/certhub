@@ -179,13 +179,55 @@ func TestUpdateIssuerOnlyTouchesMutableColumns(t *testing.T) {
 		t.Fatal(err)
 	}
 	setClause := strings.Split(db.query, "where id")[0]
-	for _, forbidden := range []string{"name =", "type =", "directory_url ="} {
+	for _, forbidden := range []string{"name =", "type =", "directory_url =", "vault_mount ="} {
 		if strings.Contains(setClause, forbidden) {
 			t.Fatalf("immutable column appeared in update: %s", db.query)
 		}
 	}
 	if db.args[0] != true || db.args[1] != 1209600 || db.args[2] != "ops@example.com" {
 		t.Fatalf("args = %#v", db.args)
+	}
+}
+
+func TestUpdateIssuerChangesVaultRoleButNeverVaultMount(t *testing.T) {
+	now := time.Now()
+	db := &fakeDB{row: fakeRow{values: issuerRowValues(now, "ops@example.com", string(StatusDisabled))}}
+	repo := NewRepository(db)
+	if _, err := repo.Update(context.Background(), "12345678-1234-4234-9234-123456789abc", UpdateIssuerParams{
+		VaultRole: storage.SetString("leaf-trob-ir-v2"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	setClause := strings.Split(db.query, "where id")[0]
+	if !strings.Contains(setClause, "vault_role = $1") || strings.Contains(setClause, "vault_mount =") {
+		t.Fatalf("update query = %s", db.query)
+	}
+	if db.args[0] != "leaf-trob-ir-v2" {
+		t.Fatalf("args = %#v", db.args)
+	}
+	for name, role := range map[string]storage.OptionalString{
+		"path":  storage.SetString("leaf/other"),
+		"empty": storage.SetString(""),
+		"null":  {Set: true},
+	} {
+		if _, err := repo.Update(context.Background(), "12345678-1234-4234-9234-123456789abc", UpdateIssuerParams{VaultRole: role}); err == nil {
+			t.Fatalf("%s role was accepted", name)
+		}
+	}
+}
+
+func TestGetIssuerForUpdateLocksTheIssuerRow(t *testing.T) {
+	now := time.Now()
+	db := &fakeDB{row: fakeRow{values: issuerRowValues(now, "ops@example.com", string(StatusActive))}}
+	repo := NewRepository(db)
+	if _, err := repo.GetForUpdate(context.Background(), "12345678-1234-4234-9234-123456789abc"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(strings.TrimSpace(db.query), "for update of i") {
+		t.Fatalf("query = %s", db.query)
+	}
+	if _, err := repo.GetForUpdate(context.Background(), "not-a-uuid"); err == nil {
+		t.Fatal("invalid issuer ID was accepted")
 	}
 }
 

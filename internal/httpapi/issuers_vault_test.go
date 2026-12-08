@@ -43,6 +43,17 @@ func (s *httpIssuerStore) Get(context.Context, string) (issuerdomain.Issuer, err
 	return s.issuer, nil
 }
 
+// GetForUpdate returns a copy, like the real repository: Update changes
+// s.issuer.Vault in place.
+func (s *httpIssuerStore) GetForUpdate(context.Context, string) (issuerdomain.Issuer, error) {
+	out := s.issuer
+	if s.issuer.Vault != nil {
+		vault := *s.issuer.Vault
+		out.Vault = &vault
+	}
+	return out, nil
+}
+
 func (s *httpIssuerStore) List(context.Context, issuerdomain.ListIssuersParams) ([]issuerdomain.Issuer, error) {
 	return []issuerdomain.Issuer{s.issuer}, nil
 }
@@ -54,6 +65,9 @@ func (s *httpIssuerStore) Count(context.Context, issuerdomain.ListIssuersParams)
 func (s *httpIssuerStore) Update(_ context.Context, _ string, params issuerdomain.UpdateIssuerParams) (issuerdomain.Issuer, error) {
 	if params.VaultAddress.Set {
 		s.issuer.Vault.Address = *params.VaultAddress.Value
+	}
+	if params.VaultRole.Set {
+		s.issuer.Vault.Role = *params.VaultRole.Value
 	}
 	return s.issuer, nil
 }
@@ -212,7 +226,9 @@ func TestPatchVaultIssuerFields(t *testing.T) {
 	path := "/v1/issuers/" + store.issuer.ID
 	for name, body := range map[string]string{
 		"immutable mount":     `{"vault":{"mount":"other"}}`,
-		"immutable role":      `{"vault":{"role":"leaf-other"}}`,
+		"role with a slash":   `{"vault":{"role":"leaf/other"}}`,
+		"empty role":          `{"vault":{"role":""}}`,
+		"role not string":     `{"vault":{"role":1}}`,
 		"role id alone":       `{"vault":{"auth":{"role_id":"new"}}}`,
 		"secret id alone":     `{"vault":{"auth":{"secret_id":"new"}}}`,
 		"unknown auth field":  `{"vault":{"auth":{"token":"x"}}}`,
@@ -236,5 +252,13 @@ func TestPatchVaultIssuerFields(t *testing.T) {
 	rec = serveJSON(handler, token, http.MethodPatch, path, `{"vault":{"address":"https://vault-pki-2.torob.ir:8443"}}`)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "vault-pki-2.torob.ir") {
 		t.Fatalf("address: status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	logins := vault.logins
+	rec = serveJSON(handler, token, http.MethodPatch, path, `{"vault":{"role":"leaf-other"}}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"role":"leaf-other"`) {
+		t.Fatalf("role: status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	if vault.logins != logins {
+		t.Fatal("a role change alone must not call Vault")
 	}
 }

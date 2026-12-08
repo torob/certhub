@@ -25,6 +25,7 @@ const vault = {
   address: env("CERTHUB_UI_VAULT_ADDRESS"),
   mount: env("CERTHUB_UI_VAULT_MOUNT"),
   role: env("CERTHUB_UI_VAULT_ROLE"),
+  roleAlt: env("CERTHUB_UI_VAULT_ROLE_ALT"),
   roleID: env("CERTHUB_UI_VAULT_ROLE_ID"),
   replaceSecretID: env("CERTHUB_UI_VAULT_SECRET_ID_REPLACE"),
   createSecretID: env("CERTHUB_UI_VAULT_SECRET_ID_CREATE")
@@ -208,8 +209,10 @@ await step("replace credentials needs role ID and secret ID together", async () 
   await expect(field("Role ID")).toHaveAttribute("type", "password");
   await expect(field("Secret ID")).toHaveAttribute("type", "password");
   await expect(field("Role ID")).toHaveValue("");
-  // Mount and role are read-only. A vault issuer is never the default issuer.
+  // The mount is read-only; the role is editable. A vault issuer is never
+  // the default issuer.
   await expect(field("Vault mount")).toHaveCount(0);
+  await expect(field("Vault role")).toHaveValue(vault.role);
   await expect(field("Default issuer")).toHaveCount(0);
   await field("Secret ID").fill(vault.replaceSecretID);
   await page.getByRole("button", { name: "Save" }).click();
@@ -224,6 +227,27 @@ await step("replace credentials with a new secret ID", async () => {
   await toast("Issuer saved");
   await expect(page.getByRole("button", { name: "Edit" })).toBeVisible();
   await expect(detailValue("Credentials updated").locator("time")).not.toHaveAttribute("datetime", credentialsUpdatedBefore, { timeout: 15000 });
+  await dismissToasts();
+});
+
+await step("vault role change is checked and saved", async () => {
+  await page.getByRole("button", { name: "Edit" }).click();
+  await field("Vault role").fill("leaf/other");
+  await page.getByRole("button", { name: "Save" }).click();
+  await toast("vault_role must be one Vault path segment");
+  await dismissToasts();
+  await field("Vault role").fill(vault.roleAlt);
+  await page.getByRole("button", { name: "Save" }).click();
+  await toast("Issuer saved");
+  await expect(detailValue("Vault role")).toHaveText(vault.roleAlt);
+  await expect(detailValue("Vault mount")).toHaveText(vault.mount);
+  await dismissToasts();
+  // Change the role back to the first role.
+  await page.getByRole("button", { name: "Edit" }).click();
+  await field("Vault role").fill(vault.role);
+  await page.getByRole("button", { name: "Save" }).click();
+  await toast("Issuer saved");
+  await expect(detailValue("Vault role")).toHaveText(vault.role);
   await dismissToasts();
 });
 

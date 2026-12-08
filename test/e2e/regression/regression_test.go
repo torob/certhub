@@ -56,6 +56,9 @@ type scenario struct {
 	vaultIssuerID string
 	vaultPKI      vaultpkitest.Result
 	vaultSecrets  []string
+	// vaultRoleAlt is a second Vault role that the AppRole can sign with.
+	// The scenario changes the vault issuer role to it and back.
+	vaultRoleAlt string
 
 	// requiredAuditActions overrides the audit actions that
 	// auditAndSecrets requires.
@@ -97,7 +100,7 @@ func TestE2ERegression(t *testing.T) {
 		{"domain scope refusal", s.domainScope},
 		{"a failed DNS cleanup job is retried, then cleans the record", s.dnsCleanupRetry},
 		{"allowlist removal stops reads and lifecycle", s.allowlistRemoval},
-		{"vault issuer: create, allowlist, issue, verify, revoke, replace credentials", s.vaultIssuer},
+		{"vault issuer: create, allowlist, issue, verify, revoke, replace credentials, change role", s.vaultIssuer},
 		{"audit events name the application token, and the token filter finds them", s.tokenAudit},
 		{"web UI in a browser (CERTHUB_E2E_UI=1)", s.webUI},
 		{"audit events, upstream use, and no secret leaks", s.auditAndSecrets},
@@ -485,6 +488,32 @@ func (s *scenario) vaultIssuer() {
 	s.admin.must(http.MethodPost, "/v1/certificates/"+s.certVault+"/reissue", map[string]any{}, http.StatusAccepted)
 	s.waitVersion(s.certVault, 2, "valid")
 
+	// Change the Vault role. Certhub does not call Vault for the change; the
+	// next sign call uses the new role. The mount stays immutable.
+	s.vaultRoleAlt = layout.Role + "-v2"
+	if err := admin.AddRole(ctx, layout, s.vaultRoleAlt); err != nil {
+		s.t.Fatalf("add vault role: %v", err)
+	}
+	s.admin.expectError(http.MethodPatch, "/v1/issuers/"+s.vaultIssuerID, map[string]any{"vault": map[string]any{"role": "leaf/other"}}, http.StatusBadRequest, "invalid_request")
+	patched = s.admin.must(http.MethodPatch, "/v1/issuers/"+s.vaultIssuerID, map[string]any{"vault": map[string]any{"role": s.vaultRoleAlt}}, http.StatusOK)
+	if got := obj(obj(patched.JSON, "issuer"), "vault"); str(got, "role") != s.vaultRoleAlt || str(got, "mount") != layout.IntermediateMount {
+		s.t.Fatalf("role change response: %s", patched.Body)
+	}
+	if changes := s.vaultRoleChanges(); len(changes) != 1 || changes[0] != [2]string{layout.Role, s.vaultRoleAlt} {
+		s.t.Fatalf("issuer_updated vault_role changes = %v", changes)
+	}
+	// Version 2 is valid, so reissue is refused; a key rotation signs again.
+	s.admin.must(http.MethodPost, "/v1/certificates/"+s.certVault+"/rotate-key", map[string]any{}, http.StatusAccepted)
+	s.waitVersion(s.certVault, 3, "valid")
+	if seen, _ := s.h.vaultFront.snapshot(); seen["/v1/torob-intermediates/sign/"+s.vaultRoleAlt] == 0 {
+		s.t.Fatalf("Certhub did not sign with the new role (seen %v)", seen)
+	}
+	// Change the role back. The browser test expects the first role.
+	s.admin.must(http.MethodPatch, "/v1/issuers/"+s.vaultIssuerID, map[string]any{"vault": map[string]any{"role": layout.Role}}, http.StatusOK)
+	if changes := s.vaultRoleChanges(); len(changes) != 2 || changes[1] != [2]string{s.vaultRoleAlt, layout.Role} {
+		s.t.Fatalf("issuer_updated vault_role changes = %v", changes)
+	}
+
 	// Certhub used only the allowed Vault paths, through the front server.
 	seen, denied := s.h.vaultFront.snapshot()
 	if len(denied) != 0 {
@@ -495,6 +524,23 @@ func (s *scenario) vaultIssuer() {
 			s.t.Fatalf("Certhub never called %s (seen %v)", path, seen)
 		}
 	}
+}
+
+// vaultRoleChanges returns the vault_role changes (old, new) in the
+// issuer_updated audit events of the vault issuer, oldest first.
+func (s *scenario) vaultRoleChanges() [][2]string {
+	resp := s.admin.must(http.MethodGet, "/v1/audit-events?action=issuer_updated&target_type=issuer&target_id="+s.vaultIssuerID+"&limit=100", nil, http.StatusOK)
+	var out [][2]string
+	events := list(resp.JSON, "audit_events")
+	// The list is newest first.
+	for i := len(events) - 1; i >= 0; i-- {
+		change := obj(obj(obj(events[i], "metadata"), "changes"), "vault_role")
+		if change == nil {
+			continue
+		}
+		out = append(out, [2]string{str(change, "old"), str(change, "new")})
+	}
+	return out
 }
 
 // newVaultSecretID makes a new secret_id for the AppRole with the Vault root
@@ -547,6 +593,7 @@ func (s *scenario) webUI() {
 		"CERTHUB_UI_VAULT_ADDRESS=https://"+vaultHost,
 		"CERTHUB_UI_VAULT_MOUNT="+layout.IntermediateMount,
 		"CERTHUB_UI_VAULT_ROLE="+layout.Role,
+		"CERTHUB_UI_VAULT_ROLE_ALT="+s.vaultRoleAlt,
 		"CERTHUB_UI_VAULT_ROLE_ID="+s.vaultPKI.RoleID,
 		"CERTHUB_UI_VAULT_SECRET_ID_REPLACE="+replaceSecret,
 		"CERTHUB_UI_VAULT_SECRET_ID_CREATE="+createSecret,
@@ -562,6 +609,12 @@ func (s *scenario) webUI() {
 	replaced := s.admin.must(http.MethodGet, "/v1/audit-events?action=issuer_credentials_replaced", nil, http.StatusOK)
 	if n := len(list(replaced.JSON, "audit_events")); n != 2 {
 		s.t.Fatalf("issuer_credentials_replaced events = %d, want 2 (API and browser)", n)
+	}
+	// The browser changed the role to the second role and back.
+	roleChanges := s.vaultRoleChanges()
+	wantRoleChanges := [][2]string{{layout.Role, s.vaultRoleAlt}, {s.vaultRoleAlt, layout.Role}, {layout.Role, s.vaultRoleAlt}, {s.vaultRoleAlt, layout.Role}}
+	if fmt.Sprint(roleChanges) != fmt.Sprint(wantRoleChanges) {
+		s.t.Fatalf("vault_role changes = %v, want %v (API and browser)", roleChanges, wantRoleChanges)
 	}
 	issuers := s.admin.must(http.MethodGet, "/v1/issuers?limit=100", nil, http.StatusOK)
 	if !strings.Contains(string(issuers.Body), `"vault_ui_e2e"`) {

@@ -55,7 +55,7 @@ export function IssuersPage(props: PageProps) {
   );
 }
 
-const emptyIssuerEdit = { default: false, status: "active", renewal_window_seconds: "2592000", contact_email: "", vault_address: "", vault_auth_mount: "", vault_role_id: "", vault_secret_id: "" };
+const emptyIssuerEdit = { default: false, status: "active", renewal_window_seconds: "2592000", contact_email: "", vault_address: "", vault_role: "", vault_auth_mount: "", vault_role_id: "", vault_secret_id: "" };
 
 export function IssuerDetailPage(props: PageProps) {
   const id = props.route.id || "";
@@ -82,6 +82,7 @@ export function IssuerDetailPage(props: PageProps) {
       renewal_window_seconds: String(issuer.renewal_window_seconds || 2592000),
       contact_email: issuer.contact_email || "",
       vault_address: issuer.vault?.address || "",
+      vault_role: issuer.vault?.role || "",
       vault_auth_mount: issuer.vault?.auth?.mount || ""
     });
     setEditing(true);
@@ -96,11 +97,12 @@ export function IssuerDetailPage(props: PageProps) {
     let payload: Record<string, unknown>;
     if (isVault) {
       const replaceCredentials = Boolean(body.vault_role_id || body.vault_secret_id);
-      error = error || httpsURLError(body.vault_address, "vault_address") || vaultSegmentError(body.vault_auth_mount, "vault_auth_mount") ||
+      error = error || httpsURLError(body.vault_address, "vault_address") || vaultSegmentError(body.vault_role, "vault_role") || vaultSegmentError(body.vault_auth_mount, "vault_auth_mount") ||
         (replaceCredentials && !(body.vault_role_id && body.vault_secret_id) ? "Role ID and Secret ID must be replaced together" : "");
       const vault: Record<string, unknown> = {};
       const auth: Record<string, unknown> = {};
       if (body.vault_address !== issuer.vault?.address) vault.address = body.vault_address;
+      if (body.vault_role !== issuer.vault?.role) vault.role = body.vault_role;
       if (body.vault_auth_mount !== issuer.vault?.auth?.mount) auth.mount = body.vault_auth_mount;
       if (replaceCredentials) {
         auth.role_id = body.vault_role_id;
@@ -152,7 +154,7 @@ export function IssuerDetailPage(props: PageProps) {
             ...(isVault ? [
               ["Vault address", editing ? <TextField label="Vault address" type="url" mono value={body.vault_address} onChange={set("vault_address")} /> : <span className="mono">{issuer.vault?.address}</span>] as [string, unknown],
               ["Vault mount", <span className="mono">{issuer.vault?.mount}</span>] as [string, unknown],
-              ["Vault role", <span className="mono">{issuer.vault?.role}</span>] as [string, unknown],
+              ["Vault role", editing ? <TextField label="Vault role" mono value={body.vault_role} onChange={set("vault_role")} help="Certhub does not test the role. The AppRole policy must allow sign/<role>. The next issuance uses it." /> : <span className="mono">{issuer.vault?.role}</span>] as [string, unknown],
               ["Auth mount", editing ? <TextField label="Auth mount" mono value={body.vault_auth_mount} onChange={set("vault_auth_mount")} /> : <span className="mono">{issuer.vault?.auth?.mount}</span>] as [string, unknown],
               ["Credentials updated", issuer.vault?.auth?.updated_at ? <time dateTime={issuer.vault.auth.updated_at} title={issuer.vault.auth.updated_at}>{absTime(issuer.vault.auth.updated_at)} · {relTime(issuer.vault.auth.updated_at)}</time> : null] as [string, unknown],
               editing ? ["Replace credentials", (

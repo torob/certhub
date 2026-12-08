@@ -117,6 +117,9 @@ type UpdateIssuerParams struct {
 	ContactEmail         storage.OptionalString
 	VaultAddress         storage.OptionalString
 	VaultAuthMount       storage.OptionalString
+	// VaultRole changes the Vault PKI role of a vault issuer. The Vault mount
+	// is immutable.
+	VaultRole storage.OptionalString
 	// VaultCredentials replaces the role_id and secret_id together. Only
 	// Service.UpdateIssuer reads it; the repository ignores it.
 	VaultCredentials *vaultpki.Credentials
@@ -189,6 +192,16 @@ func (r Repository) Get(ctx context.Context, id string) (Issuer, error) {
 		return Issuer{}, err
 	}
 	return r.getWhere(ctx, "i.id = $1", id)
+}
+
+// GetForUpdate reads an issuer and locks its row until the transaction ends.
+// An update reads the old values with it, so that the audit event shows the
+// correct old values when two updates run at the same time.
+func (r Repository) GetForUpdate(ctx context.Context, id string) (Issuer, error) {
+	if err := storage.ValidateUUID(id, "issuer_id"); err != nil {
+		return Issuer{}, err
+	}
+	return r.getWhere(ctx, "i.id = $1 for update of i", id)
 }
 
 func (r Repository) GetByName(ctx context.Context, name string) (Issuer, error) {
@@ -268,6 +281,9 @@ func (r Repository) Update(ctx context.Context, id string, params UpdateIssuerPa
 	}
 	if params.VaultAuthMount.Set {
 		add("vault_auth_mount", *params.VaultAuthMount.Value)
+	}
+	if params.VaultRole.Set {
+		add("vault_role", *params.VaultRole.Value)
 	}
 	if len(sets) == 0 {
 		return r.Get(ctx, id)
@@ -753,6 +769,11 @@ func validateUpdateIssuer(params *UpdateIssuerParams) error {
 	if params.VaultAuthMount.Set {
 		if params.VaultAuthMount.Value == nil || !vaultpki.ValidPathSegment(*params.VaultAuthMount.Value) {
 			return errors.New("vault.auth.mount is invalid")
+		}
+	}
+	if params.VaultRole.Set {
+		if params.VaultRole.Value == nil || !vaultpki.ValidPathSegment(*params.VaultRole.Value) {
+			return errors.New("vault.role is invalid")
 		}
 	}
 	return nil

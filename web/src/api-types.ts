@@ -1158,7 +1158,7 @@ export interface paths {
         head?: never;
         /**
          * Update mutable issuer operational fields or disable an issuer.
-         * @description For a vault issuer, vault.mount and vault.role are immutable, default must stay false, and contact_email is not allowed. vault.auth.role_id and vault.auth.secret_id are replaced together and write an issuer_credentials_replaced audit event. A change of vault.address, vault.auth.mount, or the credentials is tested with an AppRole login first.
+         * @description For a vault issuer, vault.mount is immutable, default must stay false, and contact_email is not allowed. vault.role is mutable; Certhub does not test it with Vault, and the next issuance, renewal, reissue, or key rotation signs with it. vault.auth.role_id and vault.auth.secret_id are replaced together and write an issuer_credentials_replaced audit event. A change of vault.address, vault.auth.mount, or the credentials is tested with an AppRole login first. The issuer_updated audit event holds metadata.changes with the old and new value of each changed field.
          */
         patch: operations["updateIssuer"];
         trace?: never;
@@ -2163,9 +2163,10 @@ export interface components {
             status?: components["schemas"]["OperationalStatus"];
             renewal_window_seconds?: number;
             contact_email?: components["schemas"]["Email"];
-            /** @description Mutable vault issuer fields. vault.mount and vault.role are immutable. */
+            /** @description Mutable vault issuer fields. vault.mount is immutable. */
             vault?: {
                 address?: components["schemas"]["HTTPSURL"];
+                role?: components["schemas"]["VaultPathSegment"];
                 /** @description role_id and secret_id must be sent together. */
                 auth?: {
                     mount?: components["schemas"]["VaultPathSegment"];

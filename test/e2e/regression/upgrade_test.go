@@ -32,7 +32,12 @@ const (
 	secondIssuerName   = "letsencrypt_secondary"
 
 	releaseSchemaVersion = 6
-	currentSchemaVersion = 9
+	currentSchemaVersion = 10
+	// vaultIssuerSchemaVersion is the last migration of the group that added
+	// vault issuers (00007 to 00009). Its down migration refuses while a
+	// vault issuer exists. Later down migrations have no such guard, because
+	// the servers of schema 9 support vault issuers.
+	vaultIssuerSchemaVersion = 9
 )
 
 // upgradeApp is one application of the upgrade scenario.
@@ -566,8 +571,10 @@ func (u *upgradeRun) rollbackGuard() {
 	if err == nil {
 		u.t.Fatal("down migrations ran while a vault issuer exists")
 	}
-	// The refusal must not leave the database half rolled back.
-	u.requireSchemaVersion(currentSchemaVersion)
+	// The down migrations after 00009 run, and the 00009 guard refuses
+	// before any change. The refusal must not leave the database half rolled
+	// back: schema 9 is the complete schema of the vault issuer releases.
+	u.requireSchemaVersion(vaultIssuerSchemaVersion)
 }
 
 func (u *upgradeRun) rollbackToRelease() {

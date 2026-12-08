@@ -125,21 +125,43 @@ func TestVaultIssuersAndIssuerAllowlistWithPostgres(t *testing.T) {
 		}
 	})
 
-	t.Run("vault mount and role are immutable", func(t *testing.T) {
-		for _, column := range []string{"vault_mount", "vault_role"} {
-			err := inTx(t, func(tx storage.Tx) error {
-				issuer, err := createVault(tx, "pg_vault_immutable", issuers.StatusDisabled)
-				if err != nil {
-					t.Fatal(err)
-				}
-				_, err = tx.Exec(ctx, `update issuers set `+column+` = 'other' where id = $1`, issuer.ID)
-				return err
-			})
-			// The trigger raises an exception (SQLSTATE P0001); the storage layer
-			// does not pass the message text on.
-			if err == nil || !strings.Contains(err.Error(), "P0001") {
-				t.Fatalf("%s update: err = %v", column, err)
+	t.Run("vault mount is immutable", func(t *testing.T) {
+		err := inTx(t, func(tx storage.Tx) error {
+			issuer, err := createVault(tx, "pg_vault_immutable", issuers.StatusDisabled)
+			if err != nil {
+				t.Fatal(err)
 			}
+			_, err = tx.Exec(ctx, `update issuers set vault_mount = 'other' where id = $1`, issuer.ID)
+			return err
+		})
+		// The trigger raises an exception (SQLSTATE P0001); the storage layer
+		// does not pass the message text on.
+		if err == nil || !strings.Contains(err.Error(), "P0001") {
+			t.Fatalf("vault_mount update: err = %v", err)
+		}
+	})
+
+	t.Run("vault role is mutable", func(t *testing.T) {
+		if err := inTx(t, func(tx storage.Tx) error {
+			issuer, err := createVault(tx, "pg_vault_role_change", issuers.StatusDisabled)
+			if err != nil {
+				return err
+			}
+			repo := issuers.NewRepository(tx)
+			locked, err := repo.GetForUpdate(ctx, issuer.ID)
+			if err != nil {
+				return err
+			}
+			updated, err := repo.Update(ctx, issuer.ID, issuers.UpdateIssuerParams{VaultRole: storage.SetString(locked.Vault.Role + "-v2")})
+			if err != nil {
+				return err
+			}
+			if updated.Vault.Role != locked.Vault.Role+"-v2" || updated.Vault.Mount != locked.Vault.Mount {
+				t.Fatalf("updated vault = %#v, before %#v", updated.Vault, locked.Vault)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
 		}
 	})
 

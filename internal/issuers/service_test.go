@@ -127,6 +127,7 @@ type issuerServiceStore struct {
 	account      CreateACMEAccountParams
 	vaultAuth    string
 	replacedAuth []string
+	lockCalls    int
 }
 
 func (s *issuerServiceStore) Create(_ context.Context, params CreateIssuerParams) (Issuer, error) {
@@ -172,6 +173,18 @@ func (s *issuerServiceStore) ReplaceVaultAuth(_ context.Context, _ string, encry
 
 func (s *issuerServiceStore) Get(context.Context, string) (Issuer, error) { return s.issuer, nil }
 
+// GetForUpdate returns a copy, like the real repository: Update changes
+// s.issuer.Vault in place.
+func (s *issuerServiceStore) GetForUpdate(context.Context, string) (Issuer, error) {
+	s.lockCalls++
+	out := s.issuer
+	if s.issuer.Vault != nil {
+		vault := *s.issuer.Vault
+		out.Vault = &vault
+	}
+	return out, nil
+}
+
 func (s *issuerServiceStore) List(context.Context, ListIssuersParams) ([]Issuer, error) {
 	return []Issuer{s.issuer}, nil
 }
@@ -185,6 +198,15 @@ func (s *issuerServiceStore) Update(_ context.Context, _ string, params UpdateIs
 	}
 	if params.VaultAuthMount.Set {
 		s.issuer.Vault.AuthMount = *params.VaultAuthMount.Value
+	}
+	if params.VaultRole.Set {
+		s.issuer.Vault.Role = *params.VaultRole.Value
+	}
+	if params.RenewalWindowSeconds.Set {
+		s.issuer.RenewalWindowSeconds = params.RenewalWindowSeconds.Value
+	}
+	if params.ContactEmail.Set {
+		s.issuer.ContactEmail = *params.ContactEmail.Value
 	}
 	if params.IsDefault.Set {
 		s.issuer.IsDefault = params.IsDefault.Value
@@ -438,6 +460,9 @@ func TestUpdateVaultIssuerRefusesDefaultAndContactEmail(t *testing.T) {
 		"contact email": {ContactEmail: storage.SetString("ops@example.com")},
 		"bad address":   {VaultAddress: storage.SetString("http://vault.example.com")},
 		"bad secret":    {VaultCredentials: &vaultpki.Credentials{RoleID: "r", SecretID: ""}},
+		"bad role":      {VaultRole: storage.SetString("leaf/other")},
+		"empty role":    {VaultRole: storage.SetString("")},
+		"null role":     {VaultRole: storage.OptionalString{Set: true}},
 	} {
 		if _, err := service.UpdateIssuer(context.Background(), adminActor(), issuer.ID, params, AuditContext{}); err != ErrInvalidRequest {
 			t.Fatalf("%s: err = %v", name, err)
@@ -456,9 +481,144 @@ func TestUpdateACMEIssuerRefusesVaultFields(t *testing.T) {
 		{VaultAddress: storage.SetString("https://vault.example.com")},
 		{VaultAuthMount: storage.SetString("approle")},
 		{VaultCredentials: &vaultpki.Credentials{RoleID: "r", SecretID: "s"}},
+		{VaultRole: storage.SetString("leaf-other")},
 	} {
 		if _, err := service.UpdateIssuer(context.Background(), adminActor(), store.issuer.ID, params, AuditContext{}); err != ErrInvalidRequest {
 			t.Fatalf("err = %v", err)
 		}
+	}
+}
+
+// issuerUpdatedChanges returns the changes object of the only
+// issuer_updated event.
+func issuerUpdatedChanges(t *testing.T, events []audit.AppendEventParams) map[string]any {
+	t.Helper()
+	var found []audit.AppendEventParams
+	for _, event := range events {
+		if event.Action == "issuer_updated" {
+			found = append(found, event)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("issuer_updated events = %d, want 1 (%#v)", len(found), events)
+	}
+	var metadata map[string]any
+	if err := json.Unmarshal(found[0].Metadata, &metadata); err != nil {
+		t.Fatal(err)
+	}
+	changes, ok := metadata["changes"].(map[string]any)
+	if !ok {
+		t.Fatalf("metadata has no changes object: %s", found[0].Metadata)
+	}
+	return changes
+}
+
+func TestUpdateVaultIssuerRoleMakesNoVaultCallAndAuditsOldAndNewRole(t *testing.T) {
+	vault := &fakeVaultAuthenticator{}
+	service, store, auditRepo, _ := newVaultIssuerService(t, vault)
+	issuer, err := service.CreateIssuer(context.Background(), adminActor(), vaultCreateParams(), AuditContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditRepo.events = nil
+	logins := len(vault.logins)
+	updated, err := service.UpdateIssuer(context.Background(), adminActor(), issuer.ID, UpdateIssuerParams{VaultRole: storage.SetString("leaf-trob-ir-v2")}, AuditContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Vault.Role != "leaf-trob-ir-v2" || updated.Vault.Mount != "torob-intermediates" {
+		t.Fatalf("vault = %#v", updated.Vault)
+	}
+	if len(vault.logins) != logins {
+		t.Fatal("a role change alone must not call Vault")
+	}
+	if store.lockCalls != 1 || store.updateCalls != 1 {
+		t.Fatalf("lock calls = %d update calls = %d", store.lockCalls, store.updateCalls)
+	}
+	changes := issuerUpdatedChanges(t, auditRepo.events)
+	want := map[string]any{"vault_role": map[string]any{"old": "leaf-trob-ir", "new": "leaf-trob-ir-v2"}}
+	gotJSON, _ := json.Marshal(changes)
+	wantJSON, _ := json.Marshal(want)
+	if string(gotJSON) != string(wantJSON) {
+		t.Fatalf("changes = %s, want %s", gotJSON, wantJSON)
+	}
+}
+
+func TestUpdateVaultIssuerAuditsAddressAndAuthMountChanges(t *testing.T) {
+	vault := &fakeVaultAuthenticator{}
+	service, _, auditRepo, _ := newVaultIssuerService(t, vault)
+	issuer, err := service.CreateIssuer(context.Background(), adminActor(), vaultCreateParams(), AuditContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditRepo.events = nil
+	newCreds := vaultpki.Credentials{RoleID: "new-role-id", SecretID: "new-secret-id-CANARY"}
+	if _, err := service.UpdateIssuer(context.Background(), adminActor(), issuer.ID, UpdateIssuerParams{
+		VaultAddress:     storage.SetString("https://vault-pki-2.torob.ir:8443"),
+		VaultAuthMount:   storage.SetString("approle2"),
+		VaultCredentials: &newCreds,
+	}, AuditContext{}); err != nil {
+		t.Fatal(err)
+	}
+	changes := issuerUpdatedChanges(t, auditRepo.events)
+	want := map[string]any{
+		"vault_address":    map[string]any{"old": "https://vault-pki.torob.ir:8443", "new": "https://vault-pki-2.torob.ir:8443"},
+		"vault_auth_mount": map[string]any{"old": "approle", "new": "approle2"},
+	}
+	gotJSON, _ := json.Marshal(changes)
+	wantJSON, _ := json.Marshal(want)
+	if string(gotJSON) != string(wantJSON) {
+		t.Fatalf("changes = %s, want %s", gotJSON, wantJSON)
+	}
+	// The credentials have their own event and never appear in the changes.
+	eventsJSON, _ := json.Marshal(auditRepo.events)
+	if strings.Contains(string(eventsJSON), "CANARY") || strings.Contains(string(eventsJSON), "new-role-id") {
+		t.Fatalf("audit leaks credentials: %s", eventsJSON)
+	}
+	if len(auditRepo.events) != 2 || auditRepo.events[1].Action != "issuer_credentials_replaced" {
+		t.Fatalf("audit events = %#v", auditRepo.events)
+	}
+}
+
+func TestUpdateACMEIssuerAuditsChangedFields(t *testing.T) {
+	service, store, auditRepo, _ := newVaultIssuerService(t, &fakeVaultAuthenticator{})
+	store.issuer = Issuer{
+		ID: "22345678-1234-4234-9234-123456789abc", Name: "letsencrypt_production", Type: TypeACME,
+		Status: StatusActive, RenewalWindowSeconds: 2592000, ContactEmail: "admin@example.com",
+	}
+	if _, err := service.UpdateIssuer(context.Background(), adminActor(), store.issuer.ID, UpdateIssuerParams{
+		Status:               storage.SetString(string(StatusDisabled)),
+		RenewalWindowSeconds: storage.SetInt(1296000),
+		ContactEmail:         storage.SetString("admin@example.com"),
+	}, AuditContext{}); err != nil {
+		t.Fatal(err)
+	}
+	changes := issuerUpdatedChanges(t, auditRepo.events)
+	want := map[string]any{
+		"renewal_window_seconds": map[string]any{"old": 2592000, "new": 1296000},
+		"status":                 map[string]any{"old": "active", "new": "disabled"},
+	}
+	gotJSON, _ := json.Marshal(changes)
+	wantJSON, _ := json.Marshal(want)
+	if string(gotJSON) != string(wantJSON) {
+		t.Fatalf("changes = %s, want %s", gotJSON, wantJSON)
+	}
+}
+
+func TestUpdateIssuerWithoutRealChangeAuditsEmptyChanges(t *testing.T) {
+	service, store, auditRepo, _ := newVaultIssuerService(t, &fakeVaultAuthenticator{})
+	issuer, err := service.CreateIssuer(context.Background(), adminActor(), vaultCreateParams(), AuditContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditRepo.events = nil
+	if _, err := service.UpdateIssuer(context.Background(), adminActor(), issuer.ID, UpdateIssuerParams{
+		Status:    storage.SetString(string(store.issuer.Status)),
+		VaultRole: storage.SetString(store.issuer.Vault.Role),
+	}, AuditContext{}); err != nil {
+		t.Fatal(err)
+	}
+	if changes := issuerUpdatedChanges(t, auditRepo.events); len(changes) != 0 {
+		t.Fatalf("changes = %#v, want none", changes)
 	}
 }

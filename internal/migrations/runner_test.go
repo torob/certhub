@@ -20,12 +20,12 @@ import (
 	migrationfs "github.com/torob/certhub/migrations/postgres"
 )
 
-func TestLatestVersionFindsApplicationIssuerAllowlistMigration(t *testing.T) {
+func TestLatestVersionFindsIssuerVaultRoleMutableMigration(t *testing.T) {
 	latest, err := NewRunner(DefaultDir).LatestVersion()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if latest != 9 {
+	if latest != 10 {
 		t.Fatalf("latest version = %d", latest)
 	}
 }
@@ -35,7 +35,7 @@ func TestEmbeddedPostgresMigrationsAreOrdered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"00001_initial_schema.sql", "00002_certificate_enabled.sql", "00003_certificate_hard_delete.sql", "00004_audit_independence_and_hard_delete.sql", "00005_application_hard_delete.sql", "00006_certificate_sans_byte_order.sql", "00007_vault_issuers.sql", "00008_issuer_revocation_names.sql", "00009_application_issuer_allowlist.sql"}
+	want := []string{"00001_initial_schema.sql", "00002_certificate_enabled.sql", "00003_certificate_hard_delete.sql", "00004_audit_independence_and_hard_delete.sql", "00005_application_hard_delete.sql", "00006_certificate_sans_byte_order.sql", "00007_vault_issuers.sql", "00008_issuer_revocation_names.sql", "00009_application_issuer_allowlist.sql", "00010_issuer_vault_role_mutable.sql"}
 	if len(matches) != len(want) {
 		t.Fatalf("embedded migrations = %#v", matches)
 	}
@@ -230,7 +230,7 @@ func TestPostgresMigrationsApplyIdempotently(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if before.CurrentVersion != 1 || before.LatestVersion != 9 || before.Pending != 8 || before.Compatible {
+	if before.CurrentVersion != 1 || before.LatestVersion != 10 || before.Pending != 9 || before.Compatible {
 		t.Fatalf("version 1 status = %#v", before)
 	}
 	var enabledColumns int
@@ -294,7 +294,7 @@ insert into audit_events (
 	if first.LatestVersion != second.CurrentVersion || second.Pending != 0 || !second.Compatible {
 		t.Fatalf("first=%#v second=%#v", first, second)
 	}
-	if first.CurrentVersion != 9 || first.Pending != 0 || !first.Compatible {
+	if first.CurrentVersion != 10 || first.Pending != 0 || !first.Compatible {
 		t.Fatalf("upgraded status = %#v", first)
 	}
 	var nullable, columnDefault string
@@ -621,6 +621,85 @@ where conrelid = 'public.certificates'::regclass
 }
 
 // loadCertificateSnapshot returns every certificate row as text, ordered by id.
+const vaultRoleMutableMigrationVersion int64 = 10
+
+// TestPostgresIssuerVaultRoleMutableMigration checks that 00010 lets an
+// update change vault_role but not vault_mount, and that its down migration
+// makes vault_role immutable again.
+func TestPostgresIssuerVaultRoleMutableMigration(t *testing.T) {
+	databaseURL := os.Getenv("CERTHUB_TEST_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("CERTHUB_TEST_DATABASE_URL is not set; skipping PostgreSQL vault role migration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	db := openMigrationTestDatabase(t, databaseURL)
+	migrateTo := func(version int64) error {
+		return withGoose(migrationfs.FS, func() error {
+			current, err := goose.GetDBVersionContext(ctx, db)
+			if err != nil {
+				return err
+			}
+			if version < current {
+				return goose.DownToContext(ctx, db, ".", version)
+			}
+			return goose.UpToContext(ctx, db, ".", version)
+		})
+	}
+	const issuerID = "20000000-0000-4000-8000-000000000010"
+	updateColumn := func(column, value string) error {
+		_, err := db.ExecContext(ctx, `update issuers set `+column+` = $1 where id = $2`, value, issuerID)
+		return err
+	}
+
+	if err := migrateTo(vaultRoleMutableMigrationVersion - 1); err != nil {
+		t.Fatalf("apply migrations before 00010: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+insert into issuers (id, name, type, status, renewal_window_seconds, vault_address, vault_mount, vault_role, vault_auth_mount, vault_auth_encrypted, vault_auth_updated_at)
+values ($1, 'role_migration_vault', 'vault', 'disabled', 1296000, 'https://vault.example.com', 'torob-intermediates', 'leaf-a', 'approle', '{"v":1}', now())`, issuerID); err != nil {
+		t.Fatalf("seed vault issuer: %v", err)
+	}
+	if err := updateColumn("vault_role", "leaf-b"); err == nil || !strings.Contains(err.Error(), "issuer identity fields are immutable") {
+		t.Fatalf("role update before 00010 err = %v", err)
+	}
+
+	if err := migrateTo(vaultRoleMutableMigrationVersion); err != nil {
+		t.Fatalf("apply 00010: %v", err)
+	}
+	if err := updateColumn("vault_role", "leaf-b"); err != nil {
+		t.Fatalf("role update after 00010: %v", err)
+	}
+	for _, column := range []string{"vault_mount", "name", "type", "directory_url"} {
+		if err := updateColumn(column, "other"); err == nil {
+			t.Fatalf("%s update after 00010 was accepted", column)
+		}
+	}
+	var role string
+	if err := db.QueryRowContext(ctx, `select vault_role from issuers where id = $1`, issuerID).Scan(&role); err != nil {
+		t.Fatal(err)
+	}
+	if role != "leaf-b" {
+		t.Fatalf("vault_role = %q", role)
+	}
+
+	if err := migrateTo(vaultRoleMutableMigrationVersion - 1); err != nil {
+		t.Fatalf("roll back 00010: %v", err)
+	}
+	if err := updateColumn("vault_role", "leaf-c"); err == nil || !strings.Contains(err.Error(), "issuer identity fields are immutable") {
+		t.Fatalf("role update after rollback err = %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `select vault_role from issuers where id = $1`, issuerID).Scan(&role); err != nil {
+		t.Fatal(err)
+	}
+	if role != "leaf-b" {
+		t.Fatalf("rollback changed vault_role to %q", role)
+	}
+	if err := migrateTo(vaultRoleMutableMigrationVersion); err != nil {
+		t.Fatalf("apply 00010 again: %v", err)
+	}
+}
+
 func loadCertificateSnapshot(ctx context.Context, t *testing.T, db *sql.DB) []string {
 	t.Helper()
 	rows, err := db.QueryContext(ctx, `

@@ -125,28 +125,10 @@ func (a Admin) Setup(ctx context.Context, l Layout) (Result, error) {
 	}, nil); err != nil {
 		return out, err
 	}
-	if err := a.call(ctx, http.MethodPost, l.IntermediateMount+"/roles/"+l.Role, map[string]any{
-		"issuer_ref":                  l.IntermediateName,
-		"allowed_domains":             l.Names,
-		"allow_bare_domains":          true,
-		"allow_subdomains":            false,
-		"allow_glob_domains":          false,
-		"allow_wildcard_certificates": true,
-		"allow_ip_sans":               false,
-		"allow_localhost":             false,
-		"key_type":                    "ec",
-		"key_bits":                    256,
-		"key_usage":                   []string{"DigitalSignature"},
-		"ext_key_usage":               []string{},
-		"server_flag":                 true,
-		"client_flag":                 false,
-		"ttl":                         "720h",
-		"max_ttl":                     "720h",
-	}, nil); err != nil {
+	if err := a.createRole(ctx, l, l.Role); err != nil {
 		return out, err
 	}
-	policy := fmt.Sprintf("path %q {\n  capabilities = [\"update\"]\n}\npath %q {\n  capabilities = [\"update\"]\n}\n", l.IntermediateMount+"/sign/"+l.Role, l.IntermediateMount+"/revoke")
-	if err := a.call(ctx, http.MethodPut, "sys/policies/acl/"+l.AppRole, map[string]any{"policy": policy}, nil); err != nil {
+	if err := a.writePolicy(ctx, l, l.Role); err != nil {
 		return out, err
 	}
 	if err := a.call(ctx, http.MethodPost, "sys/auth/approle", map[string]any{"type": "approle"}, nil); err != nil && !strings.Contains(err.Error(), "path is already in use") {
@@ -176,6 +158,48 @@ func (a Admin) Setup(ctx context.Context, l Layout) (Result, error) {
 	out.RoleID = roleID.Data.RoleID
 	out.SecretID = secretID.Data.SecretID
 	return out, nil
+}
+
+// AddRole creates one more leaf role in the intermediate mount, with the same
+// settings as the role of Setup, and lets the AppRole sign with both roles.
+// A test uses it to change the role of a Certhub vault issuer.
+func (a Admin) AddRole(ctx context.Context, l Layout, role string) error {
+	if err := a.createRole(ctx, l, role); err != nil {
+		return err
+	}
+	return a.writePolicy(ctx, l, l.Role, role)
+}
+
+// createRole creates a leaf role of the layout intermediate.
+func (a Admin) createRole(ctx context.Context, l Layout, role string) error {
+	return a.call(ctx, http.MethodPost, l.IntermediateMount+"/roles/"+role, map[string]any{
+		"issuer_ref":                  l.IntermediateName,
+		"allowed_domains":             l.Names,
+		"allow_bare_domains":          true,
+		"allow_subdomains":            false,
+		"allow_glob_domains":          false,
+		"allow_wildcard_certificates": true,
+		"allow_ip_sans":               false,
+		"allow_localhost":             false,
+		"key_type":                    "ec",
+		"key_bits":                    256,
+		"key_usage":                   []string{"DigitalSignature"},
+		"ext_key_usage":               []string{},
+		"server_flag":                 true,
+		"client_flag":                 false,
+		"ttl":                         "720h",
+		"max_ttl":                     "720h",
+	}, nil)
+}
+
+// writePolicy sets the AppRole policy: sign with each role, and revoke.
+func (a Admin) writePolicy(ctx context.Context, l Layout, roles ...string) error {
+	var policy strings.Builder
+	for _, role := range roles {
+		fmt.Fprintf(&policy, "path %q {\n  capabilities = [\"update\"]\n}\n", l.IntermediateMount+"/sign/"+role)
+	}
+	fmt.Fprintf(&policy, "path %q {\n  capabilities = [\"update\"]\n}\n", l.IntermediateMount+"/revoke")
+	return a.call(ctx, http.MethodPut, "sys/policies/acl/"+l.AppRole, map[string]any{"policy": policy.String()}, nil)
 }
 
 // RevocationTime returns the Vault revocation time of a leaf (0 when it is

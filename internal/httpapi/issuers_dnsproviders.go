@@ -551,9 +551,9 @@ func decodeIssuerPatch(r *http.Request) (issuerdomain.UpdateIssuerParams, error)
 	return out, nil
 }
 
-// decodeIssuerVaultPatch reads the mutable vault fields: address, auth.mount,
-// and auth.role_id with auth.secret_id (together). vault.mount and vault.role
-// are immutable.
+// decodeIssuerVaultPatch reads the mutable vault fields: address, role,
+// auth.mount, and auth.role_id with auth.secret_id (together). vault.mount is
+// immutable.
 func decodeIssuerVaultPatch(value json.RawMessage, out *issuerdomain.UpdateIssuerParams) error {
 	var vault map[string]json.RawMessage
 	if err := json.Unmarshal(value, &vault); err != nil || len(vault) == 0 {
@@ -567,6 +567,12 @@ func decodeIssuerVaultPatch(value json.RawMessage, out *issuerdomain.UpdateIssue
 				return err
 			}
 			out.VaultAddress = storage.SetString(v)
+		case "role":
+			var v string
+			if err := json.Unmarshal(item, &v); err != nil {
+				return err
+			}
+			out.VaultRole = storage.SetString(v)
 		case "auth":
 			var auth map[string]json.RawMessage
 			if err := json.Unmarshal(item, &auth); err != nil || len(auth) == 0 {

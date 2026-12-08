@@ -522,7 +522,7 @@ Issuer management:
 - The UI must show that omitted-issuer certificate requests require exactly one active default issuer.
 - The UI must expose issuer detail and edit workflows for mutable fields: default issuer, status, renewal window, and contact email. Immutable fields such as name, type, and directory URL must be shown as read-only after creation.
 - Issuer metadata edits must happen inline on the issuer detail page; immutable fields remain visible and read-only during edit mode.
-- A vault issuer detail page shows the Vault address, mount, role, auth mount, and when the credentials were last updated. It never shows the Role ID or Secret ID. Its edit form allows the Vault address, the auth mount, status, renewal window, and "Replace credentials" (Role ID and Secret ID password inputs, sent only together). Mount and role are read-only.
+- A vault issuer detail page shows the Vault address, mount, role, auth mount, and when the credentials were last updated. It never shows the Role ID or Secret ID. Its edit form allows the Vault address, the Vault role, the auth mount, status, renewal window, and "Replace credentials" (Role ID and Secret ID password inputs, sent only together). The Vault role field says that Certhub does not test the role, that the AppRole policy must allow `sign/<role>`, and that the next issuance uses it. The form sends `vault.role` only when it changed. The mount is read-only.
 
 ## DNS Providers
 
