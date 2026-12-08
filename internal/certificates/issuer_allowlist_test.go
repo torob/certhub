@@ -86,17 +86,16 @@ func TestMaterialAndLifecycleRefuseAnIssuerThatIsNotOnTheAllowlist(t *testing.T)
 	}
 }
 
-func TestEnsureRefusesRSAKeysForVaultIssuers(t *testing.T) {
-	for keyType, wantErr := range map[string]bool{"rsa-2048": true, "rsa-3072": true, "rsa-4096": true, "ecdsa-p256": false, "ecdsa-p384": false} {
-		fixture := allowlistService(testIssuer(issuerdomain.TypeVault), false)
-		_, err := fixture.service.EnsureForApplicationToken(context.Background(), ApplicationActor{ApplicationID: fixture.store.cert.ApplicationID}, Criteria{Domains: []string{"api.example.com"}, KeyType: keyType}, AuditContext{})
-		if wantErr != errors.Is(err, ErrKeyTypeNotSupported) {
-			t.Fatalf("%s: err = %v", keyType, err)
+// TestEnsureAcceptsEveryKeyTypeForVaultIssuers checks that Certhub does not
+// limit the key types of an issuer. The Vault role decides: a key type that
+// the role refuses fails in the issuance job, not in the request.
+func TestEnsureAcceptsEveryKeyTypeForVaultIssuers(t *testing.T) {
+	for _, issuerType := range []issuerdomain.Type{issuerdomain.TypeVault, issuerdomain.TypeACME} {
+		for _, keyType := range []string{"rsa-2048", "rsa-3072", "rsa-4096", "ecdsa-p256", "ecdsa-p384"} {
+			fixture := allowlistService(testIssuer(issuerType), false)
+			if _, err := fixture.service.EnsureForApplicationToken(context.Background(), ApplicationActor{ApplicationID: fixture.store.cert.ApplicationID}, Criteria{Domains: []string{"api.example.com"}, KeyType: keyType}, AuditContext{}); err != nil {
+				t.Fatalf("%s %s: err = %v", issuerType, keyType, err)
+			}
 		}
-	}
-	// ACME issuers keep RSA support.
-	fixture := allowlistService(testIssuer(issuerdomain.TypeACME), false)
-	if _, err := fixture.service.EnsureForApplicationToken(context.Background(), ApplicationActor{ApplicationID: fixture.store.cert.ApplicationID}, Criteria{Domains: []string{"api.example.com"}, KeyType: "rsa-2048"}, AuditContext{}); err != nil {
-		t.Fatalf("acme rsa: err = %v", err)
 	}
 }

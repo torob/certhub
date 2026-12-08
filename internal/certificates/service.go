@@ -31,10 +31,7 @@ var (
 	ErrDomainNotAuthorized           = errors.New("domain not authorized")
 	// ErrIssuerNotAuthorized means that the issuer is not on the
 	// application's issuer allowlist.
-	ErrIssuerNotAuthorized = errors.New("issuer not authorized")
-	// ErrKeyTypeNotSupported means that the issuer cannot issue the key type,
-	// for example an RSA key for a vault issuer.
-	ErrKeyTypeNotSupported         = errors.New("key type not supported by issuer")
+	ErrIssuerNotAuthorized         = errors.New("issuer not authorized")
 	ErrSystemManagedResource       = errors.New("system managed resource")
 	ErrCertificateNotReady         = errors.New("certificate not ready")
 	ErrCertificateExpired          = errors.New("certificate expired")
@@ -860,9 +857,6 @@ func (s *Service) ensure(ctx context.Context, applicationID string, criteria Cri
 		if err := txsvc.requireIssuerAllowed(ctx, applicationID, issuer.ID); err != nil {
 			return err
 		}
-		if err := requireIssuerKeyType(issuer, KeyType(normalized.KeyType)); err != nil {
-			return err
-		}
 		if err := txsvc.requireDomainCoverage(ctx, applicationID, normalized.Domains); err != nil {
 			return err
 		}
@@ -1447,21 +1441,6 @@ func (s *Service) requireIssuerAllowed(ctx context.Context, applicationID, issue
 		return ErrIssuerNotAuthorized
 	}
 	return nil
-}
-
-// requireIssuerKeyType refuses key types that the issuer cannot sign. A
-// vault issuer role accepts only ECDSA keys (key_type=ec), so an RSA request
-// fails here instead of at every issuance.
-func requireIssuerKeyType(issuer issuerdomain.Issuer, keyType KeyType) error {
-	if issuer.Type != issuerdomain.TypeVault {
-		return nil
-	}
-	switch keyType {
-	case KeyTypeECDSAP256, KeyTypeECDSAP384:
-		return nil
-	default:
-		return ErrKeyTypeNotSupported
-	}
 }
 
 func (s *Service) requireDomainCoverage(ctx context.Context, applicationID string, domains []string) error {

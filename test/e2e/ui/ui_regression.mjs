@@ -314,20 +314,20 @@ await step("application issuers tab lists, adds, and removes issuers", async () 
   await dismissToasts();
 });
 
-await step("create certificate offers only allowed issuers and blocks RSA for vault", async () => {
+await step("create certificate offers only allowed issuers and every key type for vault", async () => {
   await page.goto(`/certificates/new?application_id=${appID}`);
   await expect(radio(new RegExp(`^${escapeRegExp(vault.issuerName)}\\b`))).toHaveCount(1);
   await expect(radio(new RegExp(`^${escapeRegExp(acmeIssuerName)}\\b`))).toHaveCount(1);
   await expect(radio(/vault_ui_e2e/)).toHaveCount(0);
-  // An RSA key changes to ECDSA P-256 when the user selects a vault issuer.
+  // The Vault role decides the key types, so an RSA key stays selected.
   await radio(/^RSA 2048/).click();
   await radio(new RegExp(`^${escapeRegExp(vault.issuerName)}\\b`)).click();
-  await expect(radio(/^ECDSA P-256/)).toHaveAttribute("aria-checked", "true");
-  await expect(radio(/^RSA 2048/)).toBeDisabled();
-  await expect(page.getByText("Vault issuers support only ECDSA keys")).toBeVisible();
+  await expect(radio(/^RSA 2048/)).toHaveAttribute("aria-checked", "true");
+  await expect(radio(/^RSA 2048/)).toBeEnabled();
+  await expect(page.getByText("The Vault role decides which key types it signs")).toBeVisible();
   await radio(new RegExp(`^${escapeRegExp(acmeIssuerName)}\\b`)).click();
   await expect(radio(/^RSA 2048/)).toBeEnabled();
-  await expect(page.getByText("Vault issuers support only ECDSA keys")).toHaveCount(0);
+  await expect(page.getByText("The Vault role decides which key types it signs")).toHaveCount(0);
 });
 
 await step("create application preselects the default issuer", async () => {

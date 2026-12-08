@@ -434,11 +434,30 @@ func (s *scenario) vaultIssuer() {
 	vaultCriteria := map[string]any{"domains": domainsVault, "key_type": "ecdsa-p256", "issuer": vaultIssuerName}
 	s.app.expectError(http.MethodPost, "/v1/sync/certificates", vaultCriteria, http.StatusForbidden, "issuer_not_authorized")
 	s.admin.must(http.MethodPost, "/v1/applications/"+s.applicationID+"/issuers", map[string]any{"issuer_id": s.vaultIssuerID}, http.StatusCreated)
-	// The Vault role signs only ECDSA keys.
-	rsa := s.app.expectError(http.MethodPost, "/v1/sync/certificates", map[string]any{"domains": domainsVault, "key_type": "rsa-2048", "issuer": vaultIssuerName}, http.StatusBadRequest, "invalid_request")
-	if !strings.Contains(string(rsa.Body), "unsupported_key_type") {
-		s.t.Fatalf("rsa refusal: %s", rsa.Body)
+	// Certhub does not limit the key types of a vault issuer; the Vault role
+	// decides. This role signs only ECDSA keys, so an RSA request is accepted
+	// and its issuance fails with the Vault message.
+	rsaCert := s.ensure(domainsVault, "rsa-2048", vaultIssuerName)
+	var rsaFailure map[string]any
+	waitFor(s.t, 2*time.Minute, "rsa certificate of the vault issuer fails", func() error {
+		rsaFailure = obj(s.admin.must(http.MethodGet, "/v1/certificates/"+rsaCert, nil, http.StatusOK).JSON, "certificate")
+		if got := str(rsaFailure, "status"); got != "failed" {
+			return fmt.Errorf("status %s", got)
+		}
+		return nil
+	})
+	s.t.Logf("rsa failure: %v: %v", rsaFailure["failure_code"], rsaFailure["failure_message"])
+	if str(rsaFailure, "failure_code") != "vault_sign_rejected" || !strings.Contains(str(rsaFailure, "failure_message"), "role requires keys of type ec") {
+		s.t.Fatalf("rsa failure is not clear: %v", rsaFailure)
 	}
+	// Remove it, so that the later steps and the browser test do not see it.
+	// The delete waits until the failed job is no longer active.
+	waitFor(s.t, 30*time.Second, "delete the failed rsa certificate", func() error {
+		if resp := s.admin.do(http.MethodDelete, "/v1/certificates/"+rsaCert, map[string]any{}); resp.Status != http.StatusNoContent {
+			return fmt.Errorf("status %d: %s", resp.Status, resp.Body)
+		}
+		return nil
+	})
 	s.certVault = s.ensure(domainsVault, "ecdsa-p256", vaultIssuerName)
 	material := s.waitMaterial(domainsVault, "ecdsa-p256", vaultIssuerName)
 	vaultRoots := x509.NewCertPool()

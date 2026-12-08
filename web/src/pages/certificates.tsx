@@ -603,6 +603,9 @@ function certificateFailureHint(code?: string, message?: string) {
   if (text.includes("certificate_material_store_failed") && text.includes("sqlstate p0001")) {
     return "This material-store failure was raised by a database rule. In this phase, SQLSTATE P0001 commonly means the certificate already has too many active valid versions. Revoke an older valid version, or wait for one to expire, then retry renewal or key rotation.";
   }
+  if (text.includes("vault_sign_rejected")) {
+    return "Vault refused to sign. Check that the Vault role allows this key type and these names, and that the AppRole policy allows sign on the role. Then reissue.";
+  }
   if (text.includes("dns")) {
     return "Check that the DNS provider of the zone can write TXT records and that public resolvers can see them. Then renew or reissue.";
   }
@@ -630,7 +633,7 @@ export function CertificateCreatePage(props: PageProps) {
   const selectedIssuer = activeIssuers.find((entry) => entry.issuer_name === issuer);
   const vault = selectedIssuer?.issuer_type === "vault";
   const fieldError = validateField("application_id", applicationID) || listError(domains, "Domains", "domain") || validateField("key_type", keyType);
-  const canSubmit = Boolean(applicationID && domains.length && !fieldError && !pending && selectedApp && !(vault && keyType.startsWith("rsa-")));
+  const canSubmit = Boolean(applicationID && domains.length && !fieldError && !pending && selectedApp);
   const backTo = lockedID ? `/applications/${lockedID}?tab=certificates` : "/certificates";
   const submit = async (e: Event) => {
     e.preventDefault();
@@ -686,11 +689,7 @@ export function CertificateCreatePage(props: PageProps) {
                 label="Issuer"
                 hideLabel
                 value={issuer}
-                onChange={(value) => {
-                  setIssuer(value);
-                  const entry = activeIssuers.find((row) => row.issuer_name === value);
-                  if (entry?.issuer_type === "vault" && keyType.startsWith("rsa-")) setKeyType("ecdsa-p256");
-                }}
+                onChange={setIssuer}
                 options={[
                   { value: "", title: "Default issuer", text: "The default issuer of the server" },
                   ...activeIssuers.map((entry) => ({ value: entry.issuer_name, title: entry.issuer_name, text: label(entry.issuer_type), mono: true }))
@@ -704,13 +703,13 @@ export function CertificateCreatePage(props: PageProps) {
               hideLabel
               value={keyType}
               onChange={setKeyType}
-              help={vault ? "Vault issuers support only ECDSA keys." : "ECDSA P-256 is the recommended key type."}
+              help={vault ? "The Vault role decides which key types it signs. If it refuses this key type, issuance fails and the certificate page shows the Vault error." : "ECDSA P-256 is the recommended key type."}
               options={[
                 { value: "ecdsa-p256", title: "ECDSA P-256", text: "Recommended" },
                 { value: "ecdsa-p384", title: "ECDSA P-384", text: "Larger key" },
-                { value: "rsa-2048", title: "RSA 2048", text: "For old clients", disabled: vault },
-                { value: "rsa-3072", title: "RSA 3072", disabled: vault },
-                { value: "rsa-4096", title: "RSA 4096", disabled: vault }
+                { value: "rsa-2048", title: "RSA 2048", text: "For old clients" },
+                { value: "rsa-3072", title: "RSA 3072" },
+                { value: "rsa-4096", title: "RSA 4096" }
               ]}
             />
           </FormSection>

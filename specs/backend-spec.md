@@ -2938,6 +2938,7 @@ Description and notes:
   - `renewal_window_seconds` is required (no default); set it to about half of the Vault role ttl.
   - `default=true`, `directory_url`, and `contact_email` are refused. A vault issuer is never the default issuer.
   - Default `status` is `active`.
+  - Certhub does not check a requested `key_type` against the Vault role. The role decides which key types it signs. If it refuses the key type of the CSR, the issuance job fails with failure code `vault_sign_rejected` and the sanitized Vault message (for example `vault sign failed: status 400: role requires keys of type ec`). The Certificate stays `failed` until a user reissues it or deletes it.
 
 Vault request body:
 

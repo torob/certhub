@@ -71,15 +71,10 @@ func TestApplicationIssuerAllowlistRejectsNonAdmins(t *testing.T) {
 	}
 }
 
-func TestCertificateErrorsForIssuerAllowlistAndKeyType(t *testing.T) {
+func TestCertificateErrorForIssuerAllowlist(t *testing.T) {
 	rec := httptest.NewRecorder()
 	writeCertificateError(rec, certdomain.ErrIssuerNotAuthorized)
 	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"issuer_not_authorized"`) {
 		t.Fatalf("issuer not authorized: status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	rec = httptest.NewRecorder()
-	writeCertificateError(rec, certdomain.ErrKeyTypeNotSupported)
-	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"unsupported_key_type"`) || !strings.Contains(rec.Body.String(), `"key_type"`) {
-		t.Fatalf("key type: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 }

@@ -634,9 +634,6 @@ func writeCertificateError(w http.ResponseWriter, err error) (int, string) {
 		status, code, message = http.StatusForbidden, "domain_not_authorized", "Requested domains are not authorized for this Application."
 	case errors.Is(err, certdomain.ErrIssuerNotAuthorized):
 		status, code, message = http.StatusForbidden, "issuer_not_authorized", "The issuer is not on this Application's issuer allowlist."
-	case errors.Is(err, certdomain.ErrKeyTypeNotSupported):
-		status, code, message = http.StatusBadRequest, "invalid_request", "The issuer does not support this key_type."
-		details = map[string]any{"fields": []map[string]any{{"field": "key_type", "code": "unsupported_key_type", "message": "Vault issuers support only ecdsa-p256 and ecdsa-p384."}}}
 	case errors.Is(err, certdomain.ErrNotFound):
 		status, code, message = http.StatusNotFound, "certificate_not_found", "Resource does not exist or is not visible."
 	case errors.Is(err, certdomain.ErrIssuerNotConfigured):

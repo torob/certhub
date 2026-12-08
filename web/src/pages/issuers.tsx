@@ -177,7 +177,7 @@ export function IssuerDetailPage(props: PageProps) {
               ["Default", issuer.default ? "Yes" : "No"]
             ]} />
           </Card>
-          {isVault ? <Callout title="Vault issuers support only ECDSA keys">Applications must also have this issuer on their allowlist.</Callout> : null}
+          {isVault ? <Callout title="The Vault role decides the key types">A key type that the role does not allow fails at issuance. Applications must also have this issuer on their allowlist.</Callout> : null}
         </div>
       </div>
     </>

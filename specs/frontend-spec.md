@@ -246,7 +246,7 @@ Certificate creation form:
 - Fixed Application context when launched from an Application detail page.
 - Domains/SANs.
 - Key type, defaulting to backend default when omitted.
-- Issuer, optional and defaulting to backend default issuer behavior when omitted. The choices are the active issuers on the selected Application's issuer allowlist. A `vault` issuer supports only ECDSA key types.
+- Issuer, optional and defaulting to backend default issuer behavior when omitted. The choices are the active issuers on the selected Application's issuer allowlist. All key types are offered for every issuer. For a `vault` issuer, the Vault role decides which key types it signs; the key type help text says so. If the role refuses the key type, issuance fails, and the certificate page shows the failure code and the Vault message.
 
 Creating a Certificate from the web UI calls `POST /v1/applications/{application_id}/certificates`. The UI must not call `POST /v1/sync/certificates`.
 
