@@ -2,13 +2,13 @@ name: certhub
 
 services:
   postgres:
-    image: docker.io/library/postgres:16.15
+    image: docker.io/library/postgres:19.0
     environment:
       POSTGRES_DB: certhub
       POSTGRES_USER: certhub
       POSTGRES_PASSWORD: ${CERTHUB_POSTGRES_PASSWORD:?set CERTHUB_POSTGRES_PASSWORD in your env file}
     volumes:
-      - postgres-data:/var/lib/postgresql/data
+      - postgres-data:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U certhub -d certhub"]
       interval: 10s

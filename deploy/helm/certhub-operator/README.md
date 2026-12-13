@@ -7,7 +7,7 @@ material to same-namespace Kubernetes TLS Secrets selected by each resource.
 ## Prerequisites
 
 - Kubernetes 1.25 or newer with CRD CEL validation rules enabled.
-- Helm 3.
+- Helm 3 or Helm 4.
 - A Certhub Application token stored in a Kubernetes Secret.
 - An HTTPS Certhub server URL.
 

@@ -56,7 +56,7 @@ while read -r module version; do
         failures+=("$module $version: MIT license evidence not found")
       fi
       ;;
-    github.com/sethvargo/go-retry|github.com/spf13/cobra)
+    github.com/spf13/cobra)
       if ! grep -Rqs "Apache License" "$module_dir/LICENSE" "$module_dir/LICENSE"* 2>/dev/null; then
         failures+=("$module $version: Apache-2.0 license evidence not found")
       fi

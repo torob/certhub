@@ -59,6 +59,29 @@ The server applies pending migrations before it starts. The first start can
 succeed before certificate files exist; Certhub creates the server certificate
 through DNS-01 and writes it under the `server-data` volume.
 
+## Upgrade PostgreSQL to a new major version
+
+This example uses PostgreSQL 19. Earlier versions of it used PostgreSQL 16 and
+mounted the `postgres-data` volume at `/var/lib/postgresql/data`. PostgreSQL 19
+cannot read a PostgreSQL 16 data directory, and the PostgreSQL 18 and newer
+images keep their data under `/var/lib/postgresql`. To move an existing
+installation, dump the database with the old `compose.yaml`, then restore it
+into a new volume with the new one:
+
+```bash
+# With the old compose.yaml:
+docker compose --env-file .env stop server
+docker compose --env-file .env exec -T postgres pg_dump -U certhub -d certhub -Fc > certhub.dump
+docker compose --env-file .env down
+# Check certhub.dump (for example with pg_restore --list) before you remove the old volume.
+docker volume rm certhub_postgres-data
+
+# With the new compose.yaml:
+docker compose --env-file .env up -d postgres
+docker compose --env-file .env exec -T postgres pg_restore -U certhub -d certhub --no-owner < certhub.dump
+docker compose --env-file .env up -d server
+```
+
 ## Useful Commands
 
 ```bash

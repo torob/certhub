@@ -8,7 +8,7 @@
 # Set CERTHUB_E2E_UI=1 to also run the browser test of the web UI
 # (test/e2e/ui/ui_regression.mjs). It builds the server with the production
 # web assets (make build-server) and needs an installed Playwright:
-# CERTHUB_E2E_PLAYWRIGHT_DIR (default $HOME/.tools/playwright/1.61.1/node_modules)
+# CERTHUB_E2E_PLAYWRIGHT_DIR (default $HOME/.tools/playwright/1.66.0/node_modules)
 # and PLAYWRIGHT_BROWSERS_PATH (default $HOME/.tools/playwright-browsers).
 set -euo pipefail
 
@@ -16,13 +16,13 @@ repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
 export CODEX_TOOLS="${CODEX_TOOLS:-$HOME/.tools}"
-export PATH="$CODEX_TOOLS/go/1.27.4/bin:$CODEX_TOOLS/bin:$PATH"
+export PATH="$CODEX_TOOLS/go/1.27.5/bin:$CODEX_TOOLS/bin:$PATH"
 export GOCACHE="${GOCACHE:-$HOME/.cache/go-build}"
 export GOPATH="${GOPATH:-$HOME/go}"
 export GOMODCACHE="${GOMODCACHE:-$HOME/go/pkg/mod}"
 export GOPROXY="${GOPROXY:-https://proxy.golang.org,direct}"
 
-go_bin="${GO_BIN:-$CODEX_TOOLS/go/1.27.4/bin/go}"
+go_bin="${GO_BIN:-$CODEX_TOOLS/go/1.27.5/bin/go}"
 if [ ! -x "$go_bin" ]; then
   go_bin="go"
 fi
@@ -32,7 +32,7 @@ if ! command -v docker >/dev/null 2>&1; then
   exit 1
 fi
 
-image="${CERTHUB_POSTGRES_IMAGE:-postgres:16.15}"
+image="${CERTHUB_POSTGRES_IMAGE:-postgres:19.0}"
 container="certhub-e2e-postgres-$$"
 password="certhub"
 bin_dir="$(mktemp -d)"
@@ -55,9 +55,9 @@ if [ "${CERTHUB_E2E_UI:-}" = "1" ]; then
   echo "Building certhub-server with the production web assets..."
   make build-server >/dev/null
   cp dist/bin/certhub-server "$bin_dir/certhub-server"
-  export CERTHUB_E2E_PLAYWRIGHT_DIR="${CERTHUB_E2E_PLAYWRIGHT_DIR:-$CODEX_TOOLS/playwright/1.61.1/node_modules}"
+  export CERTHUB_E2E_PLAYWRIGHT_DIR="${CERTHUB_E2E_PLAYWRIGHT_DIR:-$CODEX_TOOLS/playwright/1.66.0/node_modules}"
   export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-$CODEX_TOOLS/playwright-browsers}"
-  export PATH="$CODEX_TOOLS/node/24.22.2/bin:$PATH"
+  export PATH="$CODEX_TOOLS/node/26.15.0/bin:$PATH"
 fi
 
 docker run -d \
