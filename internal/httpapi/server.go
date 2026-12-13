@@ -156,24 +156,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		noStoreHeaders(w.Header())
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 	case r.Method == http.MethodGet && r.URL.Path == "/readyz":
-		checks, ready := s.readinessSnapshot()
-		body := map[string]any{"ready": ready, "checks": checks}
-		noStoreHeaders(w.Header())
-		if ready {
-			writeJSON(w, http.StatusOK, body)
-			return
-		}
-		status, errorCode = writeError(w, http.StatusServiceUnavailable, Error{
-			Code: "service_unavailable", Message: "Backend is not ready.", Retryable: true, RetryAfterSeconds: 10,
-			Details: map[string]any{"checks": checks},
-		})
-	case r.Method == http.MethodGet && r.URL.Path == "/metrics":
-		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-		noStoreHeaders(w.Header())
-		status = http.StatusOK
-		_, ready := s.readinessSnapshot()
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(s.metrics.render(ready)))
+		status, errorCode = s.serveReadyz(w)
+	case r.URL.Path == "/v1/readiness":
+		status, errorCode = s.serveReadiness(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/certhub-runtime-config.js":
 		status = s.serveRuntimeConfig(w)
 	case isIdentityEndpoint(r.URL.Path):
@@ -193,6 +178,58 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		status = s.serveStatic(w, r)
 	}
+}
+
+// serveReadyz answers the unauthenticated readiness probe. It returns only
+// {"ready": true} with 200 or {"ready": false} with 503. The check names are
+// not public: GET /v1/readiness returns them to a logged-in User.
+func (s *Server) serveReadyz(w http.ResponseWriter) (int, string) {
+	_, ready := s.readinessSnapshot()
+	noStoreHeaders(w.Header())
+	if !ready {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false})
+		return http.StatusServiceUnavailable, "service_unavailable"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ready": true})
+	return http.StatusOK, ""
+}
+
+// serveReadiness returns the readiness checks to a logged-in User. It returns
+// 200 also when a check failed, so the web UI can show the failed check.
+func (s *Server) serveReadiness(w http.ResponseWriter, r *http.Request) (int, string) {
+	if r.Method != http.MethodGet {
+		return s.authenticatedUnknownRoute(w, r)
+	}
+	if _, status, code, ok := s.authenticateUser(w, r); !ok {
+		return status, code
+	}
+	checks, ready := s.readinessSnapshot()
+	noStoreHeaders(w.Header())
+	writeJSON(w, http.StatusOK, map[string]any{"ready": ready, "checks": checks})
+	return http.StatusOK, ""
+}
+
+// MetricsHandler returns the handler of the separate metrics listener
+// (http.metrics_bind_addr). It serves only GET /metrics. It does no Host or
+// HTTPS check and writes no request log, so scrapes do not fill the logs. It
+// shows the request counters of the public listener.
+func (s *Server) MetricsHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/metrics" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		_, ready := s.readinessSnapshot()
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+		noStoreHeaders(w.Header())
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(s.metrics.render(ready)))
+	})
 }
 
 type RequestContext struct {
@@ -815,9 +852,12 @@ func indexCacheHeaders(h http.Header) {
 }
 
 func isOperationalEndpoint(p string) bool {
-	return p == "/healthz" || p == "/readyz" || p == "/metrics"
+	return p == "/healthz" || p == "/readyz"
 }
 
+// isReservedBackendPath reports a backend path that must never fall back to
+// index.html. /metrics stays reserved: the public listener does not serve it
+// (only the http.metrics_bind_addr listener does), so it returns the JSON 404.
 func isReservedBackendPath(p string) bool {
 	return p == "/healthz" || p == "/readyz" || p == "/metrics" ||
 		strings.HasPrefix(p, "/healthz/") || strings.HasPrefix(p, "/readyz/") || strings.HasPrefix(p, "/metrics/") ||
@@ -830,8 +870,6 @@ func routeTemplate(p string) string {
 		return "/healthz"
 	case p == "/readyz":
 		return "/readyz"
-	case p == "/metrics":
-		return "/metrics"
 	case p == "/v1" || strings.HasPrefix(p, "/v1/"):
 		return "/v1/*"
 	default:

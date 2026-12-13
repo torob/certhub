@@ -274,7 +274,7 @@ func (r ServerRunner) run(ctx context.Context, configPath string, applyMigration
 		KeySet:            resources.KeySet,
 		Storage:           resources.Storage,
 	})
-	handler := httpapi.New(cfg,
+	api := httpapi.New(cfg,
 		httpapi.WithReadinessChecker(resources),
 		httpapi.WithLogWriter(r.Stderr),
 		httpapi.WithIdentityServices(authService, userService),
@@ -282,11 +282,12 @@ func (r ServerRunner) run(ctx context.Context, configPath string, applyMigration
 		httpapi.WithIssuerService(issuerService),
 		httpapi.WithDNSProviderService(dnsService),
 		httpapi.WithCertificateService(certService),
-	).Handler()
-	server := &http.Server{Addr: cfg.HTTP.BindAddr, Handler: handler, ReadHeaderTimeout: 10 * time.Second}
+	)
+	server := &http.Server{Addr: cfg.HTTP.BindAddr, Handler: api.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	if tlsLoader != nil {
 		server.TLSConfig = tlsLoader.TLSConfig()
 	}
+	metricsServer := newMetricsServer(cfg, api.MetricsHandler())
 
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -386,7 +387,7 @@ func (r ServerRunner) run(ctx context.Context, configPath string, applyMigration
 			}
 		}()
 	}
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
 	go func() {
 		if tlsLoader != nil {
 			errCh <- server.ListenAndServeTLS("", "")
@@ -394,23 +395,54 @@ func (r ServerRunner) run(ctx context.Context, configPath string, applyMigration
 		}
 		errCh <- server.ListenAndServe()
 	}()
+	if metricsServer != nil {
+		go func() {
+			if err := metricsServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("metrics listener: %w", err)
+			}
+		}()
+	}
 
 	select {
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		failed := false
+		if metricsServer != nil {
+			if err := metricsServer.Shutdown(shutdownCtx); err != nil {
+				fmt.Fprintf(r.Stderr, "metrics server shutdown failed: %v\n", err)
+				failed = true
+			}
+		}
 		if err := server.Shutdown(shutdownCtx); err != nil {
 			fmt.Fprintf(r.Stderr, "server shutdown failed: %v\n", err)
+			failed = true
+		}
+		if failed {
 			return 1
 		}
 		return 0
 	case err := <-errCh:
+		if metricsServer != nil {
+			_ = metricsServer.Close()
+		}
 		if errors.Is(err, http.ErrServerClosed) {
 			return 0
 		}
+		_ = server.Close()
 		fmt.Fprintf(r.Stderr, "server failed: %v\n", err)
 		return 1
 	}
+}
+
+// newMetricsServer returns the plain-HTTP server of the separate metrics
+// listener, or nil when http.metrics_bind_addr is not set. It never uses TLS:
+// bind it to an internal address only.
+func newMetricsServer(cfg *config.Config, handler http.Handler) *http.Server {
+	if cfg.HTTP.MetricsBindAddr == "" {
+		return nil
+	}
+	return &http.Server{Addr: cfg.HTTP.MetricsBindAddr, Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 }
 
 func buildPropagationResolvers(cfg *config.Config, outboundLogger *config.OutboundHTTPLogger) (map[dnsproviders.ProviderType]workers.TXTVisibilityChecker, error) {

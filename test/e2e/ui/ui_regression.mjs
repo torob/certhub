@@ -163,6 +163,11 @@ await step("overview shows the certificate summary", async () => {
   await expect(tile.locator(".kpi-value")).toHaveText(/^\d+$/, { timeout: 15000 });
   await expect(page.getByRole("heading", { name: "Needs attention" })).toBeVisible();
   await expect(page.getByRole("img", { name: /certificates expire in the next 12 weeks/ })).toBeVisible();
+  // The "Service health" card reads the checks from GET /v1/readiness.
+  const health = page.locator("section.card").filter({ has: page.getByRole("heading", { name: "Service health" }) });
+  await expect(health.locator(".check-row").first()).toBeVisible({ timeout: 15000 });
+  await expect(health.locator(".check-row").filter({ hasText: /postgresql/i })).toHaveCount(1);
+  await expect(health.locator(".check-row .tone-text-bad")).toHaveCount(0);
 });
 
 await step("certificate list searches domains and sorts by expiry", async () => {

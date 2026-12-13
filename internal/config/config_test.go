@@ -41,6 +41,9 @@ func TestLoadAppliesDefaultsAndEnvSecrets(t *testing.T) {
 	if cfg.HTTP.BindAddr != ":8080" {
 		t.Fatalf("BindAddr = %q", cfg.HTTP.BindAddr)
 	}
+	if cfg.HTTP.MetricsBindAddr != "" {
+		t.Fatalf("MetricsBindAddr = %q, want empty (no metrics listener)", cfg.HTTP.MetricsBindAddr)
+	}
 	if cfg.HTTP.RequireHTTPS {
 		t.Fatalf("RequireHTTPS default override was not applied")
 	}
@@ -92,6 +95,47 @@ http:
 	})})
 	if err == nil || !strings.Contains(err.Error(), "http.bind_addr") {
 		t.Fatalf("Load() error = %v", err)
+	}
+}
+
+func TestLoadMetricsBindAddr(t *testing.T) {
+	load := func(httpBlock string) (*Config, error) {
+		input := `
+database:
+  url_env: "CERTHUB_DATABASE_URL"
+encryption:
+  key_env: "CERTHUB_ENCRYPTION_KEY"
+http:
+  require_https: false
+` + httpBlock
+		return Load([]byte(input), "/safe/server.yaml", LoadOptions{Env: env(map[string]string{
+			"CERTHUB_DATABASE_URL":   "postgres://certhub:secret@db.example/certhub",
+			"CERTHUB_ENCRYPTION_KEY": validKey(),
+		})})
+	}
+	for _, value := range []string{"127.0.0.1:9090", ":9090", "[::1]:9090", "10.0.0.5:0"} {
+		cfg, err := load("  metrics_bind_addr: \"" + value + "\"\n")
+		if err != nil {
+			t.Fatalf("%s: Load() error = %v", value, err)
+		}
+		if cfg.HTTP.MetricsBindAddr != value {
+			t.Fatalf("MetricsBindAddr = %q, want %q", cfg.HTTP.MetricsBindAddr, value)
+		}
+	}
+	for name, block := range map[string]string{
+		"no port":      "  metrics_bind_addr: \"127.0.0.1\"\n",
+		"named port":   "  metrics_bind_addr: \"127.0.0.1:http\"\n",
+		"large port":   "  metrics_bind_addr: \"127.0.0.1:70000\"\n",
+		"yaml number":  "  metrics_bind_addr: 9090\n",
+		"default bind": "  metrics_bind_addr: \":8080\"\n",
+		"same as bind": "  bind_addr: \"127.0.0.1:8443\"\n  metrics_bind_addr: \"127.0.0.1:8443\"\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := load(block)
+			if err == nil || !strings.Contains(err.Error(), "http.metrics_bind_addr") {
+				t.Fatalf("Load() error = %v", err)
+			}
+		})
 	}
 }
 

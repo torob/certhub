@@ -89,6 +89,7 @@ func TestE2ERegression(t *testing.T) {
 		fn   func()
 	}{
 		{"admin login with password and TOTP", s.adminLogin},
+		{"health: minimal /readyz, login-only /v1/readiness, /metrics only on the metrics listener", s.healthEndpoints},
 		{"DNS providers and zones", s.dnsProviders},
 		{"ACME issuer registers a Pebble account", s.acmeIssuer},
 		{"application, domain scopes, and token", s.application},
@@ -116,6 +117,46 @@ func (s *scenario) adminLogin() {
 	me := s.admin.must(http.MethodGet, "/v1/auth/me", nil, http.StatusOK)
 	if !strings.Contains(string(me.Body), adminEmail) {
 		s.t.Fatalf("/v1/auth/me does not show the admin: %s", me.Body)
+	}
+}
+
+func (s *scenario) healthEndpoints() {
+	anonymous := &apiClient{h: s.h}
+	ready := anonymous.must(http.MethodGet, "/readyz", nil, http.StatusOK)
+	if strings.TrimSpace(string(ready.Body)) != `{"ready":true}` {
+		s.t.Fatalf("/readyz must show only the ready flag: %s", ready.Body)
+	}
+	anonymous.must(http.MethodGet, "/metrics", nil, http.StatusNotFound)
+	anonymous.must(http.MethodGet, "/v1/readiness", nil, http.StatusUnauthorized)
+
+	readiness := s.admin.must(http.MethodGet, "/v1/readiness", nil, http.StatusOK)
+	checks := list(readiness.JSON, "checks")
+	if readiness.JSON["ready"] != true || len(checks) == 0 {
+		s.t.Fatalf("/v1/readiness: %s", readiness.Body)
+	}
+	for _, check := range checks {
+		if str(check, "status") != "ok" {
+			s.t.Fatalf("/v1/readiness check is not ok: %s", readiness.Body)
+		}
+	}
+
+	client := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{Proxy: nil}}
+	resp, err := client.Get("http://" + s.h.metricsAddr + "/metrics")
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/plain") {
+		s.t.Fatalf("metrics listener: status %d, content type %q: %s", resp.StatusCode, resp.Header.Get("Content-Type"), body)
+	}
+	for _, want := range []string{`certhub_http_requests_total{method="GET",path="/readyz",status="200",error_code=""}`, "certhub_platform_ready 1\n"} {
+		if !strings.Contains(string(body), want) {
+			s.t.Fatalf("metrics listener does not show %s:\n%s", want, body)
+		}
 	}
 }
 

@@ -62,7 +62,8 @@ func assertUnknownRoute(t *testing.T, rec *httptest.ResponseRecorder) {
 
 func TestUnknownBackendRouteIsNotCertificateNotFound(t *testing.T) {
 	var logs bytes.Buffer
-	handler := New(testConfig(t, ""), WithLogWriter(&logs)).Handler()
+	server := New(testConfig(t, ""), WithLogWriter(&logs))
+	handler := server.Handler()
 	for _, tc := range []struct {
 		method string
 		path   string
@@ -73,6 +74,7 @@ func TestUnknownBackendRouteIsNotCertificateNotFound(t *testing.T) {
 		{method: http.MethodPost, path: "/v1/sync"},
 		{method: http.MethodPost, path: "/healthz"},
 		{method: http.MethodGet, path: "/readyz/extra"},
+		{method: http.MethodGet, path: "/metrics"},
 		{method: http.MethodGet, path: "/metrics/extra"},
 	} {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
@@ -93,7 +95,7 @@ func TestUnknownBackendRouteIsNotCertificateNotFound(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	server.MetricsHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	if !strings.Contains(rec.Body.String(), `certhub_http_requests_total{method="GET",path="/v1/*",status="404",error_code="invalid_request"} 2`) {
 		t.Fatalf("metrics = %s", rec.Body.String())
 	}
@@ -102,9 +104,9 @@ func TestUnknownBackendRouteIsNotCertificateNotFound(t *testing.T) {
 	}
 }
 
-// unknownRouteTestHandler serves every API area with an authenticated User.
-// The domain services are empty because an unknown route must not reach them.
-func unknownRouteTestHandler(t *testing.T) (http.Handler, string) {
+// testUserAuthService returns an auth service with one active User session
+// and the User access token of that session.
+func testUserAuthService(t *testing.T) (*auth.Service, string) {
 	t.Helper()
 	keys := testKeySet(t)
 	user := fakeUser()
@@ -124,6 +126,14 @@ func unknownRouteTestHandler(t *testing.T) (http.Handler, string) {
 		KeySet:          keys,
 		Config:          testConfig(t, "").Auth,
 	})
+	return authSvc, token
+}
+
+// unknownRouteTestHandler serves every API area with an authenticated User.
+// The domain services are empty because an unknown route must not reach them.
+func unknownRouteTestHandler(t *testing.T) (http.Handler, string) {
+	t.Helper()
+	authSvc, token := testUserAuthService(t)
 	handler := New(testConfig(t, ""),
 		WithIdentityServices(authSvc, nil),
 		WithApplicationAccessServices(&appdomain.Service{}, &auditdomain.Service{}),

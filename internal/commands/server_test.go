@@ -630,17 +630,29 @@ tls:
 		t.Fatalf("tls_certificate readiness = %q", status)
 	}
 
-	handler := httpapi.New(cfg, httpapi.WithReadinessChecker(resources)).Handler()
+	api := httpapi.New(cfg, httpapi.WithReadinessChecker(resources))
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
-	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "tls_certificate") {
+	api.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusServiceUnavailable || strings.TrimSpace(rec.Body.String()) != `{"ready":false}` {
 		t.Fatalf("readyz status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	api.MetricsHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "certhub_platform_ready 0\n") {
 		t.Fatalf("metrics status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestNewMetricsServer(t *testing.T) {
+	handler := http.NotFoundHandler()
+	if server := newMetricsServer(&config.Config{}, handler); server != nil {
+		t.Fatalf("metrics server without http.metrics_bind_addr = %#v, want nil", server)
+	}
+	cfg := &config.Config{HTTP: config.HTTPConfig{BindAddr: ":8443", MetricsBindAddr: "127.0.0.1:9090"}}
+	server := newMetricsServer(cfg, handler)
+	if server == nil || server.Addr != "127.0.0.1:9090" || server.TLSConfig != nil || server.ReadHeaderTimeout <= 0 {
+		t.Fatalf("metrics server = %#v", server)
 	}
 }
 

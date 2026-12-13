@@ -24,5 +24,5 @@ export const homeRequestPaths = {
   summary: "/v1/certificates/summary",
   attention: "/v1/certificates?needs_attention=true&sort=expires_asc&limit=6",
   applications: "/v1/applications?limit=100",
-  readiness: "/readyz"
+  readiness: "/v1/readiness"
 } as const;

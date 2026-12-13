@@ -79,6 +79,10 @@ type harness struct {
 	serverCmd     *exec.Cmd
 	serverDone    chan struct{}
 
+	// metricsAddr is http.metrics_bind_addr, when serverConfigOptions.metrics
+	// is set. The metrics listener uses plain HTTP.
+	metricsAddr string
+
 	// binDir holds the certhub-server and certhub-cli under test.
 	binDir string
 	// selfCertDir is self_certificate.output_dir. The publisher refuses a
@@ -109,7 +113,7 @@ func requireE2E(t *testing.T) {
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	h := newHarnessInfra(t)
-	h.writeServerConfig(serverConfigOptions{vaultProxy: true})
+	h.writeServerConfig(serverConfigOptions{vaultProxy: true, metrics: true})
 	h.prepareDatabase(h.binDir)
 	h.startServer(h.binDir, "/readyz")
 	return h
@@ -352,6 +356,9 @@ type serverConfigOptions struct {
 	vaultProxy bool
 	// selfCertificate turns on self-certificate sync, as in production.
 	selfCertificate bool
+	// metrics adds http.metrics_bind_addr on a second free port. Releases
+	// before the separate metrics listener refuse this key.
+	metrics bool
 }
 
 // selfCertHostname is server.public_hostname when self-certificate sync is on.
@@ -407,6 +414,18 @@ func (h *harness) writeServerConfig(opts serverConfigOptions) {
 	if opts.vaultProxy {
 		vault = "  vault:\n    proxy: \"e2e_router\"\n"
 	}
+	metrics := ""
+	if opts.metrics {
+		if h.metricsAddr == "" {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				h.t.Fatal(err)
+			}
+			h.metricsAddr = listener.Addr().String()
+			_ = listener.Close()
+		}
+		metrics = fmt.Sprintf("  metrics_bind_addr: %q\n", h.metricsAddr)
+	}
 	config := fmt.Sprintf(`database:
   url_env: "CERTHUB_DATABASE_URL"
 encryption:
@@ -414,7 +433,7 @@ encryption:
 http:
   bind_addr: %q
   require_https: true
-%stls:
+%s%stls:
   cert_file: %q
   key_file: %q
 %slog:
@@ -456,7 +475,7 @@ auth:
     2fa_required: true
   user_access_token_ttl_seconds: 3600
   user_session_ttl_seconds: 7200
-`, addr, server, certPath, keyPath, selfCert, challtestsrvDNSAddr, challtestsrvDNSAddr, h.proxy.URL(), vault)
+`, addr, metrics, server, certPath, keyPath, selfCert, challtestsrvDNSAddr, challtestsrvDNSAddr, h.proxy.URL(), vault)
 	h.configPath = filepath.Join(h.dir, "server.yaml")
 	writeFile(h.t, h.configPath, []byte(config), 0o600)
 	writeFile(h.t, filepath.Join(h.artifacts, "server.yaml"), []byte(config), 0o600)

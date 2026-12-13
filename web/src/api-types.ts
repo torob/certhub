@@ -34,7 +34,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Return readiness for serving API traffic. */
+        /**
+         * Return readiness for serving API traffic.
+         * @description Used by load balancers and readiness probes. Returns only the ready flag. The check names are returned only by GET /v1/readiness, which needs a User login. The 503 body is not the standard error envelope.
+         */
         get: operations["getReadyz"];
         put?: never;
         post?: never;
@@ -44,7 +47,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/metrics": {
+    "/v1/readiness": {
         parameters: {
             query?: never;
             header?: {
@@ -54,8 +57,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Expose Prometheus metrics for internal scraping. */
-        get: operations["getMetrics"];
+        /**
+         * Return the readiness checks of this server.
+         * @description Any logged-in User can read it. Returns 200 also when a check failed; ready is then false and the failed check has status failed or pending.
+         */
+        get: operations["getReadiness"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1432,7 +1438,7 @@ export interface components {
             details?: components["schemas"]["ErrorDetails"];
         };
         /** @description Non-secret structured details. Shape depends on error.code. */
-        ErrorDetails: components["schemas"]["EmptyErrorDetails"] | components["schemas"]["ValidationErrorDetails"] | components["schemas"]["DomainNotAuthorizedDetails"] | components["schemas"]["CertificateStateErrorDetails"] | components["schemas"]["CertificateDisabledDetails"] | components["schemas"]["CertificateIssuanceFailedDetails"] | components["schemas"]["CertificateRevokedDetails"] | components["schemas"]["RenewalOverlapDetails"] | components["schemas"]["ApplicationBusyDetails"] | components["schemas"]["ApplicationActiveCertificatesDetails"] | components["schemas"]["DNSProviderZoneConflictDetails"] | components["schemas"]["ReadinessErrorDetails"];
+        ErrorDetails: components["schemas"]["EmptyErrorDetails"] | components["schemas"]["ValidationErrorDetails"] | components["schemas"]["DomainNotAuthorizedDetails"] | components["schemas"]["CertificateStateErrorDetails"] | components["schemas"]["CertificateDisabledDetails"] | components["schemas"]["CertificateIssuanceFailedDetails"] | components["schemas"]["CertificateRevokedDetails"] | components["schemas"]["RenewalOverlapDetails"] | components["schemas"]["ApplicationBusyDetails"] | components["schemas"]["ApplicationActiveCertificatesDetails"] | components["schemas"]["DNSProviderZoneConflictDetails"];
         EmptyErrorDetails: Record<string, never>;
         ValidationErrorDetails: {
             fields: {
@@ -1498,9 +1504,6 @@ export interface components {
             /** Format: uuid */
             conflict_dns_provider_id: string;
         };
-        ReadinessErrorDetails: {
-            checks: components["schemas"]["ReadinessCheck"][];
-        };
         PageMeta: {
             limit: number;
             offset: number;
@@ -1510,15 +1513,18 @@ export interface components {
             /** @enum {string} */
             status: "ok";
         };
+        ReadyResponse: {
+            ready: boolean;
+        };
         ReadinessResponse: {
             ready: boolean;
             checks: components["schemas"]["ReadinessCheck"][];
         };
         ReadinessCheck: {
             /** @enum {string} */
-            name: "postgresql" | "migrations" | "encryption_key" | "process_configuration";
+            name: "postgresql" | "migrations" | "encryption_key" | "process_configuration" | "tls_certificate" | "server_self_certificate";
             /** @enum {string} */
-            status: "ok" | "failed";
+            status: "ok" | "failed" | "pending";
             message?: string | null;
         };
         AuthTokens: {
@@ -2571,16 +2577,29 @@ export interface operations {
             200: {
                 headers: {
                     "X-Request-ID": components["headers"]["XRequestID"];
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    Pragma: components["headers"]["PragmaNoCache"];
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ReadinessResponse"];
+                    "application/json": components["schemas"]["ReadyResponse"];
                 };
             };
-            503: components["responses"]["ServiceUnavailable"];
+            /** @description Backend is not ready. */
+            503: {
+                headers: {
+                    "X-Request-ID": components["headers"]["XRequestID"];
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    Pragma: components["headers"]["PragmaNoCache"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReadyResponse"];
+                };
+            };
         };
     };
-    getMetrics: {
+    getReadiness: {
         parameters: {
             query?: never;
             header?: {
@@ -2592,16 +2611,20 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Prometheus text exposition. */
+            /** @description Readiness checks. */
             200: {
                 headers: {
                     "X-Request-ID": components["headers"]["XRequestID"];
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    Pragma: components["headers"]["PragmaNoCache"];
                     [name: string]: unknown;
                 };
                 content: {
-                    "text/plain; version=0.0.4": string;
+                    "application/json": components["schemas"]["ReadinessResponse"];
                 };
             };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
         };
     };
     loginUser: {

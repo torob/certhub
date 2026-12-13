@@ -4,6 +4,9 @@ encryption:
   key_env: "CERTHUB_ENCRYPTION_KEY"
 http:
   bind_addr: ":8080"
+  # Optional plain-HTTP listener that serves only GET /metrics. Not set means
+  # no metrics. Bind it to an internal address and allow only the scraper.
+  # metrics_bind_addr: "127.0.0.1:9090"
   require_https: true
   trusted_proxy_cidrs: []
 self_certificate:

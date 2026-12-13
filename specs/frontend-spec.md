@@ -200,7 +200,7 @@ The Overview page (`/`) is the home page. It uses these requests (`web/src/home-
 - `GET /v1/certificates/summary`: the count tiles (certificates, expiring within 30 days, in progress, need attention) and the expiry forecast chart (`expiry_weeks`, 12 weeks). The 30-day tile and the chart band labeled "Next 30 days" are a fixed forecast for all issuers; they do not follow the issuer renewal windows.
 - `GET /v1/certificates?needs_attention=true&sort=expires_asc&limit=6`: the "Needs attention" list. Each row shows the `attention_reasons` as text.
 - `GET /v1/applications?limit=100`: Application names, and whether the User can create a certificate.
-- `GET /readyz`: the service health checks.
+- `GET /v1/readiness`: the service health checks for the "Service health" card. The endpoint returns `200` also when a check failed, so the card shows the failed check.
 - Global admins only: `GET /v1/issuers?limit=100&status=active` and `GET /v1/dns-providers?limit=100` for the issuance setup checklist (issuer, DNS provider, zones from `zone_count`, failed zone refresh), and `GET /v1/audit-events?limit=6` for recent activity.
 
 Users who are not global admins see "Your applications" with their role instead of the setup checklist, and no recent activity, because the audit list needs `application_id` for them.
@@ -230,7 +230,7 @@ Runtime and support endpoints not treated as web management workflows:
 
 - `certhub-server bootstrap ...` and `certhub-server migrate` are server-binary commands, not browser workflows or public HTTP APIs.
 - `POST /v1/sync/certificates`, `POST /v1/sync/certificates/tls-material`, and `POST /v1/sync/certificates/tls-archive` are Application-token runtime endpoints. The web console may document or copy example calls, but it must not use a User login session to call them.
-- `/healthz`, `/readyz`, and `/metrics` are service health/observability endpoints. The frontend may use `/readyz` for startup health checks, but these are not operator management workflows.
+- `/healthz`, `/readyz`, and `/metrics` are service health/observability endpoints, not operator management workflows. The frontend does not call them: it calls only `/v1/` paths, and reads the readiness checks from `GET /v1/readiness`.
 
 When the backend adds a new User-authenticated management endpoint, the frontend spec and UI must add the matching workflow before the feature is considered complete.
 
@@ -612,7 +612,7 @@ The frontend calls the backend API only.
 
 Required backend endpoints used directly by the frontend or as browser authentication-flow redirects:
 
-- `GET /readyz`
+- `GET /v1/readiness`
 
 Authentication and current identity:
 

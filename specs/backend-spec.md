@@ -94,6 +94,7 @@ Configuration keys:
 | `encryption.key` | Required unless `encryption.key_env` is set | `base64_32_bytes` | None | Root application encryption key. See `Encryption Key`. |
 | `encryption.key_env` | Required unless `encryption.key` is set | env var name | None | Name of an environment variable containing `encryption.key`. |
 | `http.bind_addr` | No | string | `:8080` | HTTP listen address for the backend process. |
+| `http.metrics_bind_addr` | No | string | Empty | Listen address (`host:port`) of a separate plain-HTTP listener that serves only `GET /metrics`. Empty means no metrics listener and no metrics endpoint. Must differ from `http.bind_addr`. The listener never uses TLS, so bind it to an internal address only and allow only the scraper at the firewall. |
 | `http.require_https` | No | boolean | `true` | Requires effective HTTPS for the normal TCP API. Disable only for local development or isolated test environments. |
 | `http.trusted_proxy_cidrs` | No | string array | Empty | CIDRs for reverse proxies whose forwarded headers may be trusted for client IP and scheme derivation. Empty means forwarded headers are ignored. |
 | `server.public_hostname` | Required when self-certificate sync is enabled | `dns_name` | Empty | Exact public DNS hostname for this Certhub server. Used for Host allowlisting, URL generation, the self-certificate SAN, and future server-hostname features. |
@@ -225,7 +226,7 @@ outbound_http:
 
 #### `certhub-server run`
 
-Summary: Start the Certhub backend HTTP server, embedded web UI, workers, and metrics endpoint.
+Summary: Start the Certhub backend HTTP server, embedded web UI, workers, and the optional metrics listener.
 
 Description and notes:
 
@@ -235,7 +236,7 @@ Description and notes:
 - `certhub-server --help`, `certhub-server help`, and `certhub-server help <command...>` must print command-specific help to stdout and exit `0` without loading config, connecting to PostgreSQL, reading secrets, starting listeners/workers, or mutating state.
 - Every command group and leaf command must support `--help` and `-h`. Examples include `certhub-server run --help`, `certhub-server bootstrap --help`, and `certhub-server bootstrap create-admin --help`.
 - Unknown commands should fail with exit code `2` and include a helpful error. The misspelled `boostrap` form must not be accepted as an alias for `bootstrap`.
-- `run` loads and validates the YAML server config, opens PostgreSQL, starts required workers, serves backend APIs, serves embedded web UI assets, exposes health/readiness/metrics, and handles graceful shutdown.
+- `run` loads and validates the YAML server config, opens PostgreSQL, starts required workers, serves backend APIs, serves embedded web UI assets, exposes health/readiness, starts the metrics listener when `http.metrics_bind_addr` is set, and handles graceful shutdown of both listeners. A failure of either listener stops the process.
 - `run --migrate` must run required migrations before serving API traffic. Plain `run` must check migration status and fail closed before serving API traffic when migrations are pending or the database schema is incompatible with the binary.
 - `run` must acquire any process-level locks needed to prevent unsafe duplicate workers when multiple server replicas are not supported by a specific worker type.
 - `run` must use the same service-layer functions as workers and HTTP handlers.
@@ -412,7 +413,7 @@ The normal TCP API carries bearer tokens, Application tokens, certificate privat
 
 Transport rules:
 
-- When `http.require_https=true`, every normal TCP API endpoint except `/healthz`, `/readyz`, and `/metrics` must require effective HTTPS.
+- When `http.require_https=true`, every normal TCP API endpoint except `/healthz` and `/readyz` must require effective HTTPS. The separate metrics listener (`http.metrics_bind_addr`) is plain HTTP and is not part of the normal TCP API.
 - Effective HTTPS is true when the request is received over a direct TLS connection, or when the socket peer is a configured trusted proxy and a trusted forwarded-proto header says `https`.
 - Requests for secret-bearing endpoints over effective plaintext HTTP must fail before authentication or request-body processing.
 - Deployments that terminate TLS outside Certhub must bind Certhub only to a trusted internal listener and configure `http.trusted_proxy_cidrs` for the TLS-terminating proxies.
@@ -497,7 +498,7 @@ Serving rules:
 - Release builds must embed the built frontend assets into the Go server binary using Go `embed`.
 - The embedded asset set must contain only production frontend build output. It must not include frontend source files, source maps by default, tests, fixtures, local paths, package-manager caches, or development-only assets.
 - The same HTTP listener serves both backend APIs and the web UI.
-- `/v1/...`, `/healthz`, `/readyz`, and `/metrics` are backend routes and must never fall back to `index.html`.
+- `/v1/...`, `/healthz`, `/readyz`, and `/metrics` are backend routes and must never fall back to `index.html`. The public listener does not serve `/metrics`; it returns the unknown-route `404` for it.
 - Unknown backend route prefixes must return backend-style errors, not the frontend application shell. A backend path, or a method on a backend path, that no API route serves returns `404` with error code `invalid_request` and message `Unknown API route.`; it must never return `certificate_not_found`, because Application clients treat that code as a missing certificate.
 - Frontend routes outside backend-reserved prefixes may use SPA fallback to `index.html`, so paths such as `/applications/<id>` can be handled by the CSR router.
 - Static file serving must use the embedded filesystem or another fixed build artifact. It must not serve arbitrary filesystem paths from operator-controlled configuration in production.
@@ -993,7 +994,7 @@ Certificate statuses:
 
 ## Public API
 
-All API responses with bodies must be JSON except archive endpoints, whose successful `200 OK` responses are `application/gzip`, and `/metrics`, whose successful `200 OK` response uses Prometheus text exposition. Conditional `204 No Content` and `304 Not Modified` responses have no body. Certificate PEM values are returned as JSON string fields by TLS material endpoints or as files inside tar.gz archives returned by TLS archive endpoints.
+All API responses with bodies must be JSON except archive endpoints, whose successful `200 OK` responses are `application/gzip`. `GET /metrics` on the separate metrics listener uses Prometheus text exposition; it is not part of the public API. Conditional `204 No Content` and `304 Not Modified` responses have no body. Certificate PEM values are returned as JSON string fields by TLS material endpoints or as files inside tar.gz archives returned by TLS archive endpoints.
 
 All mutating requests must write audit events.
 
@@ -1065,7 +1066,7 @@ Rules:
 | --- | --- | --- |
 | `GET` | `/healthz` | Return liveness for the backend process. |
 | `GET` | `/readyz` | Return readiness for serving API traffic. |
-| `GET` | `/metrics` | Expose Prometheus metrics for internal scraping. |
+| `GET` | `/v1/readiness` | Return the readiness checks of this server to a logged-in User. |
 | `POST` | `/v1/auth/login` | Exchange User email/password for a User access token. |
 | `POST` | `/v1/auth/password-2fa/setup` | Start TOTP setup for the current User. |
 | `POST` | `/v1/auth/password-2fa/confirm` | Confirm TOTP setup for the current User. |
@@ -1164,7 +1165,8 @@ Description and notes:
 - Must not require authentication.
 - Checks PostgreSQL connectivity, migration compatibility, encryption key availability, and required process configuration.
 - Does not require DNS providers or ACME to be healthy, because temporary provider failures should not remove all API capacity.
-- Must not return secrets or decrypted values.
+- Returns only the ready flag. It must not return check names, secrets, or decrypted values. `GET /v1/readiness` returns the checks to a logged-in User.
+- The `503` body is `{"ready": false}`, not the standard error envelope. It is the only error response with a different body. The request log and `certhub_http_requests_total` record error code `service_unavailable`.
 
 ```http
 GET /readyz
@@ -1176,8 +1178,34 @@ Request body: None.
 
 Expected responses:
 
-- `200 OK`: backend is ready.
-- `503 Service Unavailable`: backend is not ready; response includes non-secret failed check names.
+- `200 OK`: backend is ready; body `{"ready": true}`.
+- `503 Service Unavailable`: backend is not ready; body `{"ready": false}`.
+
+#### GET /v1/readiness
+
+Summary: Return the readiness checks of this server to a logged-in User.
+
+Description and notes:
+
+- Requires a User access token. Any logged-in User can read it; an Application token gets `403 user_token_required`.
+- Uses the same checks as `/readyz`. Check names and statuses are redacted like other public values.
+- Returns `200 OK` also when a check failed, so the web UI can show the failed check.
+- Used by the "Service health" card on the web UI Overview page.
+
+```http
+GET /v1/readiness
+Authorization: Bearer <user-access-token>
+```
+
+Query params: None.
+
+Request body: None.
+
+Expected responses:
+
+- `200 OK`: `{"ready": <bool>, "checks": [{"name": "postgresql", "status": "ok"}, ...]}`. A check status is `ok`, `failed`, or `pending`.
+- `401 Unauthorized`: missing, invalid, or expired token.
+- `403 Forbidden`: an Application token or a disabled User.
 
 #### GET /metrics
 
@@ -1186,8 +1214,10 @@ Summary: Expose Prometheus metrics for internal scraping.
 Description and notes:
 
 - Intended for internal monitoring only.
+- Served only on the separate plain-HTTP listener at `http.metrics_bind_addr`. When that value is not set, no listener serves metrics. The public listener (`http.bind_addr`) never serves `/metrics`.
+- The metrics listener serves only `GET /metrics`: other methods get `405`, other paths get `404`. It does no Host or HTTPS check and writes no request log.
 - Must not expose private keys, raw tokens, DNS provider credentials, decrypted values, or raw domain lists as high-cardinality labels.
-- Deployments must protect this endpoint by network policy, reverse-proxy auth, or binding it to an internal listener.
+- Deployments must bind the metrics listener to an internal address and allow only the scraper at the firewall.
 
 ```http
 GET /metrics
@@ -3455,8 +3485,8 @@ Certhub must expose enough operational signal to detect certificate expiry risk,
 Health and metrics endpoints:
 
 - `GET /healthz` is a liveness endpoint and must be cheap, unauthenticated, and dependency-light.
-- `GET /readyz` is a readiness endpoint and must check PostgreSQL connectivity, migration compatibility, encryption key availability, and required process configuration.
-- `GET /metrics` exposes Prometheus metrics for internal scraping and must not expose secrets or high-cardinality raw domain labels.
+- `GET /readyz` is a readiness endpoint and must check PostgreSQL connectivity, migration compatibility, encryption key availability, and required process configuration. It returns only the ready flag; `GET /v1/readiness` returns the checks to a logged-in User.
+- `GET /metrics` exposes Prometheus metrics for internal scraping only on the separate `http.metrics_bind_addr` listener and must not expose secrets or high-cardinality raw domain labels.
 
 Logging requirements:
 
@@ -4392,7 +4422,7 @@ Required backend scenarios:
 - HTTPS enforcement tests include large and malformed request bodies and prove body parsing, authentication, and handler side effects do not run before plaintext rejection.
 - Forwarded client IP and scheme headers are ignored from untrusted peers and accepted only from configured trusted proxies.
 - Trusted-proxy tests cover malformed chains, mixed IPv4/IPv6 hops, conflicting `Forwarded` and `X-Forwarded-*` headers, and proxy peers outside every configured CIDR.
-- Embedded web UI serves `/` and frontend routes through `index.html` while `/v1/...`, `/healthz`, `/readyz`, and `/metrics` never use SPA fallback.
+- Embedded web UI serves `/` and frontend routes through `index.html` while `/v1/...`, `/healthz`, `/readyz`, and `/metrics` never use SPA fallback. The public listener returns the unknown-route `404` for `/metrics`.
 - Unknown API/backend route prefixes return backend-style errors instead of frontend HTML: `404` with error code `invalid_request` and message `Unknown API route.`, never `certificate_not_found`. Unknown sub-routes under authenticated API areas authenticate the User first, so unauthenticated requests still get `401`.
 - Reserved backend prefixes return backend errors even when requests send browser-like `Accept: text/html` headers.
 - Embedded static serving forbids directory listings and cannot read arbitrary filesystem paths from operator-controlled configuration.
@@ -4612,6 +4642,7 @@ Required backend scenarios:
 - All JSON error responses use the standard error envelope with stable `error.code`, `retryable`, `retry_after_seconds`, and non-secret `details`.
 - Retryable errors with `retry_after_seconds` also set the HTTP `Retry-After` header.
 - `/healthz` returns liveness without external dependency checks.
-- `/readyz` reports readiness failures for PostgreSQL, migration compatibility, encryption key, and required process configuration without exposing secrets.
-- `/metrics` exposes required Prometheus metrics without private keys, raw tokens, credentials, or high-cardinality raw domain labels.
+- `/readyz` reports readiness failures for PostgreSQL, migration compatibility, encryption key, and required process configuration with only the ready flag: no check names and no secrets.
+- `/v1/readiness` returns the checks only to a logged-in User, with `200` also when a check failed.
+- `/metrics` is served only on the `http.metrics_bind_addr` listener and exposes required Prometheus metrics without private keys, raw tokens, credentials, or high-cardinality raw domain labels.
 - Structured logs redact private keys, raw tokens, passwords, DNS provider credentials, ACME account keys, and encrypted payloads.

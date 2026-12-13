@@ -12,10 +12,12 @@ const doc = JSON.parse(fs.readFileSync(bundlePath, 'utf8'));
 const failures = [];
 
 const methods = new Set(['get', 'post', 'put', 'patch', 'delete', 'options', 'head']);
+// GET /metrics is not a public operation: only the separate
+// http.metrics_bind_addr listener serves it.
 const expectedOperations = new Set([
   'GET /healthz',
   'GET /readyz',
-  'GET /metrics',
+  'GET /v1/readiness',
   'POST /v1/auth/login',
   'POST /v1/auth/password-2fa/setup',
   'POST /v1/auth/password-2fa/confirm',
@@ -237,6 +239,9 @@ for (const entry of entries) {
     assertJsonContentExamples(label, `${status} response`, response?.content, responseValue);
 
     if (!/^[45]/.test(status)) continue;
+    // The readiness probe returns {"ready": false} with 503, not the error
+    // envelope. This is the only exception.
+    if (label === 'GET /readyz' && status === '503') continue;
     const media = response?.content?.['application/json'];
     if (!media?.schema || !isStandardErrorSchema(media.schema)) {
       fail(`${label} ${status} response does not use the standard JSON error envelope`);
@@ -253,7 +258,6 @@ for (const entry of entries) {
   } else if (
     p === '/healthz' ||
     p === '/readyz' ||
-    p === '/metrics' ||
     p === '/v1/auth/login' ||
     p === '/v1/auth/oidc/login' ||
     p === '/v1/auth/oidc/callback' ||

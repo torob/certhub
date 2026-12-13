@@ -12,7 +12,7 @@ servers:
     description: Same-origin Certhub server
 tags:
   - name: Health
-    description: Liveness, readiness, and metrics endpoints.
+    description: Liveness and readiness endpoints. GET /metrics is not on this API; it is served only on the separate http.metrics_bind_addr listener.
   - name: Authentication
     description: User login, OIDC handoff, session refresh, logout, and password 2FA.
   - name: Sync
@@ -60,6 +60,7 @@ paths:
       tags: [Health]
       operationId: getReadyz
       summary: Return readiness for serving API traffic.
+      description: Used by load balancers and readiness probes. Returns only the ready flag. The check names are returned only by GET /v1/readiness, which needs a User login. The 503 body is not the standard error envelope.
       security: []
       responses:
         '200':
@@ -67,6 +68,54 @@ paths:
           headers:
             X-Request-ID:
               $ref: '#/components/headers/XRequestID'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            Pragma:
+              $ref: '#/components/headers/PragmaNoCache'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadyResponse'
+              examples:
+                ready:
+                  $ref: '#/components/examples/ReadyResponse'
+        '503':
+          description: Backend is not ready.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            Pragma:
+              $ref: '#/components/headers/PragmaNoCache'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadyResponse'
+              examples:
+                notReady:
+                  $ref: '#/components/examples/NotReadyResponse'
+
+  /v1/readiness:
+    parameters:
+      - $ref: '#/components/parameters/XRequestID'
+    get:
+      tags: [Health]
+      operationId: getReadiness
+      summary: Return the readiness checks of this server.
+      description: Any logged-in User can read it. Returns 200 also when a check failed; ready is then false and the failed check has status failed or pending.
+      security:
+        - UserBearerAuth: []
+      responses:
+        '200':
+          description: Readiness checks.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            Pragma:
+              $ref: '#/components/headers/PragmaNoCache'
           content:
             application/json:
               schema:
@@ -74,27 +123,10 @@ paths:
               examples:
                 ready:
                   $ref: '#/components/examples/ReadinessResponse'
-        '503':
-          $ref: '#/components/responses/ServiceUnavailable'
-
-  /metrics:
-    parameters:
-      - $ref: '#/components/parameters/XRequestID'
-    get:
-      tags: [Health]
-      operationId: getMetrics
-      summary: Expose Prometheus metrics for internal scraping.
-      security: []
-      responses:
-        '200':
-          description: Prometheus text exposition.
-          headers:
-            X-Request-ID:
-              $ref: '#/components/headers/XRequestID'
-          content:
-            text/plain; version=0.0.4:
-              schema:
-                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
 
   /v1/auth/login:
     parameters:
@@ -3907,7 +3939,6 @@ components:
         - $ref: '#/components/schemas/ApplicationBusyDetails'
         - $ref: '#/components/schemas/ApplicationActiveCertificatesDetails'
         - $ref: '#/components/schemas/DNSProviderZoneConflictDetails'
-        - $ref: '#/components/schemas/ReadinessErrorDetails'
     EmptyErrorDetails:
       type: object
       additionalProperties: false
@@ -4050,15 +4081,6 @@ components:
         conflict_dns_provider_id:
           type: string
           format: uuid
-    ReadinessErrorDetails:
-      type: object
-      additionalProperties: false
-      required: [checks]
-      properties:
-        checks:
-          type: array
-          items:
-            $ref: '#/components/schemas/ReadinessCheck'
 
     PageMeta:
       type: object
@@ -4083,6 +4105,13 @@ components:
         status:
           type: string
           enum: [ok]
+    ReadyResponse:
+      type: object
+      additionalProperties: false
+      required: [ready]
+      properties:
+        ready:
+          type: boolean
     ReadinessResponse:
       type: object
       additionalProperties: false
@@ -4101,10 +4130,10 @@ components:
       properties:
         name:
           type: string
-          enum: [postgresql, migrations, encryption_key, process_configuration]
+          enum: [postgresql, migrations, encryption_key, process_configuration, tls_certificate, server_self_certificate]
         status:
           type: string
-          enum: [ok, failed]
+          enum: [ok, failed, pending]
         message:
           type: string
           maxLength: 1024
@@ -5883,6 +5912,12 @@ components:
     HealthResponse:
       value:
         status: ok
+    ReadyResponse:
+      value:
+        ready: true
+    NotReadyResponse:
+      value:
+        ready: false
     ReadinessResponse:
       value:
         ready: true

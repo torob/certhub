@@ -65,36 +65,112 @@ func TestHealthAndRequestID(t *testing.T) {
 	}
 }
 
-func TestReadyzFailureUsesErrorEnvelope(t *testing.T) {
-	handler := New(testConfig(t, ""), WithReadinessChecker(staticReadiness{
-		{Name: "postgresql", Status: "failed"},
-		{Name: "migrations", Status: "ok"},
-		{Name: "encryption_key", Status: "ok"},
-		{Name: "process_configuration", Status: "ok"},
-	})).Handler()
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
-
-	if rec.Code != http.StatusServiceUnavailable {
+// assertReadyzBody checks that /readyz returns only the ready flag: no check
+// names, no error envelope.
+func assertReadyzBody(t *testing.T, rec *httptest.ResponseRecorder, wantStatus int, wantReady bool) {
+	t.Helper()
+	if rec.Code != wantStatus {
 		t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
 	}
-	var body map[string]map[string]any
+	var body map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
-	if body["error"]["code"] != "service_unavailable" {
-		t.Fatalf("body = %#v", body)
+	if len(body) != 1 || body["ready"] != wantReady {
+		t.Fatalf("body = %s, want only {\"ready\": %t}", rec.Body.String(), wantReady)
 	}
 	if rec.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("missing no-store header")
 	}
+	if rec.Header().Get("Retry-After") != "" {
+		t.Fatalf("Retry-After = %q", rec.Header().Get("Retry-After"))
+	}
+}
+
+func TestReadyzReturnsOnlyReadyFlag(t *testing.T) {
+	server := New(testConfig(t, ""), WithReadinessChecker(staticReadiness{
+		{Name: "postgresql", Status: "ok"},
+		{Name: "migrations", Status: "ok"},
+		{Name: "encryption_key", Status: "ok"},
+		{Name: "process_configuration", Status: "ok"},
+	}))
+	rec := httptest.NewRecorder()
+	server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	assertReadyzBody(t, rec, http.StatusOK, true)
+}
+
+func TestReadyzFailureReturnsOnlyReadyFlag(t *testing.T) {
+	var logs bytes.Buffer
+	server := New(testConfig(t, ""), WithLogWriter(&logs), WithReadinessChecker(staticReadiness{
+		{Name: "postgresql", Status: "failed"},
+		{Name: "migrations", Status: "ok"},
+		{Name: "encryption_key", Status: "ok"},
+		{Name: "process_configuration", Status: "ok"},
+	}))
+	rec := httptest.NewRecorder()
+	server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	assertReadyzBody(t, rec, http.StatusServiceUnavailable, false)
+	if strings.Contains(rec.Body.String(), "postgresql") {
+		t.Fatalf("readyz shows a check name: %s", rec.Body.String())
+	}
+
+	// The request log and the request counter still mark the failure.
+	events := decodeLogEvents(t, logs.String())
+	if len(events) != 1 || events[0]["status"] != float64(http.StatusServiceUnavailable) || events[0]["error_code"] != "service_unavailable" {
+		t.Fatalf("events = %#v", events)
+	}
+	metrics := httptest.NewRecorder()
+	server.MetricsHandler().ServeHTTP(metrics, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if !strings.Contains(metrics.Body.String(), `certhub_http_requests_total{method="GET",path="/readyz",status="503",error_code="service_unavailable"} 1`) {
+		t.Fatalf("metrics = %s", metrics.Body.String())
+	}
+}
+
+func TestPublicListenerDoesNotServeMetrics(t *testing.T) {
+	handler := New(testConfig(t, "")).Handler()
+	for _, accept := range []string{"", "text/html"} {
+		req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		if accept != "" {
+			req.Header.Set("Accept", accept)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		assertUnknownRoute(t, rec)
+		if strings.Contains(rec.Body.String(), "certhub_http_requests_total") {
+			t.Fatalf("public listener served metrics: %s", rec.Body.String())
+		}
+	}
+}
+
+func TestMetricsHandlerServesOnlyGetMetrics(t *testing.T) {
+	handler := New(testConfig(t, "")).MetricsHandler()
+	for _, tc := range []struct {
+		method, path string
+		status       int
+	}{
+		{http.MethodPost, "/metrics", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/", http.StatusNotFound},
+		{http.MethodGet, "/healthz", http.StatusNotFound},
+		{http.MethodGet, "/readyz", http.StatusNotFound},
+		{http.MethodGet, "/v1/readiness", http.StatusNotFound},
+		{http.MethodGet, "/metrics/extra", http.StatusNotFound},
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code != tc.status {
+			t.Fatalf("%s %s status = %d body = %s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+		if tc.status == http.StatusMethodNotAllowed && rec.Header().Get("Allow") != http.MethodGet {
+			t.Fatalf("Allow = %q", rec.Header().Get("Allow"))
+		}
+	}
 }
 
 func TestMetricsEndpoint(t *testing.T) {
-	handler := New(testConfig(t, "")).Handler()
-	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	server := New(testConfig(t, ""))
+	server.Handler().ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	server.MetricsHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d", rec.Code)
@@ -105,8 +181,11 @@ func TestMetricsEndpoint(t *testing.T) {
 	if strings.Contains(rec.Body.String(), "secret") {
 		t.Fatalf("metrics leaked unexpected secret-like string: %s", rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), "certhub_http_requests_total") {
+	if !strings.Contains(rec.Body.String(), `certhub_http_requests_total{method="GET",path="/healthz",status="200",error_code=""} 1`) {
 		t.Fatalf("metrics body = %s", rec.Body.String())
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("missing no-store header")
 	}
 }
 
@@ -116,7 +195,7 @@ func TestMetricsReadinessGaugeReflectsCheckerFailure(t *testing.T) {
 		{Name: "migrations", Status: "ok"},
 		{Name: "encryption_key", Status: "ok"},
 		{Name: "process_configuration", Status: "ok"},
-	})).Handler()
+	})).MetricsHandler()
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 
@@ -474,7 +553,7 @@ http:
 		{Name: "process_configuration", Status: "ok"},
 	})).Handler()
 
-	for _, path := range []string{"/healthz", "/readyz", "/metrics"} {
+	for _, path := range []string{"/healthz", "/readyz"} {
 		t.Run(path, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, path, nil)
 			req.Host = "probe.internal"
@@ -774,10 +853,12 @@ http:
 
 func TestHTTPErrorReadinessAndMetricsRedactionCanary(t *testing.T) {
 	const canary = "cth_uat_v1_SECRET_CANARY_TOKEN"
-	handler := New(testConfig(t, ""), WithReadinessChecker(staticReadiness{
+	authSvc, userToken := testUserAuthService(t)
+	server := New(testConfig(t, ""), WithIdentityServices(authSvc, nil), WithReadinessChecker(staticReadiness{
 		{Name: "postgresql", Status: canary},
 		{Name: canary, Status: "failed"},
-	})).Handler()
+	}))
+	handler := server.Handler()
 
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
@@ -794,7 +875,15 @@ func TestHTTPErrorReadinessAndMetricsRedactionCanary(t *testing.T) {
 	}
 
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	req = httptest.NewRequest(http.MethodGet, "/v1/readiness", nil)
+	req.Header.Set("Authorization", "Bearer "+userToken)
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), canary) {
+		t.Fatalf("readiness status = %d, leaked canary or failed: %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	server.MetricsHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	if strings.Contains(rec.Body.String(), canary) {
 		t.Fatalf("metrics leaked canary: %s", rec.Body.String())
 	}

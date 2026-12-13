@@ -56,7 +56,11 @@ type EncryptionConfig struct {
 }
 
 type HTTPConfig struct {
-	BindAddr          string
+	BindAddr string
+	// MetricsBindAddr is the listen address of the separate plain-HTTP
+	// listener that serves only GET /metrics. Empty means no metrics
+	// listener. The public listener on BindAddr never serves /metrics.
+	MetricsBindAddr   string
 	RequireHTTPS      bool
 	TrustedProxyCIDRs []netip.Prefix
 }
@@ -183,6 +187,7 @@ type rawEncryption struct {
 
 type rawHTTP struct {
 	BindAddr          string   `yaml:"bind_addr"`
+	MetricsBindAddr   string   `yaml:"metrics_bind_addr"`
 	RequireHTTPS      *bool    `yaml:"require_https"`
 	TrustedProxyCIDRs []string `yaml:"trusted_proxy_cidrs"`
 }
@@ -382,6 +387,15 @@ func normalize(raw rawConfig, path string, env func(string) (string, bool)) (*Co
 
 	if raw.HTTP.BindAddr != "" {
 		cfg.HTTP.BindAddr = raw.HTTP.BindAddr
+	}
+	if raw.HTTP.MetricsBindAddr != "" {
+		if err := validateListenAddr(raw.HTTP.MetricsBindAddr); err != nil {
+			return nil, fieldError("http.metrics_bind_addr", err.Error())
+		}
+		if raw.HTTP.MetricsBindAddr == cfg.HTTP.BindAddr {
+			return nil, fieldError("http.metrics_bind_addr", "must be different from http.bind_addr")
+		}
+		cfg.HTTP.MetricsBindAddr = raw.HTTP.MetricsBindAddr
 	}
 	if raw.HTTP.RequireHTTPS != nil {
 		cfg.HTTP.RequireHTTPS = *raw.HTTP.RequireHTTPS
@@ -598,6 +612,19 @@ func resolveSecret(field, inline, envName string, env func(string) (string, bool
 		return "", fieldError(field, err.Error())
 	}
 	return value, nil
+}
+
+// validateListenAddr checks a "host:port" listen address. The host can be
+// empty (all interfaces). The port must be a number from 0 to 65535.
+func validateListenAddr(value string) error {
+	_, port, err := net.SplitHostPort(value)
+	if err != nil {
+		return errors.New(`must be a "host:port" listen address, for example "127.0.0.1:9090"`)
+	}
+	if n, err := strconv.Atoi(port); err != nil || n < 0 || n > 65535 {
+		return errors.New("must use a numeric port from 0 to 65535")
+	}
+	return nil
 }
 
 func positiveInt(field string, raw *int, target *int) error {
@@ -980,7 +1007,7 @@ func stringField(path string) bool {
 	}
 	switch path {
 	case "database.url", "database.url_env", "encryption.key", "encryption.key_env",
-		"http.bind_addr", "server.public_hostname", "tls.cert_file", "tls.key_file",
+		"http.bind_addr", "http.metrics_bind_addr", "server.public_hostname", "tls.cert_file", "tls.key_file",
 		"self_certificate.output_dir", "self_certificate.issuer", "self_certificate.key_type",
 		"log.level", "outbound_http.acme.proxy",
 		"outbound_http.dns_providers.cloudflare.proxy", "outbound_http.dns_providers.arvancloud.proxy",

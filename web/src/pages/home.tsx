@@ -64,7 +64,7 @@ export function HomePage(props: PageProps) {
         </div>
         <div className="stack">
           {admin ? <SetupCard issuers={issuers} providers={providers} /> : <AccessCard apps={apps} />}
-          <Card title="Service health" sub="From the /readyz check" flush>
+          <Card title="Service health" sub="Readiness checks of this server" flush>
             {initialLoading(ready) ? <Loading /> : (ready.data?.checks || []).length ? (ready.data?.checks || []).map((check) => (
               <div key={check.name} className="check-row">
                 {check.status === "ok" ? <CheckCircle2 size={16} className="tone-text-ok" aria-hidden="true" /> : <XCircle size={16} className="tone-text-bad" aria-hidden="true" />}

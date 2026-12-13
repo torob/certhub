@@ -51,7 +51,8 @@ auth:
 		Config:          cfg.Auth,
 	})
 	var logs bytes.Buffer
-	handler := New(cfg, WithIdentityServices(authSvc, nil), WithLogWriter(&logs)).Handler()
+	server := New(cfg, WithIdentityServices(authSvc, nil), WithLogWriter(&logs))
+	handler := server.Handler()
 	login := func(ctx context.Context, password string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "/v1/auth/login", strings.NewReader(`{"email":"`+user.Email+`","password":"`+password+`"}`)).WithContext(ctx)
 		rec := httptest.NewRecorder()
@@ -86,7 +87,7 @@ auth:
 	assertErrorCode(t, login(context.Background(), "wrong horse battery staple"), http.StatusUnauthorized, "invalid_credentials")
 
 	metrics := httptest.NewRecorder()
-	handler.ServeHTTP(metrics, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	server.MetricsHandler().ServeHTTP(metrics, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	if !strings.Contains(metrics.Body.String(), `certhub_http_requests_total{method="POST",path="/v1/*",status="499",error_code=""} 6`) {
 		t.Fatalf("metrics = %s", metrics.Body.String())
 	}

@@ -27,12 +27,12 @@ test("checked URLs remain absolute when passed to fetch", () => {
   }
 });
 
-test("readiness requests reach this server's /readyz endpoint", () => {
-  assert.equal(apiRequestURL("/readyz", origin), "https://certhub.example/readyz");
+test("readiness requests reach this server's /v1/readiness endpoint", () => {
+  assert.equal(apiRequestURL("/v1/readiness", origin), "https://certhub.example/v1/readiness");
 });
 
-test("only the exact /readyz path is allowed outside the API prefix", () => {
-  for (const path of ["//evil.example/readyz", "https://evil.example/readyz", "https://user:pass@certhub.example/readyz", "/readyz/../metrics", "/readyz/../x", "/readyz/", "/readyz/extra", "/readyz?x=1", "/readyz#x", "/%72eadyz", "/v1/../readyz/../metrics", "/healthz", "/metrics"]) {
+test("no path outside the API prefix is allowed, also not the operational endpoints", () => {
+  for (const path of ["/readyz", "//evil.example/readyz", "https://evil.example/readyz", "/readyz?x=1", "/v1/../readyz", "/healthz", "/metrics", "/v1/../metrics"]) {
     assert.throws(() => apiRequestURL(path, origin), path);
   }
 });
