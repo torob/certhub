@@ -6,7 +6,7 @@ export PATH := $(CODEX_TOOLS)/bin:$(PATH)
 
 LOCAL_GO := $(CODEX_TOOLS)/go/1.27.5/bin/go
 LOCAL_GOFMT := $(CODEX_TOOLS)/go/1.27.5/bin/gofmt
-LOCAL_NODE_DIR := $(CODEX_TOOLS)/node/26.15.0/bin
+LOCAL_NODE_DIR := $(CODEX_TOOLS)/node/26.15.1/bin
 LOCAL_NODE := $(LOCAL_NODE_DIR)/node
 LOCAL_NPM := $(LOCAL_NODE_DIR)/npm
 LOCAL_HELM := $(CODEX_TOOLS)/helm/4.3.3/linux-amd64/helm

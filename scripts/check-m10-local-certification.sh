@@ -16,7 +16,7 @@ local_go="$CODEX_TOOLS/go/1.27.5/bin/go"
 if [ ! -x "$local_go" ]; then
   local_go="go"
 fi
-export PATH="$CODEX_TOOLS/go/1.27.5/bin:$CODEX_TOOLS/node/26.15.0/bin:$CODEX_TOOLS/helm/4.3.3/linux-amd64:$CODEX_TOOLS/bin:$PATH"
+export PATH="$CODEX_TOOLS/go/1.27.5/bin:$CODEX_TOOLS/node/26.15.1/bin:$CODEX_TOOLS/helm/4.3.3/linux-amd64:$CODEX_TOOLS/bin:$PATH"
 export GOCACHE="${GOCACHE:-$HOME/.cache/go-build}"
 export GOPATH="${GOPATH:-$HOME/go}"
 export GOMODCACHE="${GOMODCACHE:-$HOME/go/pkg/mod}"

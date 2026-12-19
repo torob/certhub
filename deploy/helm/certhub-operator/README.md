@@ -323,10 +323,10 @@ kubectl --namespace argocd patch configmap argocd-cm \
 ```
 
 Restarting Argo CD is not normally required because it watches its ConfigMap.
-The customization can be checked locally with the Argo CD `v3.4.2` CLI:
+The customization can be checked locally with the Argo CD `v3.6.7` CLI:
 
 ```bash
-ARGOCD_BIN=/path/to/argocd-v3.4.2 test/argocd-health/check.sh
+ARGOCD_BIN=/path/to/argocd-v3.6.7 test/argocd-health/check.sh
 ```
 
 For `secretDeletionPolicy: Delete`, the generated Secret appears beneath its

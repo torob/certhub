@@ -12,8 +12,8 @@ if ! command -v "$argocd_bin" >/dev/null 2>&1; then
 fi
 
 version="$($argocd_bin version --client --short)"
-if [[ "$version" != argocd:\ v3.4.2+* ]]; then
-  echo "Argo CD CLI v3.4.2 is required, got: $version" >&2
+if [[ "$version" != argocd:\ v3.6.7+* ]]; then
+  echo "Argo CD CLI v3.6.7 is required, got: $version" >&2
   exit 1
 fi
 

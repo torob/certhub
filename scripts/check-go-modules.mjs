@@ -27,7 +27,7 @@ const approvedDirectRequires = versionMap({
   "github.com/skip2/go-qrcode": "v0.0.0-20200617195104-da1b6568686e",
   "github.com/spf13/cobra": "v1.10.2",
   "go.yaml.in/yaml/v4": "v4.0.0",
-  "golang.org/x/crypto": "v0.61.0",
+  "golang.org/x/crypto": "v0.62.0",
   "golang.org/x/net": "v0.65.0"
 });
 
@@ -44,7 +44,7 @@ const approvedCompiledModules = versionMap({
   "github.com/spf13/pflag": "v1.1.0",
   "go.uber.org/multierr": "v1.11.0",
   "go.yaml.in/yaml/v4": "v4.0.0",
-  "golang.org/x/crypto": "v0.61.0",
+  "golang.org/x/crypto": "v0.62.0",
   "golang.org/x/net": "v0.65.0",
   "golang.org/x/sync": "v0.25.0",
   "golang.org/x/sys": "v0.51.0",
