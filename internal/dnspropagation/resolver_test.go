@@ -698,9 +698,9 @@ type squidProxy struct {
 
 func buildSquidTestImage(t *testing.T, docker string) string {
 	t.Helper()
-	image := "certhub-squid-real-proxy-test:ubuntu-24.04"
+	image := "certhub-squid-real-proxy-test:ubuntu-26.04"
 	dir := t.TempDir()
-	dockerfile := []byte(`FROM ubuntu:24.04
+	dockerfile := []byte(`FROM ubuntu:26.04
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends squid-openssl ca-certificates && rm -rf /var/lib/apt/lists/*
 `)
 	if err := os.WriteFile(filepath.Join(dir, "Dockerfile"), dockerfile, 0o600); err != nil {
