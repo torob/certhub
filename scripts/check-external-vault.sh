@@ -22,7 +22,7 @@ if ! command -v docker >/dev/null 2>&1; then
   exit 1
 fi
 
-image="${CERTHUB_VAULT_IMAGE:-hashicorp/vault:2.2.2}"
+image="${CERTHUB_VAULT_IMAGE:-hashicorp/vault:2.2.3}"
 container="certhub-external-vault-$$"
 token="certhub-external-vault-root"
 

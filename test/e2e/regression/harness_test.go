@@ -29,7 +29,7 @@ import (
 const (
 	pebbleImage       = "ghcr.io/letsencrypt/pebble:2.10.3"
 	challtestsrvImage = "ghcr.io/letsencrypt/pebble-challtestsrv:2.10.3"
-	vaultImage        = "hashicorp/vault:2.2.2"
+	vaultImage        = "hashicorp/vault:2.2.3"
 
 	pebbleACMEAddr       = "127.0.0.1:14000"
 	pebbleManagementAddr = "127.0.0.1:15000"
