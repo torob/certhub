@@ -138,7 +138,7 @@ if (pkg.overrides) {
     "@redocly/openapi-core": "1.34.25",
     "brace-expansion": "5.1.6",
     "js-yaml": "4.3.3",
-    "minimatch": "11.0.22",
+    "minimatch": "11.0.23",
     "postcss": "8.5.35"
   };
   for (const [name, spec] of Object.entries(pkg.overrides)) {
