@@ -14,7 +14,7 @@ Create the environment file and replace the placeholder values:
 ```bash
 cd deploy/docker/compose
 test -e .env || install -m 0600 example.env .env
-docker run --rm ghcr.io/torob/certhub-server:0.17.1 generate-encryption-key
+docker run --rm ghcr.io/torob/certhub-server:0.18.0 generate-encryption-key
 ```
 
 Set `CERTHUB_ENCRYPTION_KEY` in `.env` to the generated value and choose a
