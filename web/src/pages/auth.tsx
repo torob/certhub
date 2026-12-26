@@ -1,6 +1,6 @@
 import { CheckCircle2, Lock, LogIn, ShieldCheck } from "lucide-react";
 import { useEffect, useState } from "react";
-import { api, newLoginSession, oidcLoginEnabled, saveSession, type Session } from "../lib/session";
+import { api, newLoginSession, oidcLoginEnabled, openOIDCLogin, saveSession, type Session } from "../lib/session";
 import { errorText } from "../lib/data";
 import { absTime, label, relTime } from "../lib/format";
 import { useAsync } from "../lib/hooks";
@@ -129,7 +129,7 @@ export function LoginPage(props: { onLogin: (session: Session) => void; notice?:
         {info ? <Callout tone="ok" title={info} /> : null}
         {showOIDC ? (
           <>
-            <button type="button" className="btn block" onClick={() => (window.location.href = "/v1/auth/oidc/login")}><LogIn size={16} aria-hidden="true" />Continue with SSO</button>
+            <button type="button" className="btn block" onClick={openOIDCLogin}><LogIn size={16} aria-hidden="true" />Continue with SSO</button>
             {passwordDisabled ? null : <div className="divider">or with a password</div>}
           </>
         ) : null}

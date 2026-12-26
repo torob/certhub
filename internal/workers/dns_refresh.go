@@ -11,6 +11,11 @@ import (
 	"github.com/torob/certhub/internal/dnsproviders"
 )
 
+// dnsRefreshJobTimeout is shorter than the job lease of 5 minutes. A provider
+// that does not answer cannot hold a worker, and the job runs again after its
+// lease ends.
+const dnsRefreshJobTimeout = 4 * time.Minute
+
 type DNSRefreshService interface {
 	CompleteNextRefreshJob(context.Context, string) (dnsproviders.RefreshJob, bool, error)
 }
@@ -99,7 +104,9 @@ func runDNSRefreshWorker(ctx context.Context, service DNSRefreshService, pollInt
 }
 
 func completeOneDNSRefreshJob(ctx context.Context, service DNSRefreshService, workerID string) (bool, error) {
-	_, processed, err := service.CompleteNextRefreshJob(ctx, workerID)
+	jobCtx, cancel := context.WithTimeout(ctx, dnsRefreshJobTimeout)
+	defer cancel()
+	_, processed, err := service.CompleteNextRefreshJob(jobCtx, workerID)
 	if err != nil {
 		if ctx.Err() != nil {
 			return false, nil

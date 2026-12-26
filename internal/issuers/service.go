@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/torob/certhub/internal/acme"
 	"github.com/torob/certhub/internal/audit"
@@ -22,9 +23,15 @@ var (
 	ErrUpstreamDependency       = errors.New("upstream dependency failed")
 )
 
+// acmeRegistrationTimeout bounds the whole ACME account registration. Without
+// it, the CA decides how long the request waits: it chooses the Retry-After
+// time between the attempts.
+const acmeRegistrationTimeout = time.Minute
+
 type Store interface {
 	Create(context.Context, CreateIssuerParams) (Issuer, error)
 	Get(context.Context, string) (Issuer, error)
+	GetByName(context.Context, string) (Issuer, error)
 	GetForUpdate(context.Context, string) (Issuer, error)
 	List(context.Context, ListIssuersParams) ([]Issuer, error)
 	Count(context.Context, ListIssuersParams) (int64, error)
@@ -42,6 +49,9 @@ type Actor struct {
 	ID         string
 	GlobalRole users.GlobalRole
 	System     bool
+	// SessionID is the session of an authenticated User. A write checks that
+	// it is still active. System actors have no session.
+	SessionID string
 }
 
 type AuditContext struct {
@@ -118,16 +128,22 @@ func (s *Service) GetIssuer(ctx context.Context, actor Actor, id string) (Issuer
 }
 
 func (s *Service) CreateIssuer(ctx context.Context, actor Actor, params CreateIssuerParams, auditCtx AuditContext) (Issuer, error) {
-	if params.Type == TypeVault {
-		if err := s.prepareVaultCreate(ctx, actor, &params); err != nil {
-			return Issuer{}, err
-		}
-	} else if params.Vault != nil {
-		return Issuer{}, ErrInvalidRequest
+	var account CreateACMEAccountParams
+	var err error
+	switch {
+	case params.Type == TypeVault:
+		err = s.prepareVaultCreate(ctx, actor, &params)
+	case params.Vault != nil:
+		err = ErrInvalidRequest
+	default:
+		account, err = s.prepareACMECreate(ctx, actor, &params)
+	}
+	if err != nil {
+		return Issuer{}, err
 	}
 	var result Issuer
-	err := s.withWriteTx(ctx, func(txsvc *Service) error {
-		issuer, err := txsvc.createIssuer(ctx, actor, params, auditCtx)
+	err = s.withWriteTx(ctx, actor, func(txsvc *Service, actor Actor) error {
+		issuer, err := txsvc.createIssuer(ctx, actor, params, account, auditCtx)
 		if err == nil {
 			result = issuer
 		}
@@ -136,65 +152,111 @@ func (s *Service) CreateIssuer(ctx context.Context, actor Actor, params CreateIs
 	return result, err
 }
 
-func (s *Service) createIssuer(ctx context.Context, actor Actor, params CreateIssuerParams, auditCtx AuditContext) (Issuer, error) {
+// prepareACMECreate checks a new ACME issuer, registers its account at the CA,
+// and seals the account key. It runs before the write transaction, so no
+// database connection waits for a CA that the caller chooses.
+func (s *Service) prepareACMECreate(ctx context.Context, actor Actor, params *CreateIssuerParams) (CreateACMEAccountParams, error) {
+	if err := s.ready(); err != nil {
+		return CreateACMEAccountParams{}, err
+	}
+	if s.accounts == nil || s.keys == nil {
+		return CreateACMEAccountParams{}, ErrIssuerServiceUnavailable
+	}
+	if !actor.admin() {
+		return CreateACMEAccountParams{}, ErrForbidden
+	}
+	if params.ID == "" {
+		id, err := newIssuerID()
+		if err != nil {
+			return CreateACMEAccountParams{}, err
+		}
+		params.ID = id
+	}
+	if params.Status == "" {
+		params.Status = StatusActive
+	}
+	if err := validateStatus(params.Status); err != nil {
+		return CreateACMEAccountParams{}, ErrInvalidRequest
+	}
+	// Check all fields before the network call. createIssuer stores the issuer
+	// with the same status and default value first.
+	check := *params
+	check.Status = StatusDisabled
+	check.IsDefault = false
+	if err := validateCreateIssuer(&check); err != nil {
+		return CreateACMEAccountParams{}, ErrInvalidRequest
+	}
+	// A taken name is the usual conflict. Find it before the CA creates an
+	// account that no issuer uses. The unique index still decides a race.
+	if err := s.withWriteTx(ctx, actor, func(txsvc *Service, actor Actor) error {
+		if !actor.admin() {
+			return ErrForbidden
+		}
+		_, err := txsvc.repo.GetByName(ctx, check.Name)
+		if err == nil {
+			return ErrConflict
+		}
+		if err := classifyReadError(err); !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		return nil
+	}); err != nil {
+		return CreateACMEAccountParams{}, err
+	}
+	registerCtx, cancel := context.WithTimeout(ctx, acmeRegistrationTimeout)
+	defer cancel()
+	reg, err := s.accounts.RegisterOrReuseAccount(registerCtx, acme.AccountRegistrationParams{
+		DirectoryURL: check.DirectoryURL,
+		Email:        check.ContactEmail,
+	})
+	if err != nil {
+		return CreateACMEAccountParams{}, ErrUpstreamDependency
+	}
+	accountID, err := storage.NewUUID()
+	if err != nil {
+		return CreateACMEAccountParams{}, err
+	}
+	encrypted, err := s.keys.SealDatabaseValue(reg.PrivateKeyPEM, acmeAccountPrivateKeyAAD(accountID))
+	if err != nil {
+		return CreateACMEAccountParams{}, err
+	}
+	return CreateACMEAccountParams{
+		ID:                     accountID,
+		IssuerID:               params.ID,
+		Email:                  check.ContactEmail,
+		AccountURL:             reg.AccountURL,
+		PrivateKeyPEMEncrypted: encrypted,
+		Status:                 ACMEAccountStatusActive,
+	}, nil
+}
+
+// createIssuer stores an issuer that prepareVaultCreate or prepareACMECreate
+// checked. account is the registered account of an ACME issuer.
+func (s *Service) createIssuer(ctx context.Context, actor Actor, params CreateIssuerParams, account CreateACMEAccountParams, auditCtx AuditContext) (Issuer, error) {
 	if err := s.ready(); err != nil {
 		return Issuer{}, err
 	}
 	if params.Type == TypeVault {
 		return s.createVaultIssuer(ctx, actor, params, auditCtx)
 	}
-	if s.accounts == nil || s.keys == nil {
-		return Issuer{}, ErrIssuerServiceUnavailable
-	}
 	if !actor.admin() {
 		return Issuer{}, ErrForbidden
 	}
 	requestedStatus := params.Status
 	requestedDefault := params.IsDefault
-	if requestedStatus != "" {
-		if err := validateStatus(requestedStatus); err != nil {
-			return Issuer{}, ErrInvalidRequest
-		}
-	}
 	params.Status = StatusDisabled
 	params.IsDefault = false
 	issuer, err := s.repo.Create(ctx, params)
 	if err != nil {
 		return Issuer{}, classifyWriteError(err)
 	}
-	reg, err := s.accounts.RegisterOrReuseAccount(ctx, acme.AccountRegistrationParams{
-		DirectoryURL: issuer.DirectoryURL,
-		Email:        issuer.ContactEmail,
-	})
-	if err != nil {
-		return Issuer{}, ErrUpstreamDependency
-	}
-	accountID, err := storage.NewUUID()
-	if err != nil {
-		return Issuer{}, err
-	}
-	encrypted, err := s.keys.SealDatabaseValue(reg.PrivateKeyPEM, acmeAccountPrivateKeyAAD(accountID))
-	if err != nil {
-		return Issuer{}, err
-	}
-	if _, err := s.repo.EnsureACMEAccount(ctx, CreateACMEAccountParams{
-		ID:                     accountID,
-		IssuerID:               issuer.ID,
-		Email:                  issuer.ContactEmail,
-		AccountURL:             reg.AccountURL,
-		PrivateKeyPEMEncrypted: encrypted,
-		Status:                 ACMEAccountStatusActive,
-	}); err != nil {
+	if _, err := s.repo.EnsureACMEAccount(ctx, account); err != nil {
 		return Issuer{}, classifyWriteError(err)
 	}
-	update := UpdateIssuerParams{IsDefault: storage.SetBool(requestedDefault)}
-	if requestedStatus != "" {
-		update.Status = storage.SetString(string(requestedStatus))
-	}
-	if requestedStatus == "" {
-		update.Status = storage.SetString(string(StatusActive))
-	}
-	issuer, err = s.repo.Update(ctx, issuer.ID, update)
+	issuer, err = s.repo.Update(ctx, issuer.ID, UpdateIssuerParams{
+		IsDefault: storage.SetBool(requestedDefault),
+		Status:    storage.SetString(string(requestedStatus)),
+	})
 	if err != nil {
 		return Issuer{}, classifyWriteError(err)
 	}
@@ -215,7 +277,7 @@ func (s *Service) UpdateIssuer(ctx context.Context, actor Actor, id string, para
 		return Issuer{}, err
 	}
 	var result Issuer
-	err = s.withWriteTx(ctx, func(txsvc *Service) error {
+	err = s.withWriteTx(ctx, actor, func(txsvc *Service, actor Actor) error {
 		issuer, err := txsvc.updateIssuer(ctx, actor, id, params, vault, auditCtx)
 		if err == nil {
 			result = issuer
@@ -335,18 +397,40 @@ func (s *Service) ready() error {
 	return nil
 }
 
-func (s *Service) withWriteTx(ctx context.Context, fn func(*Service) error) error {
+// withWriteTx runs fn in a transaction. fn must use the actor that it gets: it
+// has the role that the User has now, not the role at the authentication of
+// the request.
+func (s *Service) withWriteTx(ctx context.Context, actor Actor, fn func(*Service, Actor) error) error {
 	if s.tx == nil {
-		return fn(s)
+		return fn(s, actor)
 	}
 	return storage.WithTx(ctx, s.tx, func(ctx context.Context, tx storage.Tx) error {
+		current, err := reloadActor(ctx, tx, actor)
+		if err != nil {
+			return err
+		}
 		txsvc := *s
 		txsvc.repo = NewRepository(tx)
 		if s.auditRepo != nil {
 			txsvc.auditRepo = audit.NewRepository(tx)
 		}
-		return fn(&txsvc)
+		return fn(&txsvc, current)
 	})
+}
+
+func reloadActor(ctx context.Context, tx storage.Tx, actor Actor) (Actor, error) {
+	if actor.System {
+		return actor, nil
+	}
+	role, err := users.ReloadActor(ctx, tx, actor.ID, actor.SessionID)
+	if errors.Is(err, users.ErrActorRevoked) {
+		return Actor{}, ErrForbidden
+	}
+	if err != nil {
+		return Actor{}, err
+	}
+	actor.GlobalRole = role
+	return actor, nil
 }
 
 func (s *Service) auditIssuerEvent(ctx context.Context, actor Actor, action string, targetID *string, auditCtx AuditContext, metadata map[string]any) error {

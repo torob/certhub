@@ -1004,6 +1004,83 @@ where application_id = $1
 	return grant, nil
 }
 
+// GetGrantForUpdate is GetGrant for a write that depends on the grant. The grant
+// stays locked until the transaction ends, so a concurrent removal or role
+// change waits for the write, or this call sees its result.
+//
+// The lock is exclusive. A new share lock does not wait for a queued removal,
+// so with share locks a User who repeats writes can hold off the removal.
+func (r Repository) GetGrantForUpdate(ctx context.Context, applicationID, userID string) (UserGrant, error) {
+	if err := storage.ValidateUUID(applicationID, "application_id"); err != nil {
+		return UserGrant{}, err
+	}
+	if err := storage.ValidateUUID(userID, "user_id"); err != nil {
+		return UserGrant{}, err
+	}
+	if err := r.lockApplicationBeforeGrants(ctx, applicationID, userID); err != nil {
+		return UserGrant{}, err
+	}
+	grant, err := scanGrant(r.db.QueryRow(ctx, `
+select id, application_id, user_id, role, created_at, created_by_user_id
+from application_user_grants
+where application_id = $1
+  and user_id = $2
+for update`, applicationID, userID))
+	if err != nil {
+		return UserGrant{}, fmt.Errorf("lock application user grant: %w", err)
+	}
+	return grant, nil
+}
+
+// LockGrantsForUpdate locks the existing grants of the Users until the
+// transaction ends. A grant change depends on the caller's grant and writes
+// another one. It must lock both here first: the order is fixed, so two
+// managers who change each other at the same time do not deadlock.
+func (r Repository) LockGrantsForUpdate(ctx context.Context, applicationID string, userIDs ...string) error {
+	if err := storage.ValidateUUID(applicationID, "application_id"); err != nil {
+		return err
+	}
+	for _, id := range userIDs {
+		if err := storage.ValidateUUID(id, "user_id"); err != nil {
+			return err
+		}
+	}
+	if err := r.lockApplicationBeforeGrants(ctx, applicationID, userIDs...); err != nil {
+		return err
+	}
+	if _, err := r.db.Exec(ctx, `
+select 1
+from application_user_grants
+where application_id = $1
+  and user_id = any($2::uuid[])
+order by user_id
+for update`, applicationID, userIDs); err != nil {
+		return fmt.Errorf("lock application user grants: %w", err)
+	}
+	return nil
+}
+
+// lockApplicationBeforeGrants takes the lock that the inserts of a write take
+// later through their foreign key. The deletion of an Application locks the
+// Application before its grants, so the opposite order can deadlock. Without a
+// grant there is no lock: a User without access must not delay the deletion.
+func (r Repository) lockApplicationBeforeGrants(ctx context.Context, applicationID string, userIDs ...string) error {
+	if _, err := r.db.Exec(ctx, `
+select 1
+from applications a
+where a.id = $1
+  and exists (
+      select 1
+      from application_user_grants g
+      where g.application_id = a.id
+        and g.user_id = any($2::uuid[])
+  )
+for key share`, applicationID, userIDs); err != nil {
+		return fmt.Errorf("lock application: %w", err)
+	}
+	return nil
+}
+
 func (r Repository) DeleteGrant(ctx context.Context, applicationID, userID string) (bool, error) {
 	if err := storage.ValidateUUID(applicationID, "application_id"); err != nil {
 		return false, err

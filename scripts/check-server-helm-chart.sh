@@ -4,7 +4,9 @@ set -euo pipefail
 # Render-only checks for the certhub-server Helm chart. The server listens on
 # the port in the embedded server config (http.bind_addr). The container port,
 # the probes and the Service target must follow that port, and service.port
-# must change only the Service port.
+# must change only the Service port. A packaged chart must deploy the server
+# release that it is packaged for, and the default server config must keep the
+# security settings on.
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 chart="${1:-$repo_root/deploy/helm/certhub-server}"
@@ -84,6 +86,30 @@ expect_ports() {
   fi
 }
 
+# expect_image NAME CHART IMAGE [HELM ARG...]
+expect_image() {
+  local name="$1"
+  local image_chart="$2"
+  local want="$3"
+  shift 3
+  local got
+  "$helm_bin" template test-server "$image_chart" --namespace certhub "$@" \
+    --show-only templates/deployment.yaml >"$tmp_dir/$name.yaml"
+  got="$(field "$tmp_dir/$name.yaml" image | tr -d '"')"
+  if [ "$got" != "$want" ]; then
+    echo "$name: server image '$got', want '$want'" >&2
+    exit 1
+  fi
+}
+
+# notes NAME [HELM ARG...] writes the text that helm install shows.
+notes() {
+  local name="$1"
+  shift
+  KUBECONFIG=/dev/null "$helm_bin" install test-server "$chart" --namespace certhub --dry-run=client "$@" |
+    sed -n '/^NOTES:$/,$p' >"$tmp_dir/$name.txt"
+}
+
 expect_template_failure() {
   local name="$1"
   local message="$2"
@@ -100,22 +126,44 @@ expect_template_failure() {
   fi
 }
 
-# config_with_bind_addr ADDR NAME writes a values file with the chart's
-# default config block, changed only in http.bind_addr.
-config_with_bind_addr() {
-  local addr="$1"
-  sed "s|bind_addr: \":8080\"|bind_addr: \"$addr\"|" "$chart/values.yaml" |
-    awk '/^config:/ { on = 1; print; next } on && /^[^ ]/ { exit } on { print }' >"$tmp_dir/config-$2.yaml"
-  if ! grep -F "bind_addr: \"$addr\"" "$tmp_dir/config-$2.yaml" >/dev/null; then
-    echo "could not build config override with bind_addr $addr" >&2
+# config_with NAME KEY OLD NEW writes a values file with the chart's default
+# config block, changed only in one key.
+config_with() {
+  local name="$1"
+  local key="$2"
+  local old="$3"
+  local new="$4"
+  sed "s|^\\( *\\)$key: $old\$|\\1$key: $new|" "$chart/values.yaml" |
+    awk '/^config:/ { on = 1; print; next } on && /^[^ ]/ { exit } on { print }' >"$tmp_dir/config-$name.yaml"
+  if ! grep -F "$key: $new" "$tmp_dir/config-$name.yaml" >/dev/null; then
+    echo "could not build config override with $key: $new" >&2
     exit 1
   fi
+}
+
+# config_with_bind_addr ADDR NAME changes only http.bind_addr.
+config_with_bind_addr() {
+  config_with "$2" bind_addr '":8080"' "\"$1\""
 }
 
 "$helm_bin" lint --strict "$chart" >/dev/null
 
 render default
 expect_ports default 8080 8080
+
+for setting in "require_https: true" "2fa_required: true"; do
+  if ! grep -E "^ +$setting\$" "$tmp_dir/default-configmap.yaml" >/dev/null; then
+    echo "default server config does not have $setting" >&2
+    exit 1
+  fi
+done
+
+repository="$(field "$chart/values.yaml" repository)"
+app_version="$(field "$chart/Chart.yaml" appVersion | tr -d '"')"
+expect_image default-image "$chart" "$repository:$app_version"
+expect_image tag-override "$chart" "$repository:1.2.3" --set image.tag=1.2.3
+"$helm_bin" package "$chart" --version 9.8.7 --app-version 9.8.7 --destination "$tmp_dir" >/dev/null
+expect_image packaged-image "$tmp_dir/certhub-server-9.8.7.tgz" "$repository:9.8.7"
 
 render service-port-80 --set service.port=80
 expect_ports service-port-80 80 8080
@@ -133,5 +181,26 @@ expect_template_failure named-port "http.bind_addr" --values "$tmp_dir/config-na
 
 config_with_bind_addr ":0" zero-port
 expect_template_failure zero-port "http.bind_addr" --values "$tmp_dir/config-zero-port.yaml"
+
+# The notes warn about a config that refuses all requests or that accepts
+# plain HTTP.
+notes default-notes
+if ! grep -F "WARNING: http.trusted_proxy_cidrs is empty. The server refuses" "$tmp_dir/default-notes.txt" >/dev/null; then
+  echo "notes do not warn about an empty http.trusted_proxy_cidrs" >&2
+  exit 1
+fi
+config_with trusted-proxy trusted_proxy_cidrs '\[\]' '["10.42.0.0/16"]'
+notes trusted-proxy-notes --values "$tmp_dir/config-trusted-proxy.yaml"
+if ! grep -F "http.trusted_proxy_cidrs" "$tmp_dir/trusted-proxy-notes.txt" >/dev/null ||
+  grep -F "WARNING: http." "$tmp_dir/trusted-proxy-notes.txt" >/dev/null; then
+  echo "notes are wrong for a config with trusted proxies" >&2
+  exit 1
+fi
+config_with plain-http require_https true false
+notes plain-http-notes --values "$tmp_dir/config-plain-http.yaml"
+if ! grep -F "WARNING: http.require_https is false" "$tmp_dir/plain-http-notes.txt" >/dev/null; then
+  echo "notes do not warn about http.require_https: false" >&2
+  exit 1
+fi
 
 echo "Server Helm chart checks passed."

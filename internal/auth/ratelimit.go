@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"math"
+	"net/netip"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	security "github.com/torob/certhub/internal/crypto"
@@ -23,10 +25,16 @@ const (
 	// maxDefaultPasswordVerifications caps concurrent Argon2id verifications.
 	// Each verification uses 64 MiB, so the cap bounds that memory.
 	maxDefaultPasswordVerifications = 4
+	// waitingVerificationsPerSlot bounds the logins that wait for a slot. One
+	// verification takes 0.1 to 0.3 s, so the last one waits a few seconds.
+	waitingVerificationsPerSlot = 16
+	// maxWaitingHashes bounds the requests that wait in HashPassword.
+	maxWaitingHashes = 16
 )
 
 // ErrRateLimited reports that too many failed password or TOTP verifications
-// were made. Use errors.As with *RateLimitError to read the retry delay.
+// were made, or that too many logins wait for a password verification. Use
+// errors.As with *RateLimitError to read the retry delay.
 var ErrRateLimited = errors.New("rate limited")
 
 type RateLimitError struct {
@@ -58,18 +66,23 @@ type LoginRateLimitConfig struct {
 	MaxKeys int
 	// MaxConcurrentVerifications caps concurrent Argon2id password verifications.
 	MaxConcurrentVerifications int
+	// MaxWaitingVerifications caps the logins that wait for a verification.
+	MaxWaitingVerifications int
 	// Now is the clock. Tests can replace it.
 	Now func() time.Time
 }
 
 // LoginRateLimiter limits failed password and TOTP verifications by
 // normalized email plus source IP and by source IP alone. It also limits the
-// number of concurrent Argon2id verifications. It is safe for concurrent use.
+// number of concurrent Argon2id runs. It is safe for concurrent use.
 type LoginRateLimiter struct {
 	cfg     LoginRateLimitConfig
 	mu      sync.Mutex
 	entries map[string]*loginFailureEntry
-	verify  chan struct{}
+	verify  slotQueue
+	// hash lets one HashPassword call at a time compete for a verify slot, so
+	// that password resets and signups cannot fill the queue of the logins.
+	hash slotQueue
 }
 
 type loginFailureEntry struct {
@@ -96,13 +109,17 @@ func NewLoginRateLimiter(cfg LoginRateLimitConfig) *LoginRateLimiter {
 	if cfg.MaxConcurrentVerifications <= 0 {
 		cfg.MaxConcurrentVerifications = min(runtime.GOMAXPROCS(0), maxDefaultPasswordVerifications)
 	}
+	if cfg.MaxWaitingVerifications <= 0 {
+		cfg.MaxWaitingVerifications = cfg.MaxConcurrentVerifications * waitingVerificationsPerSlot
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
 	return &LoginRateLimiter{
 		cfg:     cfg,
 		entries: map[string]*loginFailureEntry{},
-		verify:  make(chan struct{}, cfg.MaxConcurrentVerifications),
+		verify:  slotQueue{slots: make(chan struct{}, cfg.MaxConcurrentVerifications)},
+		hash:    slotQueue{slots: make(chan struct{}, 1)},
 	}
 }
 
@@ -274,18 +291,88 @@ func (l *LoginRateLimiter) makeRoomLocked(now time.Time, n int) bool {
 	return true
 }
 
-// acquireVerification waits for an Argon2id verification slot. It returns
-// the context error if the context ends first.
+// slotQueue is a semaphore that knows how many callers wait for it.
+type slotQueue struct {
+	slots   chan struct{}
+	waiting atomic.Int64
+}
+
+var errSlotQueueFull = errors.New("too many requests wait for a slot")
+
+// acquire waits for a slot. It returns errSlotQueueFull at once when
+// maxWaiting callers wait already, and the context error if the context ends
+// first.
+func (q *slotQueue) acquire(ctx context.Context, maxWaiting int) (func(), error) {
+	release := func() { <-q.slots }
+	select {
+	case q.slots <- struct{}{}:
+		return release, nil
+	default:
+	}
+	defer q.waiting.Add(-1)
+	if q.waiting.Add(1) > int64(maxWaiting) {
+		return nil, errSlotQueueFull
+	}
+	select {
+	case q.slots <- struct{}{}:
+		return release, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// acquireVerification waits for an Argon2id verification slot. It returns a
+// RateLimitError when too many logins wait already, and the context error if
+// the context ends first.
 func (l *LoginRateLimiter) acquireVerification(ctx context.Context) (func(), error) {
 	if l == nil {
 		return func() {}, nil
 	}
-	select {
-	case l.verify <- struct{}{}:
-		return func() { <-l.verify }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	release, err := l.verify.acquire(ctx, l.cfg.MaxWaitingVerifications)
+	if errors.Is(err, errSlotQueueFull) {
+		return nil, &RateLimitError{RetryAfter: time.Second}
 	}
+	return release, err
+}
+
+// HashPassword hashes a new password in one of the Argon2id slots. Call it
+// without a database transaction, because it can wait. It returns
+// ErrIdentityServiceUnavailable, not a RateLimitError, when too many calls
+// wait: its callers have no documented 429 answer.
+func (l *LoginRateLimiter) HashPassword(ctx context.Context, password string) (string, error) {
+	if l != nil {
+		done, err := l.hash.acquire(ctx, maxWaitingHashes)
+		if errors.Is(err, errSlotQueueFull) {
+			return "", ErrIdentityServiceUnavailable
+		}
+		if err != nil {
+			return "", err
+		}
+		defer done()
+		// Only one hash waits here at a time, so a full login queue is no
+		// reason to refuse it.
+		release, err := l.verify.acquire(ctx, math.MaxInt)
+		if err != nil {
+			return "", err
+		}
+		defer release()
+	}
+	return security.HashPassword(password)
+}
+
+// sourceKey returns the name of a source address in the limit of anonymous audit
+// events. One client can use every address of an IPv6 /64, so the whole prefix is
+// one source.
+func sourceKey(sourceIP string) string {
+	addr, err := netip.ParseAddr(sourceIP)
+	if err != nil {
+		return sourceIP
+	}
+	addr = addr.Unmap().WithZone("")
+	if addr.Is4() {
+		return addr.String()
+	}
+	return netip.PrefixFrom(addr, 64).Masked().String()
 }
 
 func loginEmailIPKey(email, sourceIP string) string {

@@ -55,7 +55,7 @@ spec:
 		httpClient:       &http.Client{Timeout: 10 * time.Second},
 	}
 
-	certs, err := kube.ListCertificates(ctx, namespace)
+	certs, err := listAllCertificates(ctx, kube, namespace)
 	if err != nil {
 		t.Fatalf("list CerthubCertificate through Kubernetes API: %v", err)
 	}
@@ -100,22 +100,22 @@ spec:
 		t.Fatalf("Retain Secret owner reference = %#v, want none", secret.Metadata.OwnerReferences)
 	}
 
-	updated, err := kube.ListCertificates(ctx, namespace)
+	updated, err := kube.GetCertificate(ctx, namespace, "gateway")
 	if err != nil {
-		t.Fatalf("re-list CerthubCertificate through Kubernetes API: %v", err)
+		t.Fatalf("re-read CerthubCertificate through Kubernetes API: %v", err)
 	}
-	if len(updated) != 1 || updated[0].Status.Phase != PhaseReady || updated[0].Status.CertificateID != "cert-1" {
-		t.Fatalf("updated status = %#v", updated)
+	if updated.Status.Phase != PhaseReady || updated.Status.CertificateID != "cert-1" {
+		t.Fatalf("updated status = %#v", updated.Status)
 	}
-	if !hasCondition(updated[0].Status, ConditionSecretSynced, ConditionTrue) {
-		t.Fatalf("updated status is missing true SecretSynced condition: %#v", updated[0].Status.Conditions)
+	if !hasCondition(updated.Status, ConditionSecretSynced, ConditionTrue) {
+		t.Fatalf("updated status is missing true SecretSynced condition: %#v", updated.Status.Conditions)
 	}
-	if updated[0].Status.ObservedGeneration != updated[0].Metadata.Generation {
-		t.Fatalf("status observedGeneration=%d, metadata.generation=%d", updated[0].Status.ObservedGeneration, updated[0].Metadata.Generation)
+	if updated.Status.ObservedGeneration != updated.Metadata.Generation {
+		t.Fatalf("status observedGeneration=%d, metadata.generation=%d", updated.Status.ObservedGeneration, updated.Metadata.Generation)
 	}
 
 	runKubectl(ctx, t, kubectl, nil, "delete", "certhubcertificate", "gateway", "--namespace", namespace, "--wait=false")
-	deleting, err := kube.ListCertificates(ctx, namespace)
+	deleting, err := listAllCertificates(ctx, kube, namespace)
 	if err != nil || len(deleting) != 1 || deleting[0].Metadata.DeletionTimestamp == nil {
 		t.Fatalf("get terminating CerthubCertificate: items=%#v err=%v", deleting, err)
 	}
@@ -178,7 +178,7 @@ spec:
 		httpClient:       &http.Client{Timeout: 10 * time.Second},
 	}
 
-	certs, err := kube.ListCertificates(ctx, namespace)
+	certs, err := listAllCertificates(ctx, kube, namespace)
 	if err != nil || len(certs) != 1 {
 		t.Fatalf("list CerthubCertificate through Kubernetes API: items=%#v err=%v", certs, err)
 	}
@@ -209,7 +209,7 @@ spec:
 		time.Sleep(200 * time.Millisecond)
 	}
 
-	deleting, err := kube.ListCertificates(ctx, namespace)
+	deleting, err := listAllCertificates(ctx, kube, namespace)
 	if err != nil || len(deleting) != 1 || deleting[0].Metadata.DeletionTimestamp == nil {
 		t.Fatalf("get terminating CerthubCertificate: items=%#v err=%v", deleting, err)
 	}

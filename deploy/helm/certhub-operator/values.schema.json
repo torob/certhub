@@ -180,6 +180,13 @@
         "httpTimeout": {
           "$ref": "#/definitions/duration"
         },
+        "maxNewCertificatesPerNamespacePerDay": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
         "httpRetryMaxAttempts": {
           "type": "integer",
           "minimum": 1,
@@ -242,6 +249,9 @@
         "serviceMonitor"
       ],
       "properties": {
+        "perCertificate": {
+          "type": "boolean"
+        },
         "service": {
           "type": "object",
           "additionalProperties": false,

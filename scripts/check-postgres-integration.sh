@@ -53,8 +53,8 @@ fi
 
 export CERTHUB_TEST_DATABASE_URL="postgres://certhub:${password}@127.0.0.1:${port}/certhub?sslmode=disable"
 
-"$go_bin" test ./internal/migrations ./internal/storage ./internal/auth ./internal/commands \
-  -run 'Test(PostgresMigrationsApplyIdempotently|PostgresCertificateSANsByteOrderMigration|PostgresIssuerVaultRoleMutableMigration|CertificateSANByteOrderWithPostgres|Milestone3RepositoriesWithPostgres|Milestone4RepositoriesWithPostgres|Milestone5CertificateLifecycleRepositoryWithPostgres|ApplicationHardDeleteWithPostgres|VaultIssuersAndIssuerAllowlistWithPostgres|CertificateAttentionSummaryAndLabelsWithPostgres|OIDCLoginFlowWithPostgresServiceTransactions|LoginRecoveryWithPostgres|ConcurrentLoginRecoveryWithPostgres|MigrateWithPostgresIntegration|RunMigrationModeWithPostgresIntegration)$' \
-  -count=1 -v
+# Each test that needs the database has "Postgres" in its name. The packages
+# share one database, so they run one after the other.
+"$go_bin" test -p 1 ./internal/... -run Postgres -count=1 -v
 
 echo "PostgreSQL integration certification passed."

@@ -14,6 +14,7 @@ import (
 	"github.com/torob/certhub/pkg/certhubclient"
 	certerrors "github.com/torob/certhub/pkg/errors"
 	"github.com/torob/certhub/pkg/material"
+	"github.com/torob/certhub/pkg/netretry"
 )
 
 var (
@@ -42,8 +43,17 @@ type Reconciler struct {
 	Metrics        *Metrics
 	ResyncInterval time.Duration
 	Backoff        time.Duration
-	Now            func() time.Time
-	NewRequestID   func(*CerthubCertificate) string
+	// RetryPolicy repeats a request that failed for a moment. A reconcile
+	// sends each request once and returns RetryRequest, so the wait between
+	// two tries is in the queue and not in a worker.
+	RetryPolicy  netretry.Policy
+	Now          func() time.Time
+	NewRequestID func(*CerthubCertificate) string
+
+	// attempt is the number of this try, starting at 1.
+	attempt int
+	// creations is nil when the new certificates of a namespace have no limit.
+	creations *creationLimiter
 }
 
 type Result struct {
@@ -54,6 +64,13 @@ type Result struct {
 	// Certificate with per-object exponential backoff that starts at
 	// RequeueAfter and resets after the next successful reconcile.
 	RetryWithBackoff bool
+	// RetryRequest marks a request that failed for a moment and has tries
+	// left. The runtime repeats the reconcile after RequeueAfter. The status
+	// does not change before the last try.
+	RetryRequest bool
+	// Pending marks a Certificate that waits for Certhub. The runtime doubles
+	// RequeueAfter for each reconcile in a row that finds it still pending.
+	Pending bool
 }
 
 func reconcileResult(result string, requeueAfter time.Duration) Result {
@@ -72,6 +89,10 @@ func backendFailureResult(result, code string, backoff time.Duration) Result {
 	return Result{Result: result, BackendCode: code, RequeueAfter: backoff, RetryWithBackoff: true}
 }
 
+func pendingResult(result, code string, requeueAfter time.Duration) Result {
+	return Result{Result: result, BackendCode: code, RequeueAfter: requeueAfter, Pending: true}
+}
+
 func NewReconciler(kube KubernetesClient, backend BackendClient) *Reconciler {
 	return &Reconciler{
 		Kube:           kube,
@@ -83,11 +104,14 @@ func NewReconciler(kube KubernetesClient, backend BackendClient) *Reconciler {
 		NewRequestID: func(cert *CerthubCertificate) string {
 			return fmt.Sprintf("operator-%s-%d", cert.Metadata.UID, time.Now().UnixNano())
 		},
+		creations: newCreationLimiter(defaultMaxNewCertificatesPerDay),
 	}
 }
 
+// NewHTTPBackendFromConfig returns a client that sends each request once. The
+// scheduler repeats a failed request with cfg.RetryPolicy.
 func NewHTTPBackendFromConfig(cfg Config) (*certhubclient.Client, error) {
-	return certhubclient.New(cfg.CerthubURL, cfg.Token, certhubclient.WithUserAgent("certhub-operator"), certhubclient.WithHTTPClient(BackendHTTPClient(cfg)), certhubclient.WithRetryPolicy(cfg.RetryPolicy))
+	return certhubclient.New(cfg.CerthubURL, cfg.Token, certhubclient.WithUserAgent("certhub-operator"), certhubclient.WithHTTPClient(BackendHTTPClient(cfg)), certhubclient.WithRetryPolicy(netretry.Policy{}))
 }
 
 func (r *Reconciler) Reconcile(ctx context.Context, cert *CerthubCertificate) (Result, error) {
@@ -145,6 +169,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, cert *CerthubCertificate) (R
 
 	secret, err := r.Kube.GetSecret(ctx, cert.Metadata.Namespace, cert.Spec.SecretName)
 	if err != nil && !stderrors.Is(err, ErrNotFound) {
+		if result, ok := r.retryRead(err); ok {
+			return result, nil
+		}
 		r.failTransient(ctx, cert, "SecretReadFailed", err.Error())
 		r.Metrics.IncReconcile("secret_read_failed")
 		return failureResult("secret_read_failed", r.Backoff), nil
@@ -214,6 +241,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, cert *CerthubCertificate) (R
 			return backendFailureResult("empty_material", "ok", r.Backoff), nil
 		}
 		if err := r.writeTLSSecret(ctx, cert, materialValue); err != nil {
+			if result, ok := r.retryRead(err); ok {
+				return result, nil
+			}
 			r.failTransient(ctx, cert, "SecretWriteFailed", err.Error())
 			r.Metrics.IncReconcile("secret_write_failed")
 			r.Metrics.IncSecretSync("write_failed")
@@ -234,7 +264,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, cert *CerthubCertificate) (R
 		return backendResult("synced", "ok", r.ResyncInterval), nil
 	}
 
-	return r.handleBackendError(ctx, cert, criteria, normalized.Domains, err)
+	return r.handleBackendError(ctx, cert, criteria, normalized.Domains, meta, err)
 }
 
 func (r *Reconciler) reconcileDelete(ctx context.Context, cert *CerthubCertificate) (Result, error) {
@@ -246,6 +276,9 @@ func (r *Reconciler) reconcileDelete(ctx context.Context, cert *CerthubCertifica
 
 	secret, err := r.Kube.GetSecret(ctx, cert.Metadata.Namespace, cert.Spec.SecretName)
 	if err != nil && !stderrors.Is(err, ErrNotFound) {
+		if result, ok := r.retryRead(err); ok {
+			return result, nil
+		}
 		r.failTransient(ctx, cert, "SecretReadFailed", err.Error())
 		r.Metrics.IncReconcile("secret_read_failed")
 		return failureResult("secret_read_failed", r.Backoff), nil
@@ -270,6 +303,9 @@ func (r *Reconciler) reconcileDelete(ctx context.Context, cert *CerthubCertifica
 				r.Metrics.IncReconcile("delete_pending")
 				return failureResult("delete_pending", r.Backoff), nil
 			} else if deleteErr != nil && !stderrors.Is(deleteErr, ErrNotFound) {
+				if result, ok := r.retryRead(deleteErr); ok {
+					return result, nil
+				}
 				r.failTransient(ctx, cert, "SecretDeleteFailed", deleteErr.Error())
 				r.Metrics.IncReconcile("delete_failed")
 				return failureResult("delete_failed", r.Backoff), nil
@@ -308,28 +344,71 @@ func removeFinalizer(finalizers []string, remove string) []string {
 	return next
 }
 
-func (r *Reconciler) handleBackendError(ctx context.Context, cert *CerthubCertificate, criteria certhubclient.CertificateCriteria, domains []string, err error) (Result, error) {
+// retryRequest returns the requeue for the next try of a request that failed
+// for a moment. After the last try ok is false, and the reconcile fails.
+func (r *Reconciler) retryRequest(code string, retryAfter time.Duration) (result Result, ok bool) {
+	delay := netretry.Backoff(r.RetryPolicy, r.attempt, retryAfter)
+	if delay <= 0 {
+		return Result{}, false
+	}
+	r.Metrics.IncReconcile("request_retry")
+	return Result{Result: "request_retry", BackendCode: code, RequeueAfter: delay, RetryRequest: true}, true
+}
+
+func (r *Reconciler) retryRead(err error) (result Result, ok bool) {
+	var transient *transientReadError
+	if !stderrors.As(err, &transient) {
+		return Result{}, false
+	}
+	return r.retryRequest("", transient.retryAfter)
+}
+
+// retryBackend applies the rules of netretry.Client to a failed Certhub
+// request. Both Certhub requests are safe to send again.
+func (r *Reconciler) retryBackend(ctx context.Context, code string, meta certhubclient.ResponseMeta, err error) (result Result, ok bool) {
+	transient := netretry.IsTransientForContext(ctx, err)
+	if meta.StatusCode != 0 {
+		transient = netretry.RetryableStatus(meta.StatusCode)
+	}
+	if !transient {
+		return Result{}, false
+	}
+	seconds, _ := meta.RetryAfterSeconds()
+	return r.retryRequest(code, time.Duration(seconds)*time.Second)
+}
+
+func (r *Reconciler) handleBackendError(ctx context.Context, cert *CerthubCertificate, criteria certhubclient.CertificateCriteria, domains []string, meta certhubclient.ResponseMeta, err error) (Result, error) {
 	var apiErr *certerrors.APIError
 	if !stderrors.As(err, &apiErr) {
+		r.Metrics.IncBackend("transport")
+		if result, ok := r.retryBackend(ctx, "transport", meta, err); ok {
+			return result, nil
+		}
 		if r.failTransient(ctx, cert, "BackendUnavailable", err.Error()) {
 			r.emit(ctx, cert, "Warning", "BackendUnavailable", "Certhub request failed")
 		}
 		r.Metrics.IncReconcile("backend_unavailable")
-		r.Metrics.IncBackend("transport")
 		return backendFailureResult("backend_unavailable", "transport", r.Backoff), nil
 	}
 	code := apiErr.Envelope.Code
 	r.Metrics.IncBackend(code)
+	if result, ok := r.retryBackend(ctx, code, meta, err); ok {
+		return result, nil
+	}
 	switch code {
 	case certerrors.CodeCertificateNotFound:
+		if wait := r.creations.take(cert.Metadata.Namespace, r.Now()); wait > 0 {
+			return r.delayCreation(ctx, cert, code, wait), nil
+		}
 		response, meta, ensureErr := r.Backend.EnsureCertificate(ctx, criteria, certhubclient.RequestOptions{RequestID: r.NewRequestID(cert)})
 		if ensureErr != nil {
+			r.creations.giveBack(cert.Metadata.Namespace)
 			var ensureAPIErr *certerrors.APIError
 			if stderrors.As(ensureErr, &ensureAPIErr) && ensureAPIErr.Envelope.Code == certerrors.CodeCertificateNotFound {
 				r.failTransient(ctx, cert, "BackendUnavailable", "Certhub did not accept certificate creation")
 				return backendFailureResult("backend_unavailable", code, r.Backoff), nil
 			}
-			return r.handleBackendError(ctx, cert, criteria, domains, ensureErr)
+			return r.handleBackendError(ctx, cert, criteria, domains, meta, ensureErr)
 		}
 		certificateID := ""
 		if response != nil {
@@ -348,9 +427,9 @@ func (r *Reconciler) handleBackendError(ctx context.Context, cert *CerthubCertif
 		}
 		r.emit(ctx, cert, "Normal", "CertificateCreated", "Certhub certificate creation requested")
 		if delay, ok := meta.RetryAfterSeconds(); ok {
-			return backendResult("certificate_created", code, time.Duration(delay)*time.Second), nil
+			return pendingResult("certificate_created", code, time.Duration(delay)*time.Second), nil
 		}
-		return backendResult("certificate_created", code, r.Backoff), nil
+		return pendingResult("certificate_created", code, r.Backoff), nil
 	case certerrors.CodeCertificateNotReady, certerrors.CodeCertificateExpired:
 		previousStatus := cloneCertificateStatus(cert.Status)
 		r.setStatus(cert, PhaseIssuing, "Certificate material is not ready",
@@ -363,7 +442,7 @@ func (r *Reconciler) handleBackendError(ctx context.Context, cert *CerthubCertif
 		} else if changed {
 			r.emit(ctx, cert, "Normal", "CertificatePending", "Certificate material is not ready")
 		}
-		return backendResult("pending_material", code, retryDelay(apiErr, r.Backoff)), nil
+		return pendingResult("pending_material", code, retryDelay(apiErr, r.Backoff)), nil
 	case certerrors.CodeCertificateIssuanceFailed:
 		previousStatus := cloneCertificateStatus(cert.Status)
 		r.setStatus(cert, PhaseFailed, Sanitize(apiErr.Envelope.Message),
@@ -416,10 +495,31 @@ func (r *Reconciler) handleBackendError(ctx context.Context, cert *CerthubCertif
 			r.emit(ctx, cert, "Warning", "BackendUnavailable", apiErr.Envelope.Message)
 		}
 		if seconds, ok := apiErr.RetryAfterSeconds(); ok && apiErr.Envelope.Retryable {
-			return backendResult("backend_error", code, time.Duration(seconds)*time.Second), nil
+			return pendingResult("backend_error", code, time.Duration(seconds)*time.Second), nil
 		}
 		return backendFailureResult("backend_error", code, r.Backoff), nil
 	}
+}
+
+// delayCreation keeps the Certificate pending until its namespace may create
+// the next certificate in Certhub.
+func (r *Reconciler) delayCreation(ctx context.Context, cert *CerthubCertificate, code string, wait time.Duration) Result {
+	message := "too many new Certhub certificates in this namespace; the operator creates this one later"
+	previousStatus := cloneCertificateStatus(cert.Status)
+	r.setStatus(cert, PhasePending, message,
+		condition(ConditionAccepted, ConditionTrue, "Accepted", "spec accepted", r.Now()),
+		condition(ConditionReady, ConditionFalse, "CreationRateLimited", message, r.Now()),
+		condition(ConditionSecretSynced, ConditionFalse, "PendingMaterial", "TLS material is not ready", r.Now()),
+	)
+	result, ok, changed := r.updateStatus(ctx, cert, previousStatus)
+	if !ok {
+		return result
+	}
+	if changed {
+		r.emit(ctx, cert, "Warning", "CertificatePending", message)
+	}
+	r.Metrics.IncReconcile("creation_rate_limited")
+	return pendingResult("creation_rate_limited", code, wait)
 }
 
 func retryDelay(apiErr *certerrors.APIError, fallback time.Duration) time.Duration {

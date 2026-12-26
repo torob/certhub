@@ -43,6 +43,10 @@ func (s *httpIssuerStore) Get(context.Context, string) (issuerdomain.Issuer, err
 	return s.issuer, nil
 }
 
+func (s *httpIssuerStore) GetByName(context.Context, string) (issuerdomain.Issuer, error) {
+	return issuerdomain.Issuer{}, storage.ErrNoRows
+}
+
 // GetForUpdate returns a copy, like the real repository: Update changes
 // s.issuer.Vault in place.
 func (s *httpIssuerStore) GetForUpdate(context.Context, string) (issuerdomain.Issuer, error) {

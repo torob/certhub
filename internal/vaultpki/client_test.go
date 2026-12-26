@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -144,6 +145,55 @@ func TestTransportErrorIsRetryable(t *testing.T) {
 	_, err := client.Login(context.Background(), address, "approle", Credentials{RoleID: testRoleID, SecretID: testSecretID})
 	if err == nil || !IsRetryable(err) || IsRejected(err) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestClientNeverFollowsARedirect(t *testing.T) {
+	var followed atomic.Int32
+	// The target answers every request like a Vault that accepts it.
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		followed.Add(1)
+		_, _ = fmt.Fprintf(w, `{"auth":{"client_token":%q},"data":{"certificate":"LEAF","issuing_ca":"INT"}}`, testToken)
+	}))
+	defer target.Close()
+	ctx := context.Background()
+	token := Token{value: testToken}
+	for _, status := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		for _, location := range []string{target.URL + "/v1/redirected", "/followed"} {
+			server, requests := newVaultServer(t, func(w http.ResponseWriter, _ *http.Request, _ map[string]any) {
+				w.Header().Set("Location", location)
+				w.WriteHeader(status)
+			})
+			client := NewClient(server.Client())
+			calls := map[string]func() error{
+				OpLogin: func() error {
+					_, err := client.Login(ctx, server.URL, "approle", Credentials{RoleID: testRoleID, SecretID: testSecretID})
+					return err
+				},
+				OpSign: func() error {
+					_, err := client.Sign(ctx, SignRequest{Address: server.URL, Token: token, Mount: "pki", Role: "leaf", CSRPEM: "CSR", CommonName: "a.example"})
+					return err
+				},
+				OpRevoke:     func() error { return client.Revoke(ctx, server.URL, token, "pki", "0a:0b") },
+				OpRevokeSelf: func() error { return client.RevokeSelf(ctx, server.URL, token) },
+			}
+			for op, call := range calls {
+				*requests = nil
+				err := call()
+				if err == nil || !IsRetryable(err) || IsRejected(err) || !strings.Contains(err.Error(), fmt.Sprintf("status %d", status)) {
+					t.Fatalf("%s with status %d to %s: err = %v", op, status, location, err)
+				}
+				if strings.Contains(err.Error(), "/v1/redirected") {
+					t.Fatalf("%s: error has the redirect target: %v", op, err)
+				}
+				if len(*requests) != 1 {
+					t.Fatalf("%s with status %d to %s: requests = %#v", op, status, location, *requests)
+				}
+			}
+		}
+	}
+	if got := followed.Load(); got != 0 {
+		t.Fatalf("requests to the redirect target = %d; want 0", got)
 	}
 }
 

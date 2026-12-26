@@ -193,6 +193,31 @@ where id = $1`, version.ID, int64(completedAgo/time.Second)); err != nil {
 		}
 	})
 
+	// The renewal scan creates the version first and then the job. A stop of the
+	// server between them must not end the renewals of the certificate.
+	t.Run("only a renewal with a job is in progress", func(t *testing.T) {
+		cert := newCertificate(t, "interrupted.renewal.example.com")
+		issueValidVersion(t, cert.ID, certificates.IssuanceReasonInitialIssue, time.Now().Add(10*24*time.Hour))
+		params := certificates.CreateIssuingVersionParams{CertificateID: cert.ID, Reason: certificates.IssuanceReasonRenewal}
+		interrupted, err := certRepo.CreateIssuingVersion(ctx, params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !isCandidate(t, cert.ID) {
+			t.Fatal("certificate with an interrupted renewal is not a renewal candidate")
+		}
+		version, err := certRepo.CreateIssuingVersion(ctx, params)
+		if err != nil || version.ID != interrupted.ID {
+			t.Fatalf("version of the next scan = %#v, %v, want the interrupted one", version, err)
+		}
+		if _, err := certRepo.EnsureIssuanceJob(ctx, certificates.EnsureIssuanceJobParams{CertificateID: cert.ID, CertificateVersionID: &version.ID, Reason: certificates.JobReasonRenewal, NextRunAt: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+		if isCandidate(t, cert.ID) {
+			t.Fatal("certificate with a waiting renewal job is a renewal candidate")
+		}
+	})
+
 	t.Run("failed renewal older than backoff is a candidate", func(t *testing.T) {
 		cert := newCertificate(t, "old-failure.renewal.example.com")
 		issueValidVersion(t, cert.ID, certificates.IssuanceReasonInitialIssue, time.Now().Add(10*24*time.Hour))

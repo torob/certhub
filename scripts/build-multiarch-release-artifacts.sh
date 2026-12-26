@@ -64,6 +64,10 @@ for target in "${targets[@]}"; do
   cp -a "$repo_root/deploy/helm/certhub-server" "$archive_root/deploy/helm"/
   cp -a "$repo_root/deploy/helm/certhub-operator" "$archive_root/deploy/helm"/
   cp -a "$repo_root/deploy/systemd"/. "$archive_root/deploy/systemd"/
+  # The archive must deploy the images of its own release.
+  sed -i -e "s/^version: .*/version: $version/" -e "s/^appVersion: .*/appVersion: \"$version\"/" "$archive_root"/deploy/helm/*/Chart.yaml
+  sed -i -E "s/(certhub-server:|CERTHUB_IMAGE_TAG(=|:-))[0-9]+\.[0-9]+\.[0-9]+/\1$version/" \
+    "$archive_root/deploy/docker/compose/compose.yaml" "$archive_root/deploy/docker/compose/example.env" "$archive_root/deploy/docker/compose/README.md"
   cp -a "$repo_root/api/openapi.yaml" "$archive_root/api/openapi.yaml"
   cp -a "$repo_root/specs"/. "$archive_root/specs"/
   find "$repo_root/migrations/postgres" -maxdepth 1 -type f -name '*.sql' -exec cp -a {} "$archive_root/migrations/postgres/" \;

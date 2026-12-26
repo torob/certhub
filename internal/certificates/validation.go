@@ -124,6 +124,16 @@ func validateList(params *ListCertificatesParams) error {
 	return nil
 }
 
+func validateApplicationActor(actor ApplicationActor) error {
+	if err := storage.ValidateUUID(actor.ApplicationID, "application_id"); err != nil {
+		return err
+	}
+	if err := storage.ValidateUUID(actor.TokenID, "application_token_id"); err != nil {
+		return err
+	}
+	return storage.ValidateTokenHash(actor.TokenHash, "token_hash")
+}
+
 func validateCreateIssuingVersion(params *CreateIssuingVersionParams) error {
 	if err := storage.ValidateUUID(params.ID, "certificate_version_id"); err != nil {
 		return err

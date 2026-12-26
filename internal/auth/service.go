@@ -39,10 +39,22 @@ const (
 	oidcLoginStateTTL       = 10 * time.Minute
 	password2FASetupTTL     = 10 * time.Minute
 	defaultPasswordResetTTL = time.Hour
-	totpIssuer              = "Certhub"
-	totpDigits              = 6
-	totpPeriodSeconds       = 30
-	totpAllowedSkewWindow   = 1
+	// recoveryWriteTimeout is long, because an account recovery revokes all
+	// sessions of the User and there can be many.
+	recoveryWriteTimeout = 2 * time.Minute
+	failureEventTimeout  = 5 * time.Second
+	// defaultOIDCProviderTimeout is the time for all provider requests of one
+	// login step together, with their retries and Retry-After delays.
+	defaultOIDCProviderTimeout = 30 * time.Second
+	oidcDiscoveryTTL           = 5 * time.Minute
+	oidcCleanupTimeout         = 5 * time.Second
+	oidcHandoffCleanupBatch    = 1000
+	oidcStateCleanupBatch      = 100
+
+	totpIssuer            = "Certhub"
+	totpDigits            = 6
+	totpPeriodSeconds     = 30
+	totpAllowedSkewWindow = 1
 )
 
 var (
@@ -63,6 +75,10 @@ var (
 	ErrOIDCUserNotProvisioned     = errors.New("oidc user not provisioned")
 	ErrIdentityServiceUnavailable = errors.New("identity service unavailable")
 	ErrInvalidPasswordReset       = errors.New("invalid password reset")
+
+	// errCredentialsChanged reports that the User row changed between the
+	// password check and the write transaction.
+	errCredentialsChanged = errors.New("credentials changed during login")
 )
 
 type SessionRepository interface {
@@ -104,11 +120,21 @@ type Service struct {
 	keys      *security.KeySet
 	cfg       config.AuthConfig
 	tx        storage.Beginner
-	http      *http.Client
-	retry     netretry.Policy
-	client    netretry.Doer
-	// loginLimiter is shared by transaction-scoped copies of the Service.
+	// db is the open transaction. It is set only in the copies that
+	// withWriteTx makes.
+	db     storage.DBTX
+	http   *http.Client
+	retry  netretry.Policy
+	client netretry.Doer
+	// The fields below are shared by transaction-scoped copies of the Service.
 	loginLimiter *LoginRateLimiter
+	auditLimiter *anonymousAuditLimiter
+	discovery    *oidcDiscoveryCache
+	oidcCleanup  *sync.Mutex
+	// resets has the IDs of the reset links that are being used.
+	resets *sync.Map
+
+	oidcProviderTimeout time.Duration
 }
 
 type ServiceConfig struct {
@@ -198,6 +224,12 @@ func NewService(cfg ServiceConfig, opts ...ServiceOption) *Service {
 		retry:     cfg.RetryPolicy,
 
 		loginLimiter: NewLoginRateLimiter(LoginRateLimitConfig{}),
+		auditLimiter: newAnonymousAuditLimiter(),
+		discovery:    &oidcDiscoveryCache{lock: make(chan struct{}, 1)},
+		oidcCleanup:  &sync.Mutex{},
+		resets:       &sync.Map{},
+
+		oidcProviderTimeout: defaultOIDCProviderTimeout,
 	}
 	if s.http == nil {
 		s.http = http.DefaultClient
@@ -210,120 +242,156 @@ func NewService(cfg ServiceConfig, opts ...ServiceOption) *Service {
 }
 
 // PasswordLogin applies the login rate limit before any lookup or Argon2id
-// work, and before the write transaction opens. Unknown and known emails use
-// the same keys and counters.
+// work. Unknown and known emails use the same keys and counters, and the same
+// steps up to the result of the password check.
 func (s *Service) PasswordLogin(ctx context.Context, params PasswordLoginParams) (LoginResult, error) {
 	if err := s.ready(); err != nil {
 		return LoginResult{}, err
 	}
 	attempt, err := s.loginLimiter.begin(params.Email, params.Audit.SourceIP)
 	if err != nil {
-		// No User lookup was made, so the event does not name a User.
-		_ = s.auditSystemFailure(ctx, "user_login_failed", "user", nil, params.Audit, map[string]any{"method": string(AuthMethodPassword), "reason": "rate_limited"})
+		s.auditRateLimitedLogin(ctx, params.Audit)
 		return LoginResult{}, err
 	}
 	var result LoginResult
-	var loginErr error
-	err = s.withWriteTx(ctx, func(txsvc *Service) error {
-		result, loginErr = txsvc.verifyPasswordLogin(ctx, params)
-		if isRejectedPasswordLogin(loginErr) {
-			// Commit, so that the user_login_failed audit event is stored.
-			// A rejected login makes no other writes.
-			return nil
+	user, err := s.findLoginUser(ctx, params)
+	if err == nil {
+		var matched bool
+		result, matched, err = s.loginWithPassword(ctx, user, params)
+		if !matched && errors.Is(err, ErrRateLimited) {
+			s.auditRateLimitedLogin(ctx, params.Audit)
 		}
-		return loginErr
-	})
-	if isRejectedPasswordLogin(loginErr) {
-		err = loginErr
 	}
 	attempt.finishWith(err, err == nil && result.Status == "completed")
 	return result, err
 }
 
-// isRejectedPasswordLogin reports whether err is an expected password login
-// rejection. verifyPasswordLogin writes a user_login_failed audit event and
-// no other change before it returns one of these errors.
-func isRejectedPasswordLogin(err error) bool {
-	return errors.Is(err, ErrInvalidCredentials) ||
-		errors.Is(err, ErrInvalid2FACode) ||
-		errors.Is(err, ErrPassword2FARequired) ||
-		errors.Is(err, ErrPasswordAuthDisabled)
+// findLoginUser returns nil for an unknown email.
+func (s *Service) findLoginUser(ctx context.Context, params PasswordLoginParams) (*users.User, error) {
+	if !s.cfg.Password.Enabled {
+		s.auditAnonymousFailure(ctx, "user_login_failed", "user", nil, params.Audit, "password_auth_disabled", map[string]any{"method": string(AuthMethodPassword)})
+		return nil, ErrPasswordAuthDisabled
+	}
+	user, err := s.userRepo.LookupByNormalizedEmail(ctx, params.Email)
+	if errors.Is(err, storage.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &user, nil
 }
 
-func (s *Service) verifyPasswordLogin(ctx context.Context, params PasswordLoginParams) (LoginResult, error) {
-	if err := s.ready(); err != nil {
-		return LoginResult{}, err
-	}
-	if !s.cfg.Password.Enabled {
-		_ = s.auditSystemFailure(ctx, "user_login_failed", "user", nil, params.Audit, map[string]any{"method": string(AuthMethodPassword), "reason": "password_auth_disabled"})
-		return LoginResult{}, ErrPasswordAuthDisabled
-	}
-	user, lookupErr := s.userRepo.LookupByNormalizedEmail(ctx, params.Email)
-	if lookupErr == nil {
-		// A reset must either revoke this login or finish before we verify the
-		// password; an earlier, unlocked password snapshot is not sufficient.
-		user, lookupErr = s.userRepo.GetForUpdate(ctx, user.ID)
-	}
-	if lookupErr != nil {
-		if err := s.verifyDummyPasswordWithSlot(ctx, params.Password); err != nil {
-			return LoginResult{}, err
+// loginWithPassword checks the password and then logs the User in. The bool
+// result reports whether the password was right.
+//
+// No transaction is open during the check. A login that waits for a slot must
+// not hold a database connection, and a row lock would make parallel logins
+// slower only for emails that have a User.
+func (s *Service) loginWithPassword(ctx context.Context, user *users.User, params PasswordLoginParams) (LoginResult, bool, error) {
+	for range 2 {
+		match, needsRehash, err := s.checkLoginPassword(ctx, user, params.Password)
+		if err != nil {
+			return LoginResult{}, false, err
 		}
-		_ = s.auditSystemFailure(ctx, "user_login_failed", "user", nil, params.Audit, map[string]any{"method": string(AuthMethodPassword), "reason": "invalid_credentials"})
-		return LoginResult{}, ErrInvalidCredentials
-	}
-	targetID := &user.ID
-	if user.Status != users.StatusActive || user.PasswordHash == nil {
-		if err := s.verifyDummyPasswordWithSlot(ctx, params.Password); err != nil {
-			return LoginResult{}, err
+		if !match {
+			break
 		}
-		_ = s.auditSystemFailure(ctx, "user_login_failed", "user", targetID, params.Audit, map[string]any{"method": string(AuthMethodPassword), "reason": "invalid_credentials"})
-		return LoginResult{}, ErrInvalidCredentials
+		var rehash storage.OptionalString
+		if needsRehash {
+			// The old hash still works, so a failure here waits for the next login.
+			if hash, err := s.loginLimiter.HashPassword(ctx, params.Password); err == nil {
+				rehash = storage.SetString(hash)
+			}
+		}
+		result, current, err := s.finishPasswordLogin(ctx, *user, rehash, params)
+		if !errors.Is(err, errCredentialsChanged) {
+			return result, true, err
+		}
+		// A password reset, or the rehash of a parallel login, was faster. Only
+		// a check against the new hash can tell which one it was.
+		user = &current
 	}
-	match, needsRehash, err := s.verifyPasswordWithSlot(ctx, params.Password, *user.PasswordHash)
+	var targetID *string
+	if user != nil {
+		targetID = &user.ID
+	}
+	_ = s.auditSystemFailure(ctx, "user_login_failed", "user", targetID, params.Audit, map[string]any{"method": string(AuthMethodPassword), "reason": "invalid_credentials"})
+	return LoginResult{}, false, ErrInvalidCredentials
+}
+
+// checkLoginPassword spends the same Argon2id work for an unknown email, a
+// disabled User, and a User without a password.
+func (s *Service) checkLoginPassword(ctx context.Context, user *users.User, password string) (match, needsRehash bool, err error) {
+	if user == nil || user.Status != users.StatusActive || user.PasswordHash == nil {
+		return false, false, s.verifyDummyPasswordWithSlot(ctx, password)
+	}
+	return s.verifyPasswordWithSlot(ctx, password, *user.PasswordHash)
+}
+
+// finishPasswordLogin logs in the User whose password was checked. It returns
+// errCredentialsChanged and the current User when the check does not hold for
+// the locked row any more.
+func (s *Service) finishPasswordLogin(ctx context.Context, checked users.User, rehash storage.OptionalString, params PasswordLoginParams) (LoginResult, users.User, error) {
+	var result LoginResult
+	var current users.User
+	err := s.withWriteTx(ctx, func(txsvc *Service) error {
+		var err error
+		current, err = txsvc.userRepo.GetForUpdate(ctx, checked.ID)
+		if err != nil {
+			return err
+		}
+		if current.Status != users.StatusActive || current.PasswordHash == nil || *current.PasswordHash != *checked.PasswordHash {
+			return errCredentialsChanged
+		}
+		result, err = txsvc.createPasswordLogin(ctx, current, rehash, params)
+		return err
+	})
 	if err != nil {
-		return LoginResult{}, err
+		reason := ""
+		switch {
+		case errors.Is(err, ErrPassword2FARequired):
+			reason = "password_2fa_required"
+		case errors.Is(err, ErrInvalid2FACode):
+			reason = "invalid_2fa_code"
+		case errors.Is(err, context.Canceled):
+			// The client learned nothing, but its password was right.
+			reason = "request_canceled"
+		}
+		if reason != "" {
+			_ = s.auditSystemFailure(ctx, "user_login_failed", "user", &checked.ID, params.Audit, map[string]any{"method": string(AuthMethodPassword), "reason": reason})
+		}
+		return LoginResult{}, current, err
 	}
-	if !match {
-		_ = s.auditSystemFailure(ctx, "user_login_failed", "user", targetID, params.Audit, map[string]any{"method": string(AuthMethodPassword), "reason": "invalid_credentials"})
-		return LoginResult{}, ErrInvalidCredentials
-	}
+	return result, current, nil
+}
+
+// createPasswordLogin runs in the write transaction, after the password check
+// and with the User row locked.
+func (s *Service) createPasswordLogin(ctx context.Context, user users.User, rehash storage.OptionalString, params PasswordLoginParams) (LoginResult, error) {
 	if s.cfg.Password.TwoFARequired && (!user.Password2FAEnabled || user.TOTPSecretEncrypted == nil) {
 		result, err := s.startPassword2FARequiredLoginSetup(ctx, user, params.Audit)
 		if err != nil {
 			return LoginResult{}, err
 		}
-		if needsRehash {
-			hash, err := security.HashPassword(params.Password)
-			if err != nil {
-				return LoginResult{}, err
-			}
-			if _, err := s.userRepo.Update(ctx, user.ID, users.UpdateUserParams{PasswordHash: storage.SetString(hash)}); err != nil {
+		if rehash.Set {
+			if _, err := s.userRepo.Update(ctx, user.ID, users.UpdateUserParams{PasswordHash: rehash}); err != nil {
 				return LoginResult{}, err
 			}
 		}
 		return result, nil
 	}
 	if err := s.verifyPasswordTOTP(user, params.TOTPCode); err != nil {
-		reason := "invalid_2fa_code"
-		if errors.Is(err, ErrPassword2FARequired) {
-			reason = "password_2fa_required"
-		}
-		_ = s.auditSystemFailure(ctx, "user_login_failed", "user", targetID, params.Audit, map[string]any{"method": string(AuthMethodPassword), "reason": reason})
 		return LoginResult{}, err
 	}
 	tokens, session, err := s.createSession(ctx, user.ID, AuthMethodPassword, params.Audit)
 	if err != nil {
 		return LoginResult{}, err
 	}
-	update := users.UpdateUserParams{LastLoginAt: storage.SetTime(time.Now().UTC())}
-	if needsRehash {
-		hash, err := security.HashPassword(params.Password)
-		if err != nil {
-			return LoginResult{}, err
-		}
-		update.PasswordHash = storage.SetString(hash)
-	}
-	updated, err := s.userRepo.Update(ctx, user.ID, update)
+	updated, err := s.userRepo.Update(ctx, user.ID, users.UpdateUserParams{
+		LastLoginAt:  storage.SetTime(time.Now().UTC()),
+		PasswordHash: rehash,
+	})
 	if err != nil {
 		return LoginResult{}, err
 	}
@@ -334,6 +402,12 @@ func (s *Service) verifyPasswordLogin(ctx context.Context, params PasswordLoginP
 		return LoginResult{}, err
 	}
 	return LoginResult{Status: "completed", User: updated, Tokens: tokens}, nil
+}
+
+// auditRateLimitedLogin does not name a User: the event must not depend on
+// whether the email has one.
+func (s *Service) auditRateLimitedLogin(ctx context.Context, auditCtx AuditContext) {
+	s.auditAnonymousFailure(ctx, "user_login_failed", "user", nil, auditCtx, "rate_limited", map[string]any{"method": string(AuthMethodPassword)})
 }
 
 func (s *Service) ValidateUserAccessToken(ctx context.Context, token string) (AuthenticatedUser, error) {
@@ -369,7 +443,7 @@ func (s *Service) Refresh(ctx context.Context, accessToken string, auditCtx Audi
 		return RefreshResult{}, err
 	}
 	if err := validatePresentedUserAccessToken(accessToken); err != nil {
-		_ = s.auditSystemFailure(ctx, "user_session_refreshed", "user_session", nil, auditCtx, map[string]any{"reason": "invalid_token"})
+		s.auditAnonymousFailure(ctx, "user_session_refreshed", "user_session", nil, auditCtx, "invalid_token", nil)
 		return RefreshResult{}, ErrInvalidToken
 	}
 	newAccessToken, err := randomPrefixedToken(UserAccessTokenPrefix)
@@ -388,14 +462,7 @@ func (s *Service) Refresh(ctx context.Context, accessToken string, auditCtx Audi
 	}
 	session, err := s.authRepo.RotateAccessToken(ctx, params)
 	if err != nil {
-		reason := "invalid_token"
-		if errors.Is(err, ErrSessionExpired) {
-			reason = "session_expired"
-		}
-		if errors.Is(err, ErrAccessTokenReused) {
-			reason = "token_reuse"
-		}
-		_ = s.auditSystemFailure(ctx, "user_session_refreshed", "user_session", nil, auditCtx, map[string]any{"reason": reason})
+		s.auditRefreshFailure(ctx, err, auditCtx)
 		if errors.Is(err, ErrSessionExpired) {
 			return RefreshResult{}, ErrSessionExpired
 		}
@@ -413,6 +480,53 @@ func (s *Service) Refresh(ctx context.Context, accessToken string, auditCtx Audi
 		AccessExpiresAt:  session.AccessExpiresAt,
 		SessionExpiresAt: session.SessionExpiresAt,
 	}}, nil
+}
+
+// auditRefreshFailure writes the event of a refused refresh. An unknown token
+// and an old token of an ended session can be sent again and again. All other
+// failures end the token or the session, so each of them occurs only once.
+func (s *Service) auditRefreshFailure(ctx context.Context, err error, auditCtx AuditContext) {
+	reason := "invalid_token"
+	if errors.Is(err, ErrSessionExpired) {
+		reason = "session_expired"
+	}
+	if errors.Is(err, ErrAccessTokenReused) {
+		reason = "token_reuse"
+	}
+	if errors.Is(err, storage.ErrNoRows) || errors.Is(err, errSessionAlreadyEnded) {
+		s.auditAnonymousFailure(ctx, "user_session_refreshed", "user_session", nil, auditCtx, reason, nil)
+		return
+	}
+	_ = s.auditSystemFailure(ctx, "user_session_refreshed", "user_session", nil, auditCtx, map[string]any{"reason": reason})
+}
+
+// LogoutWithAccessToken ends the session of the presented access token. It
+// refuses a token that was rotated before, but ends that session too, as
+// Refresh does: one session must not continue with two clients.
+func (s *Service) LogoutWithAccessToken(ctx context.Context, accessToken string, auditCtx AuditContext) error {
+	current, err := s.ValidateUserAccessToken(ctx, accessToken)
+	if err == nil {
+		return s.Logout(ctx, current, auditCtx)
+	}
+	if errors.Is(err, ErrInvalidToken) && validatePresentedUserAccessToken(accessToken) == nil {
+		if err := s.endReusedSession(ctx, accessToken, auditCtx); err != nil {
+			return err
+		}
+	}
+	return err
+}
+
+func (s *Service) endReusedSession(ctx context.Context, accessToken string, auditCtx AuditContext) error {
+	return s.withWriteTx(ctx, func(txsvc *Service) error {
+		if txsvc.db == nil {
+			return nil
+		}
+		sessionID, err := revokeReusedAccessToken(ctx, txsvc.db, txsvc.keys.HashToken(accessToken))
+		if err != nil || sessionID == "" {
+			return err
+		}
+		return txsvc.auditSystemEvent(ctx, "user_session_revoked", "user_session", &sessionID, auditCtx, audit.ResultSuccess, map[string]any{"reason": string(SessionRevokedTokenReuse)})
+	})
 }
 
 func (s *Service) Logout(ctx context.Context, current AuthenticatedUser, auditCtx AuditContext) error {
@@ -449,32 +563,44 @@ func (s *Service) setupPassword2FA(ctx context.Context, current AuthenticatedUse
 	if err := s.ready(); err != nil {
 		return TOTPProvisioning{}, err
 	}
-	if current.User.Password2FAEnabled || current.User.TOTPSecretEncrypted != nil || current.User.PendingTOTPSecretEncrypted != nil {
-		return TOTPProvisioning{}, ErrConflict
-	}
-	provisioning, encrypted, err := s.newTOTPProvisioning(current.User.ID, current.User.Email)
+	user, err := s.lockCurrentUser(ctx, current)
 	if err != nil {
 		return TOTPProvisioning{}, err
 	}
-	_, err = s.userRepo.Update(ctx, current.User.ID, users.UpdateUserParams{
+	if user.Password2FAEnabled || user.TOTPSecretEncrypted != nil || user.PendingTOTPSecretEncrypted != nil {
+		return TOTPProvisioning{}, ErrConflict
+	}
+	provisioning, encrypted, err := s.newTOTPProvisioning(user.ID, user.Email)
+	if err != nil {
+		return TOTPProvisioning{}, err
+	}
+	_, err = s.userRepo.Update(ctx, user.ID, users.UpdateUserParams{
 		PendingTOTPSecretEncrypted: storage.SetString(encrypted),
 	})
 	if err != nil {
 		return TOTPProvisioning{}, err
 	}
-	if err := s.auditUserEvent(ctx, current.User.ID, "password_2fa_setup_started", "user", &current.User.ID, auditCtx, audit.ResultSuccess, map[string]any{}); err != nil {
+	if err := s.auditUserEvent(ctx, user.ID, "password_2fa_setup_started", "user", &user.ID, auditCtx, audit.ResultSuccess, map[string]any{}); err != nil {
 		return TOTPProvisioning{}, err
 	}
 	return provisioning, nil
 }
 
-func (s *Service) ConfirmPassword2FA(ctx context.Context, current AuthenticatedUser, code string, auditCtx AuditContext) error {
-	return s.withWriteTx(ctx, func(txsvc *Service) error {
-		return txsvc.confirmPassword2FA(ctx, current, code, auditCtx)
-	})
+// lockCurrentUser reloads the User of the request and keeps the row locked
+// until the transaction ends. A credential reset after the authentication of
+// the request ends the session, and this User must then not write any more.
+func (s *Service) lockCurrentUser(ctx context.Context, current AuthenticatedUser) (users.User, error) {
+	if s.db == nil {
+		return s.userRepo.GetForUpdate(ctx, current.User.ID)
+	}
+	_, user, err := users.ReloadActorAndLockUser(ctx, s.db, current.User.ID, current.Session.ID, current.User.ID)
+	if errors.Is(err, users.ErrActorRevoked) {
+		return users.User{}, ErrInvalidToken
+	}
+	return user, err
 }
 
-func (s *Service) confirmPassword2FA(ctx context.Context, current AuthenticatedUser, code string, auditCtx AuditContext) (err error) {
+func (s *Service) ConfirmPassword2FA(ctx context.Context, current AuthenticatedUser, code string, auditCtx AuditContext) (err error) {
 	if err := s.ready(); err != nil {
 		return err
 	}
@@ -483,34 +609,38 @@ func (s *Service) confirmPassword2FA(ctx context.Context, current AuthenticatedU
 		return err
 	}
 	defer func() { attempt.finishWith(err, false) }()
-	if current.User.PendingTOTPSecretEncrypted == nil {
+	return s.withWriteTx(ctx, func(txsvc *Service) error {
+		return txsvc.confirmPassword2FA(ctx, current, code, auditCtx)
+	})
+}
+
+func (s *Service) confirmPassword2FA(ctx context.Context, current AuthenticatedUser, code string, auditCtx AuditContext) error {
+	user, err := s.lockCurrentUser(ctx, current)
+	if err != nil {
+		return err
+	}
+	if user.PendingTOTPSecretEncrypted == nil {
 		return ErrNotFound
 	}
-	secret, err := s.keys.DecryptTOTPSecret(*current.User.PendingTOTPSecretEncrypted, totpAAD(current.User.ID))
+	secret, err := s.keys.DecryptTOTPSecret(*user.PendingTOTPSecretEncrypted, totpAAD(user.ID))
 	if err != nil {
 		return err
 	}
 	if !VerifyTOTP(secret, code, time.Now().UTC()) {
 		return ErrInvalid2FACode
 	}
-	_, err = s.userRepo.Update(ctx, current.User.ID, users.UpdateUserParams{
-		TOTPSecretEncrypted:        storage.SetString(*current.User.PendingTOTPSecretEncrypted),
+	_, err = s.userRepo.Update(ctx, user.ID, users.UpdateUserParams{
+		TOTPSecretEncrypted:        storage.SetString(*user.PendingTOTPSecretEncrypted),
 		PendingTOTPSecretEncrypted: storage.ClearString(),
 		Password2FAEnabled:         storage.SetBool(true),
 	})
 	if err != nil {
 		return err
 	}
-	return s.auditUserEvent(ctx, current.User.ID, "password_2fa_enabled", "user", &current.User.ID, auditCtx, audit.ResultSuccess, map[string]any{})
+	return s.auditUserEvent(ctx, user.ID, "password_2fa_enabled", "user", &user.ID, auditCtx, audit.ResultSuccess, map[string]any{})
 }
 
-func (s *Service) DisablePassword2FA(ctx context.Context, current AuthenticatedUser, password, code string, auditCtx AuditContext) error {
-	return s.withWriteTx(ctx, func(txsvc *Service) error {
-		return txsvc.disablePassword2FA(ctx, current, password, code, auditCtx)
-	})
-}
-
-func (s *Service) disablePassword2FA(ctx context.Context, current AuthenticatedUser, password, code string, auditCtx AuditContext) (err error) {
+func (s *Service) DisablePassword2FA(ctx context.Context, current AuthenticatedUser, password, code string, auditCtx AuditContext) (err error) {
 	if err := s.ready(); err != nil {
 		return err
 	}
@@ -519,21 +649,15 @@ func (s *Service) disablePassword2FA(ctx context.Context, current AuthenticatedU
 		return err
 	}
 	defer func() { attempt.finishWith(err, false) }()
-	if s.cfg.Password.TwoFARequired && current.User.PasswordHash != nil {
-		return ErrPassword2FARequired
+	if err := s.password2FACanBeDisabled(current.User); err != nil {
+		return err
 	}
-	if current.User.TOTPSecretEncrypted == nil || !current.User.Password2FAEnabled {
-		return ErrNotFound
-	}
-	if code != "" {
-		secret, err := s.keys.DecryptTOTPSecret(*current.User.TOTPSecretEncrypted, totpAAD(current.User.ID))
-		if err != nil {
-			return err
+	if code == "" {
+		// The Argon2id run needs no transaction. The transaction then checks
+		// that this is still the hash of the User.
+		if password == "" || current.User.PasswordHash == nil {
+			return ErrInvalidCredentials
 		}
-		if !VerifyTOTP(secret, code, time.Now().UTC()) {
-			return ErrInvalid2FACode
-		}
-	} else if password != "" && current.User.PasswordHash != nil {
 		match, _, err := s.verifyPasswordWithSlot(ctx, password, *current.User.PasswordHash)
 		if err != nil {
 			return err
@@ -541,10 +665,38 @@ func (s *Service) disablePassword2FA(ctx context.Context, current AuthenticatedU
 		if !match {
 			return ErrInvalidCredentials
 		}
-	} else {
+	}
+	return s.withWriteTx(ctx, func(txsvc *Service) error {
+		return txsvc.disablePassword2FA(ctx, current, code, auditCtx)
+	})
+}
+
+func (s *Service) password2FACanBeDisabled(user users.User) error {
+	if s.cfg.Password.TwoFARequired && user.PasswordHash != nil {
+		return ErrPassword2FARequired
+	}
+	if user.TOTPSecretEncrypted == nil || !user.Password2FAEnabled {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Service) disablePassword2FA(ctx context.Context, current AuthenticatedUser, code string, auditCtx AuditContext) error {
+	user, err := s.lockCurrentUser(ctx, current)
+	if err != nil {
+		return err
+	}
+	if err := s.password2FACanBeDisabled(user); err != nil {
+		return err
+	}
+	if code != "" {
+		if err := s.checkTOTPCode(user, code); err != nil {
+			return err
+		}
+	} else if user.PasswordHash == nil || *user.PasswordHash != *current.User.PasswordHash {
 		return ErrInvalidCredentials
 	}
-	_, err = s.userRepo.Update(ctx, current.User.ID, users.UpdateUserParams{
+	_, err = s.userRepo.Update(ctx, user.ID, users.UpdateUserParams{
 		Password2FAEnabled:         storage.SetBool(false),
 		TOTPSecretEncrypted:        storage.ClearString(),
 		PendingTOTPSecretEncrypted: storage.ClearString(),
@@ -552,7 +704,7 @@ func (s *Service) disablePassword2FA(ctx context.Context, current AuthenticatedU
 	if err != nil {
 		return err
 	}
-	return s.auditUserEvent(ctx, current.User.ID, "password_2fa_disabled", "user", &current.User.ID, auditCtx, audit.ResultSuccess, map[string]any{})
+	return s.auditUserEvent(ctx, user.ID, "password_2fa_disabled", "user", &user.ID, auditCtx, audit.ResultSuccess, map[string]any{})
 }
 
 func (s *Service) AdminCreatePasswordResetLink(ctx context.Context, current AuthenticatedUser, userID string, resetURL func(string) string, auditCtx AuditContext) (PasswordResetLinkResult, error) {
@@ -569,12 +721,9 @@ func (s *Service) adminCreatePasswordResetLink(ctx context.Context, current Auth
 	if err := s.ready(); err != nil {
 		return PasswordResetLinkResult{}, err
 	}
-	if current.User.GlobalRole != users.GlobalRoleAdmin {
-		return PasswordResetLinkResult{}, ErrForbidden
-	}
-	target, err := s.userRepo.Get(ctx, userID)
+	target, err := s.lockAdminTarget(ctx, current, userID)
 	if err != nil {
-		return PasswordResetLinkResult{}, ErrNotFound
+		return PasswordResetLinkResult{}, err
 	}
 	token, err := randomPrefixedToken(PasswordResetPrefix)
 	if err != nil {
@@ -600,68 +749,150 @@ func (s *Service) adminCreatePasswordResetLink(ctx context.Context, current Auth
 	return PasswordResetLinkResult{Email: target.Email, ExpiresAt: reset.ExpiresAt, ResetURL: rawURL}, nil
 }
 
+// lockAdminTarget locks the User that an admin changes. It checks in the same
+// transaction that the acting User is still an admin with an active session.
+func (s *Service) lockAdminTarget(ctx context.Context, current AuthenticatedUser, userID string) (users.User, error) {
+	if current.User.GlobalRole != users.GlobalRoleAdmin {
+		return users.User{}, ErrForbidden
+	}
+	if storage.ValidateUUID(userID, "user_id") != nil {
+		return users.User{}, ErrNotFound
+	}
+	if s.db == nil {
+		target, err := s.userRepo.GetForUpdate(ctx, userID)
+		if err != nil {
+			return users.User{}, ErrNotFound
+		}
+		return target, nil
+	}
+	role, target, err := users.ReloadActorAndLockUser(ctx, s.db, current.User.ID, current.Session.ID, userID)
+	switch {
+	case errors.Is(err, users.ErrActorRevoked):
+		return users.User{}, ErrForbidden
+	case errors.Is(err, storage.ErrNoRows):
+		return users.User{}, ErrNotFound
+	case err != nil:
+		return users.User{}, err
+	case role != users.GlobalRoleAdmin:
+		return users.User{}, ErrForbidden
+	}
+	return target, nil
+}
+
 func (s *Service) PreviewPasswordReset(ctx context.Context, token string) (PasswordResetPreviewResult, error) {
 	if err := s.ready(); err != nil {
 		return PasswordResetPreviewResult{}, err
 	}
-	if err := validatePresentedPasswordResetToken(token); err != nil {
-		return PasswordResetPreviewResult{}, ErrInvalidPasswordReset
-	}
-	reset, err := s.authRepo.GetActivePasswordResetByHash(ctx, s.keys.HashToken(token))
+	reset, user, err := s.usablePasswordReset(ctx, token)
 	if err != nil {
-		return PasswordResetPreviewResult{}, ErrInvalidPasswordReset
-	}
-	user, err := s.userRepo.Get(ctx, reset.UserID)
-	if err != nil {
-		return PasswordResetPreviewResult{}, ErrInvalidPasswordReset
+		return PasswordResetPreviewResult{}, err
 	}
 	return PasswordResetPreviewResult{Email: user.Email, ExpiresAt: reset.ExpiresAt}, nil
 }
 
-func (s *Service) CompletePasswordReset(ctx context.Context, token, password string, auditCtx AuditContext) error {
-	return s.withWriteTx(ctx, func(txsvc *Service) error {
-		return txsvc.completePasswordReset(ctx, token, password, auditCtx)
-	})
+// usablePasswordReset returns the reset of a link and its target User. A link
+// gives the right to set a password only as long as the admin who created it
+// has this right.
+func (s *Service) usablePasswordReset(ctx context.Context, token string) (PasswordResetToken, users.User, error) {
+	if err := validatePresentedPasswordResetToken(token); err != nil {
+		return PasswordResetToken{}, users.User{}, ErrInvalidPasswordReset
+	}
+	reset, err := s.authRepo.GetActivePasswordResetByHash(ctx, s.keys.HashToken(token))
+	if err != nil {
+		return PasswordResetToken{}, users.User{}, ErrInvalidPasswordReset
+	}
+	creator, err := s.userRepo.Get(ctx, reset.CreatedByUserID)
+	if err != nil || creator.Status != users.StatusActive || creator.GlobalRole != users.GlobalRoleAdmin {
+		return PasswordResetToken{}, users.User{}, ErrInvalidPasswordReset
+	}
+	user, err := s.userRepo.Get(ctx, reset.UserID)
+	if err != nil || user.Status != users.StatusActive {
+		return PasswordResetToken{}, users.User{}, ErrInvalidPasswordReset
+	}
+	return reset, user, nil
 }
 
-func (s *Service) completePasswordReset(ctx context.Context, token, password string, auditCtx AuditContext) error {
+func (s *Service) CompletePasswordReset(ctx context.Context, token, password string, auditCtx AuditContext) error {
 	if err := s.ready(); err != nil {
 		return err
 	}
-	if err := validatePresentedPasswordResetToken(token); err != nil {
-		return ErrInvalidPasswordReset
-	}
-	tokenHash := s.keys.HashToken(token)
-	reset, err := s.authRepo.GetActivePasswordResetByHash(ctx, tokenHash)
+	reset, user, err := s.usablePasswordReset(ctx, token)
 	if err != nil {
-		return ErrInvalidPasswordReset
-	}
-	user, err := s.userRepo.GetForUpdate(ctx, reset.UserID)
-	if err != nil {
-		return ErrInvalidPasswordReset
+		return err
 	}
 	if err := security.ValidatePasswordPolicy(password, user.Email); err != nil {
 		return ErrInvalidRequest
 	}
-	hash, err := security.HashPassword(password)
+	// Parallel requests with one link would only wait for each other, each with
+	// a database connection.
+	if _, busy := s.resets.LoadOrStore(reset.ID, struct{}{}); busy {
+		return ErrInvalidPasswordReset
+	}
+	defer s.resets.Delete(reset.ID)
+	hash, err := s.loginLimiter.HashPassword(ctx, password)
 	if err != nil {
 		return err
 	}
-	consumed, err := s.authRepo.ConsumePasswordReset(ctx, tokenHash)
+	// The hash is done, so use up the link also when the client has gone.
+	// Otherwise one link could cost any number of Argon2id runs.
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recoveryWriteTimeout)
+	defer cancel()
+	return s.withWriteTx(writeCtx, func(txsvc *Service) error {
+		return txsvc.completePasswordReset(writeCtx, reset, hash, auditCtx)
+	})
+}
+
+func (s *Service) completePasswordReset(ctx context.Context, reset PasswordResetToken, passwordHash string, auditCtx AuditContext) error {
+	if s.db != nil {
+		role, user, err := users.ReloadActorAndLockUser(ctx, s.db, reset.CreatedByUserID, "", reset.UserID)
+		if err != nil && !errors.Is(err, users.ErrActorRevoked) {
+			return err
+		}
+		if err != nil || role != users.GlobalRoleAdmin || user.Status != users.StatusActive {
+			return ErrInvalidPasswordReset
+		}
+	}
+	consumed, err := s.authRepo.ConsumePasswordReset(ctx, reset.TokenHash)
 	if err != nil || consumed.ID != reset.ID {
 		return ErrInvalidPasswordReset
 	}
-	updated, err := s.userRepo.Update(ctx, user.ID, users.UpdateUserParams{PasswordHash: storage.SetString(hash)})
+	updated, err := s.userRepo.Update(ctx, reset.UserID, users.UpdateUserParams{
+		PasswordHash: storage.SetString(passwordHash),
+		// A 2FA setup that started before the reset must not be completed.
+		PendingTOTPSecretEncrypted: storage.ClearString(),
+	})
 	if err != nil {
 		return err
 	}
-	if _, err := s.authRepo.RevokeUserSessions(ctx, updated.ID, SessionRevokedPasswordReset); err != nil {
+	if err := s.endRecoveredAccess(ctx, updated.ID, SessionRevokedPasswordReset); err != nil {
 		return err
 	}
 	return s.auditUserEvent(ctx, updated.ID, "password_reset_completed", "user", &updated.ID, auditCtx, audit.ResultSuccess, map[string]any{})
 }
 
+// endRecoveredAccess ends what the account made before its recovery: sessions,
+// unfinished logins, invites, and reset links for other Users.
+func (s *Service) endRecoveredAccess(ctx context.Context, userID string, reason SessionRevokedReason) error {
+	if s.db != nil {
+		userRepo := users.NewRepository(s.db)
+		if err := userRepo.ExpireInvitesCreatedBy(ctx, userID); err != nil {
+			return err
+		}
+		// Keep a link that another admin created for this User, because it is
+		// part of the recovery.
+		if err := userRepo.SupersedePasswordResets(ctx, userID, false); err != nil {
+			return err
+		}
+	}
+	_, err := s.authRepo.RevokeUserSessions(ctx, userID, reason)
+	return err
+}
+
 func (s *Service) AdminResetPassword2FA(ctx context.Context, current AuthenticatedUser, userID string, auditCtx AuditContext) (users.User, error) {
+	// A User can have many sessions. The recovery must not fail because the
+	// client or a proxy does not wait until all of them are revoked.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recoveryWriteTimeout)
+	defer cancel()
 	var result users.User
 	err := s.withWriteTx(ctx, func(txsvc *Service) error {
 		var err error
@@ -675,12 +906,9 @@ func (s *Service) adminResetPassword2FA(ctx context.Context, current Authenticat
 	if err := s.ready(); err != nil {
 		return users.User{}, err
 	}
-	if current.User.GlobalRole != users.GlobalRoleAdmin {
-		return users.User{}, ErrForbidden
-	}
-	target, err := s.userRepo.GetForUpdate(ctx, userID)
+	target, err := s.lockAdminTarget(ctx, current, userID)
 	if err != nil {
-		return users.User{}, ErrNotFound
+		return users.User{}, err
 	}
 	updated, err := s.userRepo.Update(ctx, target.ID, users.UpdateUserParams{
 		Password2FAEnabled:         storage.SetBool(false),
@@ -690,7 +918,7 @@ func (s *Service) adminResetPassword2FA(ctx context.Context, current Authenticat
 	if err != nil {
 		return users.User{}, err
 	}
-	if _, err := s.authRepo.RevokeUserSessions(ctx, updated.ID, SessionRevokedPassword2FAReset); err != nil {
+	if err := s.endRecoveredAccess(ctx, updated.ID, SessionRevokedPassword2FAReset); err != nil {
 		return users.User{}, err
 	}
 	if err := s.auditUserEvent(ctx, current.User.ID, "password_2fa_reset", "user", &updated.ID, auditCtx, audit.ResultSuccess, map[string]any{}); err != nil {
@@ -788,7 +1016,9 @@ func (s *Service) StartOIDCLogin(ctx context.Context, returnURL string, auditCtx
 	if err != nil {
 		return OIDCLoginStart{}, err
 	}
-	discovery, err := s.fetchOIDCDiscovery(ctx)
+	providerCtx, cancel := context.WithTimeout(ctx, s.oidcProviderTimeout)
+	defer cancel()
+	discovery, err := s.cachedOIDCDiscovery(providerCtx)
 	if err != nil {
 		return OIDCLoginStart{}, err
 	}
@@ -827,7 +1057,41 @@ func (s *Service) StartOIDCLogin(ctx context.Context, returnURL string, auditCtx
 	if err != nil {
 		return OIDCLoginStart{}, err
 	}
+	s.startOIDCCleanup()
 	return OIDCLoginStart{AuthorizationURL: s.authorizationURL(discovery.AuthorizationEndpoint, state, nonce, codeVerifier)}, nil
+}
+
+// startOIDCCleanup deletes expired states and handoffs, because anyone can
+// create states. It runs outside of the request, one run at a time.
+func (s *Service) startOIDCCleanup() {
+	if s.tx == nil || !s.oidcCleanup.TryLock() {
+		return
+	}
+	go func() {
+		defer s.oidcCleanup.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), oidcCleanupTimeout)
+		defer cancel()
+		// The handoffs go first. The foreign key to the states has no index, so
+		// each deleted state is slow while there are many handoffs.
+		s.deleteInBatches(ctx, oidcHandoffCleanupBatch, deleteExpiredOIDCHandoffs)
+		s.deleteInBatches(ctx, oidcStateCleanupBatch, deleteExpiredOIDCStates)
+	}()
+}
+
+// deleteInBatches stops when no more rows are left, or at the first error. The
+// next login start then continues.
+func (s *Service) deleteInBatches(ctx context.Context, limit int, deleteBatch func(context.Context, storage.DBTX, int) (int64, error)) {
+	for {
+		var deleted int64
+		err := s.withWriteTx(ctx, func(txsvc *Service) error {
+			var err error
+			deleted, err = deleteBatch(ctx, txsvc.db, limit)
+			return err
+		})
+		if err != nil || deleted < int64(limit) {
+			return
+		}
+	}
 }
 
 func (s *Service) CompleteOIDCCallback(ctx context.Context, code, state string, auditCtx AuditContext) (OIDCCallbackResult, error) {
@@ -840,48 +1104,59 @@ func (s *Service) CompleteOIDCCallback(ctx context.Context, code, state string, 
 	if code == "" || state == "" {
 		return OIDCCallbackResult{}, ErrOIDCValidationFailed
 	}
-	handoffID, err := randomPrefixedToken(OIDCHandoffPrefix)
+	// The consumption is committed before any other step. A state then works
+	// once, also when the login fails, and cannot start more provider requests.
+	loginState, err := s.authRepo.ConsumeOIDCState(ctx, s.keys.HashOIDCState(state))
+	if err != nil {
+		s.auditOIDCLoginFailure(ctx, "invalid_oidc_state", nil, auditCtx)
+		return OIDCCallbackResult{}, ErrOIDCValidationFailed
+	}
+	handoffID, err := s.finishOIDCCallback(ctx, code, loginState, auditCtx)
 	if err != nil {
 		return OIDCCallbackResult{}, err
 	}
-	var frontendReturnURL *string
-	if err := s.withWriteTx(ctx, func(txsvc *Service) error {
-		loginState, err := txsvc.authRepo.ConsumeOIDCState(ctx, txsvc.keys.HashOIDCState(state))
-		if err != nil {
-			_ = s.auditSystemFailure(ctx, "user_login_failed", "user", nil, auditCtx, map[string]any{"method": string(AuthMethodOIDC), "reason": "invalid_oidc_state"})
-			return ErrOIDCValidationFailed
-		}
-		verifier, err := txsvc.keys.OpenDatabaseValue(loginState.CodeVerifierEncrypted, oidcVerifierAAD(loginState.ID))
-		if err != nil {
-			_ = s.auditSystemFailure(ctx, "user_login_failed", "user", nil, auditCtx, map[string]any{"method": string(AuthMethodOIDC), "reason": "invalid_code_verifier"})
-			return ErrOIDCValidationFailed
-		}
-		claims, err := txsvc.validateOIDCCode(ctx, code, string(verifier), loginState.Nonce)
-		if err != nil {
-			_ = s.auditSystemFailure(ctx, "user_login_failed", "user", nil, auditCtx, map[string]any{"method": string(AuthMethodOIDC), "reason": "oidc_validation_failed"})
-			return ErrOIDCValidationFailed
-		}
+	redirectURL, err := appendHandoffID(s.callbackReturnURL(loginState.FrontendReturnURL), handoffID)
+	if err != nil {
+		return OIDCCallbackResult{}, err
+	}
+	return OIDCCallbackResult{RedirectURL: redirectURL}, nil
+}
+
+// finishOIDCCallback redeems the code for a consumed state and returns the raw
+// ID of the new handoff. The provider requests run without a transaction and
+// without a database connection, because the provider decides how long they
+// take.
+func (s *Service) finishOIDCCallback(ctx context.Context, code string, loginState OIDCLoginState, auditCtx AuditContext) (string, error) {
+	verifier, err := s.keys.OpenDatabaseValue(loginState.CodeVerifierEncrypted, oidcVerifierAAD(loginState.ID))
+	if err != nil {
+		s.auditOIDCLoginFailure(ctx, "invalid_code_verifier", nil, auditCtx)
+		return "", ErrOIDCValidationFailed
+	}
+	claims, err := s.validateOIDCCode(ctx, code, string(verifier), loginState.Nonce)
+	if err != nil {
+		s.auditOIDCLoginFailure(ctx, "oidc_validation_failed", nil, auditCtx)
+		return "", ErrOIDCValidationFailed
+	}
+	handoffID, err := randomPrefixedToken(OIDCHandoffPrefix)
+	if err != nil {
+		return "", err
+	}
+	var targetID *string
+	err = s.withWriteTx(ctx, func(txsvc *Service) error {
 		user, linked, err := txsvc.resolveOIDCUser(ctx, claims)
+		if user.ID != "" {
+			targetID = &user.ID
+		}
 		if err != nil {
-			reason := "user_not_provisioned"
-			if errors.Is(err, ErrOIDCValidationFailed) {
-				reason = "oidc_email_mismatch"
-			}
-			var targetID *string
-			if user.ID != "" {
-				targetID = &user.ID
-			}
-			_ = s.auditSystemFailure(ctx, "user_login_failed", "user", targetID, auditCtx, map[string]any{"method": string(AuthMethodOIDC), "reason": reason})
 			return err
+		}
+		if user.Status != users.StatusActive {
+			return ErrOIDCUserNotProvisioned
 		}
 		if linked {
 			if err := txsvc.auditUserEvent(ctx, user.ID, "user_updated", "user", &user.ID, auditCtx, audit.ResultSuccess, map[string]any{"oidc_linked": true}); err != nil {
 				return err
 			}
-		}
-		if user.Status != users.StatusActive {
-			_ = s.auditSystemFailure(ctx, "user_login_failed", "user", &user.ID, auditCtx, map[string]any{"method": string(AuthMethodOIDC), "reason": "user_not_provisioned"})
-			return ErrOIDCUserNotProvisioned
 		}
 		if _, err := txsvc.authRepo.CreateOIDCHandoff(ctx, CreateOIDCHandoffParams{
 			HandoffHash:       txsvc.keys.HashToken(handoffID),
@@ -894,19 +1169,26 @@ func (s *Service) CompleteOIDCCallback(ctx context.Context, code, state string, 
 		}); err != nil {
 			return err
 		}
-		if err := txsvc.auditUserEvent(ctx, user.ID, "user_login_succeeded", "user", &user.ID, auditCtx, audit.ResultSuccess, map[string]any{"method": string(AuthMethodOIDC), "phase": "callback"}); err != nil {
-			return err
-		}
-		frontendReturnURL = loginState.FrontendReturnURL
-		return nil
-	}); err != nil {
-		return OIDCCallbackResult{}, err
+		return txsvc.auditUserEvent(ctx, user.ID, "user_login_succeeded", "user", &user.ID, auditCtx, audit.ResultSuccess, map[string]any{"method": string(AuthMethodOIDC), "phase": "callback"})
+	})
+	// The transaction has ended, so this event needs no second connection while
+	// the first one is in use.
+	switch {
+	case errors.Is(err, ErrOIDCValidationFailed):
+		s.auditOIDCLoginFailure(ctx, "oidc_email_mismatch", targetID, auditCtx)
+	case errors.Is(err, ErrOIDCUserNotProvisioned):
+		s.auditOIDCLoginFailure(ctx, "user_not_provisioned", targetID, auditCtx)
 	}
-	redirectURL, err := appendHandoffID(s.callbackReturnURL(frontendReturnURL), handoffID)
 	if err != nil {
-		return OIDCCallbackResult{}, err
+		return "", err
 	}
-	return OIDCCallbackResult{RedirectURL: redirectURL}, nil
+	return handoffID, nil
+}
+
+// auditOIDCLoginFailure limits its events, because a client gets all these
+// failures without a Certhub account.
+func (s *Service) auditOIDCLoginFailure(ctx context.Context, reason string, targetID *string, auditCtx AuditContext) {
+	s.auditAnonymousFailure(ctx, "user_login_failed", "user", targetID, auditCtx, reason, map[string]any{"method": string(AuthMethodOIDC)})
 }
 
 func (s *Service) ExchangeOIDCHandoff(ctx context.Context, handoffID string, auditCtx AuditContext) (LoginResult, error) {
@@ -916,8 +1198,8 @@ func (s *Service) ExchangeOIDCHandoff(ctx context.Context, handoffID string, aud
 		result, err = txsvc.exchangeOIDCHandoff(ctx, handoffID, auditCtx)
 		return err
 	})
-	if err != nil && s.tx != nil && errors.Is(err, ErrInvalidCredentials) {
-		_ = s.auditSystemFailure(ctx, "user_login_failed", "user", nil, auditCtx, map[string]any{"method": string(AuthMethodOIDC), "reason": "invalid_handoff"})
+	if errors.Is(err, ErrInvalidCredentials) {
+		s.auditOIDCLoginFailure(ctx, "invalid_handoff", nil, auditCtx)
 	}
 	return result, err
 }
@@ -935,7 +1217,6 @@ func (s *Service) exchangeOIDCHandoff(ctx context.Context, handoffID string, aud
 	handoffHash := s.keys.HashToken(handoffID)
 	handoff, err := s.authRepo.GetActiveOIDCHandoffByHash(ctx, handoffHash)
 	if err != nil {
-		_ = s.auditSystemFailure(ctx, "user_login_failed", "user", nil, auditCtx, map[string]any{"method": string(AuthMethodOIDC), "reason": "invalid_handoff"})
 		return LoginResult{}, ErrInvalidCredentials
 	}
 	user, err := s.userRepo.GetForUpdate(ctx, handoff.UserID)
@@ -962,30 +1243,43 @@ func (s *Service) exchangeOIDCHandoff(ctx context.Context, handoffID string, aud
 	return LoginResult{Status: "completed", User: updated, Tokens: tokens}, nil
 }
 
+// resolveOIDCUser returns the User of the provider identity and whether it
+// linked them now. The User row stays locked, so a recovery that ends the
+// unfinished logins of the User waits for the handoff, or comes before it.
 func (s *Service) resolveOIDCUser(ctx context.Context, claims oidcClaims) (users.User, bool, error) {
-	issuer := claims.Issuer
-	user, err := s.userRepo.LookupByOIDC(ctx, issuer, claims.Subject)
-	if err == nil {
+	user, err := s.userRepo.LookupByOIDC(ctx, claims.Issuer, claims.Subject)
+	known := err == nil
+	if err != nil && !errors.Is(err, storage.ErrNoRows) {
+		return users.User{}, false, err
+	}
+	if !known {
+		if claims.Email == "" || !claims.EmailVerified {
+			return users.User{}, false, ErrOIDCUserNotProvisioned
+		}
+		if user, err = s.userRepo.LookupByNormalizedEmail(ctx, claims.Email); err != nil {
+			return users.User{}, false, ErrOIDCUserNotProvisioned
+		}
+	}
+	user, err = s.userRepo.GetForUpdate(ctx, user.ID)
+	if err != nil {
+		return users.User{}, false, err
+	}
+	// A parallel first login of the same identity can have written the link
+	// while this one waited for the lock.
+	if user.OIDCIssuer != nil && *user.OIDCIssuer == claims.Issuer && user.OIDCSubject != nil && *user.OIDCSubject == claims.Subject {
 		if claims.Email != "" && !strings.EqualFold(claims.Email, user.Email) {
 			return user, false, ErrOIDCValidationFailed
 		}
 		return user, false, nil
 	}
-	if !errors.Is(err, storage.ErrNoRows) {
-		return users.User{}, false, err
-	}
-	if claims.Email == "" || !claims.EmailVerified {
-		return users.User{}, false, ErrOIDCUserNotProvisioned
-	}
-	user, err = s.userRepo.LookupByNormalizedEmail(ctx, claims.Email)
-	if err != nil || user.Status != users.StatusActive {
-		return users.User{}, false, ErrOIDCUserNotProvisioned
-	}
-	if user.OIDCIssuer != nil || user.OIDCSubject != nil {
+	if known || user.OIDCIssuer != nil || user.OIDCSubject != nil {
 		return user, false, ErrOIDCUserNotProvisioned
 	}
+	if user.Status != users.StatusActive {
+		return users.User{}, false, ErrOIDCUserNotProvisioned
+	}
 	updated, err := s.userRepo.Update(ctx, user.ID, users.UpdateUserParams{
-		OIDCIssuer:  storage.SetString(issuer),
+		OIDCIssuer:  storage.SetString(claims.Issuer),
 		OIDCSubject: storage.SetString(claims.Subject),
 	})
 	if err != nil {
@@ -1063,6 +1357,11 @@ func (s *Service) verifyPasswordTOTP(user users.User, code string) error {
 	if code == "" {
 		return ErrPassword2FARequired
 	}
+	return s.checkTOTPCode(user, code)
+}
+
+// checkTOTPCode compares the code with the active secret of the User.
+func (s *Service) checkTOTPCode(user users.User, code string) error {
 	secret, err := s.keys.DecryptTOTPSecret(*user.TOTPSecretEncrypted, totpAAD(user.ID))
 	if err != nil {
 		return err
@@ -1117,7 +1416,7 @@ func (s *Service) normalizeReturnURL(raw string) (*string, error) {
 		return nil, ErrForbidden
 	}
 	for _, allowed := range s.cfg.OIDC.AllowedReturnURLs {
-		if raw == allowed {
+		if raw == allowed || addsOnlyLoginID(raw, allowed) {
 			return &raw, nil
 		}
 	}
@@ -1131,6 +1430,23 @@ func (s *Service) normalizeReturnURL(raw string) (*string, error) {
 		}
 	}
 	return nil, ErrForbidden
+}
+
+const (
+	maxLoginIDLength = 64
+	loginIDAlphabet  = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+)
+
+// addsOnlyLoginID reports whether raw is the listed URL allowed with only the
+// query parameter login_id added at the end. The web UI adds this random ID to
+// recognize the return of a login that it started (web/src/oidc-login.ts).
+func addsOnlyLoginID(raw, allowed string) bool {
+	separator := "?"
+	if strings.Contains(allowed, "?") {
+		separator = "&"
+	}
+	id, ok := strings.CutPrefix(raw, allowed+separator+"login_id=")
+	return ok && id != "" && len(id) <= maxLoginIDLength && strings.Trim(id, loginIDAlphabet) == ""
 }
 
 func (s *Service) callbackReturnURL(stored *string) string {
@@ -1189,14 +1505,7 @@ func (s *Service) refreshWithTx(ctx context.Context, params RotateAccessTokenPar
 				return RefreshResult{}, commitErr
 			}
 			commit = true
-			reason := "invalid_token"
-			if errors.Is(err, ErrSessionExpired) {
-				reason = "session_expired"
-			}
-			if errors.Is(err, ErrAccessTokenReused) {
-				reason = "token_reuse"
-			}
-			_ = s.auditSystemFailure(ctx, "user_session_refreshed", "user_session", nil, auditCtx, map[string]any{"reason": reason})
+			s.auditRefreshFailure(ctx, err, auditCtx)
 			if errors.Is(err, ErrSessionExpired) {
 				return RefreshResult{}, ErrSessionExpired
 			}
@@ -1206,7 +1515,7 @@ func (s *Service) refreshWithTx(ctx context.Context, params RotateAccessTokenPar
 			// Unknown token: end the transaction first so the failure audit,
 			// written through the outer service, cannot be rolled back with it.
 			rollbackTx(ctx, tx)
-			_ = s.auditSystemFailure(ctx, "user_session_refreshed", "user_session", nil, auditCtx, map[string]any{"reason": "invalid_token"})
+			s.auditRefreshFailure(ctx, err, auditCtx)
 			return RefreshResult{}, ErrInvalidToken
 		}
 		return RefreshResult{}, err
@@ -1246,6 +1555,7 @@ func (s *Service) withWriteTx(ctx context.Context, fn func(*Service) error) erro
 		txsvc.userRepo = users.NewRepository(tx)
 		txsvc.auditRepo = audit.NewRepository(tx)
 		txsvc.tx = nil
+		txsvc.db = tx
 		return fn(&txsvc)
 	})
 }
@@ -1302,7 +1612,9 @@ type oidcJWK struct {
 }
 
 func (s *Service) validateOIDCCode(ctx context.Context, code, codeVerifier, nonce string) (oidcClaims, error) {
-	discovery, err := s.fetchOIDCDiscovery(ctx)
+	ctx, cancel := context.WithTimeout(ctx, s.oidcProviderTimeout)
+	defer cancel()
+	discovery, err := s.cachedOIDCDiscovery(ctx)
 	if err != nil {
 		return oidcClaims{}, err
 	}
@@ -1336,6 +1648,35 @@ func (s *Service) validateOIDCCode(ctx context.Context, code, codeVerifier, nonc
 		return oidcClaims{}, err
 	}
 	return claims, nil
+}
+
+// oidcDiscoveryCache keeps the discovery document, so that anonymous login
+// starts do not each cause a provider request.
+type oidcDiscoveryCache struct {
+	// lock has capacity 1. It allows one provider request at a time, and a
+	// caller that waits for it can still stop with its context.
+	lock     chan struct{}
+	document oidcDiscovery
+	expires  time.Time
+}
+
+func (s *Service) cachedOIDCDiscovery(ctx context.Context) (oidcDiscovery, error) {
+	cache := s.discovery
+	select {
+	case cache.lock <- struct{}{}:
+		defer func() { <-cache.lock }()
+	case <-ctx.Done():
+		return oidcDiscovery{}, ErrOIDCValidationFailed
+	}
+	if time.Now().Before(cache.expires) {
+		return cache.document, nil
+	}
+	document, err := s.fetchOIDCDiscovery(ctx)
+	if err != nil {
+		return oidcDiscovery{}, err
+	}
+	cache.document, cache.expires = document, time.Now().Add(oidcDiscoveryTTL)
+	return document, nil
 }
 
 func (s *Service) fetchOIDCDiscovery(ctx context.Context) (oidcDiscovery, error) {
@@ -1509,13 +1850,21 @@ func (s *Service) auditUserEvent(ctx context.Context, userID, action, targetType
 	return err
 }
 
+// auditSystemFailure writes the event also when the client has closed the
+// request, so that each checked password leaves an event.
 func (s *Service) auditSystemFailure(ctx context.Context, action, targetType string, targetID *string, auditCtx AuditContext, metadata map[string]any) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failureEventTimeout)
+	defer cancel()
+	return s.auditSystemEvent(ctx, action, targetType, targetID, auditCtx, audit.ResultFailure, metadata)
+}
+
+func (s *Service) auditSystemEvent(ctx context.Context, action, targetType string, targetID *string, auditCtx AuditContext, result audit.Result, metadata map[string]any) error {
 	_, err := s.auditRepo.Append(ctx, audit.AppendEventParams{
 		IdentityType:  audit.IdentityTypeSystem,
 		Action:        action,
 		TargetType:    targetType,
 		TargetID:      targetID,
-		Result:        audit.ResultFailure,
+		Result:        result,
 		CorrelationID: optionalString(auditCtx.CorrelationID),
 		SourceIP:      optionalString(auditCtx.SourceIP),
 		Metadata:      metadataJSON(metadata),
@@ -1619,23 +1968,16 @@ func appendHandoffID(rawURL, handoffID string) (string, error) {
 	return u.String(), nil
 }
 
-var dummyPassword struct {
-	once sync.Once
-	hash string
-}
+// dummyPasswordHash is made without an Argon2id run, so that the first login
+// with an unknown email does not take longer than the others.
+var dummyPasswordHash = sync.OnceValues(security.UnmatchablePasswordHash)
 
 func verifyDummyPassword(password string) error {
-	dummyPassword.once.Do(func() {
-		hash, err := security.HashPassword("certhub-dummy-password-for-enumeration-resistance")
-		if err != nil {
-			return
-		}
-		dummyPassword.hash = hash
-	})
-	if dummyPassword.hash == "" {
-		return nil
+	hash, err := dummyPasswordHash()
+	if err != nil {
+		return err
 	}
-	_, _, err := security.VerifyPassword(password, dummyPassword.hash)
+	_, _, err = security.VerifyPassword(password, hash)
 	return err
 }
 

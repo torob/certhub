@@ -13,6 +13,7 @@ import (
 	appdomain "github.com/torob/certhub/internal/applications"
 	auditdomain "github.com/torob/certhub/internal/audit"
 	"github.com/torob/certhub/internal/auth"
+	certdomain "github.com/torob/certhub/internal/certificates"
 	"github.com/torob/certhub/internal/config"
 	"github.com/torob/certhub/internal/storage"
 	"github.com/torob/certhub/internal/users"
@@ -166,7 +167,7 @@ func TestDeleteApplicationRouteReturnsNoContentWithoutRequestBody(t *testing.T) 
 
 func TestDeleteApplicationRejectsApplicationManager(t *testing.T) {
 	app := httpFakeApplication(time.Now().UTC(), nil)
-	store := &httpAppFakeStore{application: app}
+	store := &httpAppFakeStore{application: app, grantRole: appdomain.GrantRoleManager}
 	handler, token := applicationDeleteTestHandler(t, users.GlobalRoleUser, store, &httpAppFakeAudit{})
 
 	req := httptest.NewRequest(http.MethodDelete, "/v1/applications/"+app.ID, nil)
@@ -177,6 +178,129 @@ func TestDeleteApplicationRejectsApplicationManager(t *testing.T) {
 	if store.deletedAppID != "" {
 		t.Fatalf("manager reached deletion store")
 	}
+}
+
+func TestHiddenApplicationLooksLikeAnUnknownOne(t *testing.T) {
+	now := time.Now().UTC()
+	systemKind := appdomain.SystemKindCerthubServer
+	disabled, system := httpFakeApplication(now, nil), httpFakeApplication(now, nil)
+	disabled.Status, system.SystemKind = appdomain.StatusDisabled, &systemKind
+	base := "/v1/applications/" + disabled.ID
+	requests := []struct {
+		method, path, body string
+		viewerStatus       int
+	}{
+		{http.MethodGet, base, "", http.StatusOK},
+		{http.MethodPatch, base, `{"status":"active"}`, http.StatusForbidden},
+		{http.MethodGet, base + "/users", "", http.StatusForbidden},
+		{http.MethodPost, base + "/tokens", `{"name":"ci"}`, http.StatusForbidden},
+		{http.MethodPut, base + "/users/52345678-1234-4234-9234-123456789abc", `{"role":"viewer"}`, http.StatusForbidden},
+	}
+	serve := func(store *httpAppFakeStore, method, path, body string) *httptest.ResponseRecorder {
+		handler, token := applicationDeleteTestHandler(t, users.GlobalRoleUser, store, &httpAppFakeAudit{})
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+	for _, request := range requests {
+		unknown := serve(&httpAppFakeStore{}, request.method, request.path, request.body)
+		assertErrorCode(t, unknown, http.StatusNotFound, "certificate_not_found")
+		for state, app := range map[string]appdomain.Application{"active": httpFakeApplication(now, nil), "disabled": disabled, "system": system} {
+			hidden := serve(&httpAppFakeStore{application: app}, request.method, request.path, request.body)
+			if hidden.Code != unknown.Code || hidden.Body.String() != unknown.Body.String() {
+				t.Errorf("%s %s: the %s application differs from an unknown one: status=%d body=%s", request.method, request.path, state, hidden.Code, hidden.Body.String())
+			}
+		}
+		viewer := serve(&httpAppFakeStore{application: httpFakeApplication(now, nil), grantRole: appdomain.GrantRoleViewer}, request.method, request.path, request.body)
+		if viewer.Code != request.viewerStatus {
+			t.Errorf("%s %s as a viewer: status=%d body=%s, want %d", request.method, request.path, viewer.Code, viewer.Body.String(), request.viewerStatus)
+		}
+	}
+}
+
+func TestApplicationActorCarriesTheSession(t *testing.T) {
+	actor := applicationActor(auth.AuthenticatedUser{User: users.User{ID: "user", GlobalRole: users.GlobalRoleAdmin}, Session: auth.Session{ID: "session"}})
+	if actor.ID != "user" || actor.GlobalRole != users.GlobalRoleAdmin || actor.SessionID != "session" {
+		t.Fatalf("actor = %#v", actor)
+	}
+}
+
+func TestAuditEndpointsRestrictReadersBelowManager(t *testing.T) {
+	fixture := newCertificateHTTPFixture(t)
+	user := fakeUser()
+	user.GlobalRole = users.GlobalRoleUser
+	token := auth.UserAccessTokenPrefix + strings.Repeat("E", 43)
+	authSvc := auth.NewService(auth.ServiceConfig{
+		AuthRepository: &identityFakeAuthRepo{session: auth.Session{
+			ID:               "52345678-1234-4234-9234-123456789abc",
+			UserID:           user.ID,
+			AuthMethod:       auth.AuthMethodPassword,
+			AccessTokenHash:  fixture.keys.HashToken(token),
+			Status:           auth.SessionStatusActive,
+			AccessExpiresAt:  time.Now().Add(time.Minute),
+			SessionExpiresAt: time.Now().Add(time.Hour),
+		}},
+		UserRepository:  &identityFakeUserRepo{user: user},
+		AuditRepository: identityFakeAudit{},
+		KeySet:          fixture.keys,
+		Config:          testConfig(t, "").Auth,
+	})
+	for role, restricted := range map[appdomain.GrantRole]bool{
+		appdomain.GrantRoleViewer:            true,
+		appdomain.GrantRoleCertificateReader: true,
+		appdomain.GrantRoleManager:           false,
+	} {
+		appStore := grantRoleAppStore{certificateHTTPAppStore: &certificateHTTPAppStore{app: fixture.app}, role: role}
+		appSvc := appdomain.NewService(appdomain.ServiceConfig{Repository: appStore, AuditRepository: identityFakeAudit{}, KeySet: fixture.keys})
+		events := &httpFakeEventStore{}
+		auditSvc := auditdomain.NewService(auditdomain.ServiceConfig{Repository: events, ApplicationReader: appSvc})
+		certSvc := certdomain.NewService(certdomain.ServiceConfig{
+			Repository:        fixture.certStore,
+			ApplicationReader: appStore,
+			IssuerReader:      fixture.issuerStore,
+			AuditRepository:   &certificateHTTPAuditStore{},
+			KeySet:            fixture.keys,
+		})
+		handler := New(testConfig(t, ""), WithIdentityServices(authSvc, nil), WithApplicationAccessServices(appSvc, auditSvc), WithCertificateService(certSvc)).Handler()
+		for _, path := range []string{"/v1/audit-events?application_id=" + fixture.app.ID, "/v1/certificates/" + fixture.cert.ID + "/events"} {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req.Header.Set("Authorization", "Bearer "+token)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s as %s: status=%d body=%s", path, role, rec.Code, rec.Body.String())
+			}
+			reader := events.params.RestrictedReaderID
+			if restricted && (reader == nil || *reader != user.ID) || !restricted && reader != nil {
+				t.Errorf("%s as %s: params = %#v, want restricted %v", path, role, events.params, restricted)
+			}
+		}
+	}
+}
+
+// grantRoleAppStore gives the caller a grant with the role.
+type grantRoleAppStore struct {
+	*certificateHTTPAppStore
+	role appdomain.GrantRole
+}
+
+func (s grantRoleAppStore) GetGrant(context.Context, string, string) (appdomain.UserGrant, error) {
+	return appdomain.UserGrant{Role: s.role}, nil
+}
+
+type httpFakeEventStore struct {
+	params auditdomain.ListEventsParams
+}
+
+func (s *httpFakeEventStore) List(_ context.Context, params auditdomain.ListEventsParams) ([]auditdomain.Event, error) {
+	s.params = params
+	return nil, nil
+}
+
+func (s *httpFakeEventStore) Count(context.Context, auditdomain.ListEventsParams) (int64, error) {
+	return 0, nil
 }
 
 func TestDeleteApplicationReturnsDedicatedConflictsAndDetails(t *testing.T) {
@@ -431,6 +555,8 @@ type httpAppFakeStore struct {
 	deleteErr     error
 	deletedAppID  string
 	attention     map[string]int64
+	// grantRole is the role of the caller's grant. It is empty without a grant.
+	grantRole appdomain.GrantRole
 }
 
 func (f *httpAppFakeStore) CountAttentionCertificates(context.Context, []string) (map[string]int64, error) {
@@ -465,10 +591,6 @@ func (f *httpAppFakeStore) ListVisible(context.Context, string, appdomain.ListAp
 
 func (f *httpAppFakeStore) CountVisible(context.Context, string, appdomain.ListApplicationsParams) (int64, error) {
 	return 1, nil
-}
-
-func (f *httpAppFakeStore) ListAccessibleApplicationIDs(context.Context, string) ([]string, error) {
-	return nil, nil
 }
 
 func (f *httpAppFakeStore) Update(context.Context, string, appdomain.UpdateApplicationParams) (appdomain.Application, error) {
@@ -554,7 +676,10 @@ func (f *httpAppFakeStore) CountGrants(context.Context, string, storage.ListOpti
 }
 
 func (f *httpAppFakeStore) GetGrant(context.Context, string, string) (appdomain.UserGrant, error) {
-	return appdomain.UserGrant{}, storage.ErrNoRows
+	if f.grantRole == "" {
+		return appdomain.UserGrant{}, storage.ErrNoRows
+	}
+	return appdomain.UserGrant{Role: f.grantRole}, nil
 }
 
 func (f *httpAppFakeStore) DeleteGrant(context.Context, string, string) (bool, error) {

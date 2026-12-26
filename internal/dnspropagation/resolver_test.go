@@ -25,9 +25,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/torob/certhub/internal/config"
 	"github.com/torob/certhub/pkg/netretry"
 	"golang.org/x/net/dns/dnsmessage"
 )
@@ -103,6 +105,65 @@ func TestCheckerDoHLookupTXT(t *testing.T) {
 	}
 	if !visible {
 		t.Fatalf("TXT was not visible")
+	}
+}
+
+func TestCheckerDoHNeverFollowsARedirect(t *testing.T) {
+	var followed atomic.Int32
+	// The target gives the answer that would make the challenge visible.
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		followed.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		if resp, err := dnsResponse(body, dnsmessage.TypeTXT, "txt-value", false); err == nil {
+			_, _ = w.Write(resp)
+		}
+	}))
+	defer target.Close()
+	for _, status := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		var queries atomic.Int32
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			queries.Add(1)
+			http.Redirect(w, r, target.URL, status)
+		}))
+		client := server.Client()
+		checker, err := NewChecker(Config{Type: TypeDoH, Endpoint: server.URL, HTTPClient: client})
+		if err != nil {
+			t.Fatal(err)
+		}
+		visible, err := checker.TXTVisible(context.Background(), "example.com", "txt-value")
+		server.Close()
+		if visible || err == nil || !strings.Contains(err.Error(), fmt.Sprintf("HTTP %d", status)) {
+			t.Fatalf("status %d: visible = %v, err = %v", status, visible, err)
+		}
+		if queries.Load() != 1 || client.CheckRedirect != nil {
+			t.Fatalf("status %d: queries = %d, caller's client changed = %v", status, queries.Load(), client.CheckRedirect != nil)
+		}
+	}
+	if got := followed.Load(); got != 0 {
+		t.Fatalf("requests to the redirect target = %d; want 0", got)
+	}
+}
+
+// The operator configures the endpoint of the resolver, for example a DoH proxy
+// on the same host.
+func TestCheckerDoHAllowsALoopbackEndpoint(t *testing.T) {
+	server := httptest.NewTLSServer(http.NotFoundHandler())
+	defer server.Close()
+	outbound, err := config.NewOutboundHTTPClient(config.OutboundHTTPConfig{}, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, client := range map[string]*http.Client{"outbound client": outbound, "default client": nil} {
+		checker, err := NewChecker(Config{Type: TypeDoH, Endpoint: server.URL, HTTPClient: client})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The connection gets as far as the certificate, which the outbound
+		// client does not trust.
+		var untrusted x509.UnknownAuthorityError
+		if _, err := checker.TXTVisible(context.Background(), "example.com", "txt-value"); !errors.As(err, &untrusted) {
+			t.Fatalf("%s: err = %v; want an unknown authority", name, err)
+		}
 	}
 }
 
@@ -332,6 +393,43 @@ func TestDialHTTPProxyTunnelOutlivesHandshakeDeadline(t *testing.T) {
 		}
 	case <-time.After(proxyHangBound):
 		t.Fatalf("tunnel echo did not complete within %s", proxyHangBound)
+	}
+}
+
+func TestDialHTTPProxyLimitsConnectResponse(t *testing.T) {
+	for name, response := range map[string]string{
+		"status line":  "HTTP/1.1 200 " + strings.Repeat("a", 4*maxProxyConnectResponseBytes),
+		"header line":  "HTTP/1.1 200 OK\r\nX-Endless: " + strings.Repeat("a", 4*maxProxyConnectResponseBytes),
+		"header count": "HTTP/1.1 200 OK\r\n" + strings.Repeat("X-Many: a\r\n", maxProxyConnectResponseBytes),
+	} {
+		t.Run(name, func(t *testing.T) {
+			proxyURL := startStallingConnectProxy(t, 0, response)
+			// Without a limit the client reads until the deadline and reports it.
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			err := dialHTTPProxyWithinBound(t, ctx, proxyURL)
+			if err == nil || !strings.Contains(err.Error(), "too large") {
+				t.Fatalf("err = %v; want a response that is too large", err)
+			}
+			if netretry.IsTransientForContext(context.Background(), err) {
+				t.Fatalf("err = %v must not be retried", err)
+			}
+		})
+	}
+}
+
+func TestDialHTTPProxyDoesNotLimitTheTunnel(t *testing.T) {
+	data := strings.Repeat("tunnel data ", maxProxyConnectResponseBytes/4)
+	proxyURL := startStallingConnectProxy(t, 0, proxyConnectEstablished+data)
+	conn, err := dialHTTPProxy(context.Background(), proxyURL, proxyUnusedTarget, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(proxyHangBound))
+	got := make([]byte, len(data))
+	if _, err := io.ReadFull(conn, got); err != nil || string(got) != data {
+		t.Fatalf("tunnel data is cut or changed: err = %v", err)
 	}
 }
 

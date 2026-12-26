@@ -151,13 +151,16 @@ Rules:
 - The frontend must never handle an OIDC client secret.
 - The frontend must not store provider access tokens, ID tokens, authorization codes, OIDC handoff IDs, or PKCE code verifiers in persistent browser storage.
 - After OIDC redirect, the frontend exchanges the handoff ID once with `POST /v1/auth/oidc/handoff`, stores only the returned Certhub tokens in `sessionStorage`, and removes the handoff ID from the URL and browser history.
+- The frontend accepts a handoff ID only in the browser tab that started the login (`web/src/oidc-login.ts`), so that a session always belongs to a login that the User started in this tab. At the start of a login, the tab stores a random login ID in `sessionStorage` and adds the same ID to the end of `return_url` as the query parameter `login_id`. On return, the two IDs must be the same. A login ID is good for one handoff ID and for 10 minutes.
+- The frontend takes `return_url` from the runtime frontend config, which has a URL that the backend accepts. The browser keeps the login ID for one origin, so a frontend that was opened under another origin first opens this URL, and the User starts the login there. When the path of this URL is not a page of the frontend, for example `/auth/callback`, the frontend shows the Overview page after the login.
+- When the tab did not start the login, or when it already has a session, the frontend removes the handoff ID from the URL, does not call `POST /v1/auth/oidc/handoff`, keeps the session, and shows a message.
 - The frontend must store User access tokens in browser `sessionStorage`.
 - The frontend must not store User access tokens in `localStorage`, IndexedDB, cookies, or persistent browser storage.
 - Browser restart must drop the frontend's User login session because `sessionStorage` is not restored as durable application state.
 - The frontend refreshes near-expired access tokens with `POST /v1/auth/refresh`.
-- Refresh success replaces the access token in `sessionStorage`.
+- Refresh success replaces the access token in `sessionStorage`, but only when the tab still has the login session that started the refresh. After a sign-out or another login in the meantime, the frontend revokes the new token with `POST /v1/auth/logout` and does not store it.
 - Refresh failure clears session storage and returns the User to the login screen.
-- Logout calls `POST /v1/auth/logout` and clears session storage.
+- Logout first clears session storage and then calls `POST /v1/auth/logout`.
 - The frontend must not persist Application tokens, raw passwords, private keys, or DNS provider credentials in browser storage.
 - Login errors use backend error codes. `invalid_credentials` must be displayed as a generic failed login, not as "unknown email" or "wrong password".
 - `password_auth_disabled` hides or disables the password login form.
@@ -798,6 +801,8 @@ Required frontend scenarios:
 - Login stores the access token only in `sessionStorage`; refresh rotates that value; logout clears them.
 - Access tokens and OIDC authorization codes are never written to URLs, `localStorage`, `IndexedDB`, cookies, persisted React Query caches, telemetry payloads, or browser console output.
 - Login, OIDC handoff, refresh, and logout tests verify token-like query parameters are removed from the address bar and browser history state after handling.
+- OIDC handoff tests verify that a handoff ID of a login that the tab did not start is not sent and does not replace a session, also when the tab has an unfinished login.
+- Refresh tests verify that a refresh that completes after a sign-out or another login stores no token and revokes the new one.
 - API clients attach User bearer tokens only to same-origin Certhub API requests and never to embedded static assets, OIDC provider URLs, downloaded files, or third-party origins.
 - API client redirect tests verify bearer tokens are not forwarded when a request is redirected to a different origin or scheme.
 - Refresh failure, logout, browser tab close, and session-expired handling clear in-memory query caches that may contain identity-specific or private-key metadata.

@@ -34,6 +34,8 @@ func TestDefaultPolicyAndValidationBoundaries(t *testing.T) {
 		{name: "zero initial", policy: Policy{MaxAttempts: 2, MaxBackoff: time.Second}, wantErr: true},
 		{name: "negative initial", policy: Policy{MaxAttempts: 2, InitialBackoff: -time.Second, MaxBackoff: time.Second}, wantErr: true},
 		{name: "maximum below initial", policy: Policy{MaxAttempts: 2, InitialBackoff: 2 * time.Second, MaxBackoff: time.Second}, wantErr: true},
+		{name: "own Retry-After limit", policy: Policy{MaxAttempts: 2, InitialBackoff: time.Second, MaxBackoff: time.Second, MaxRetryAfter: time.Hour}},
+		{name: "negative Retry-After limit", policy: Policy{MaxAttempts: 2, InitialBackoff: time.Second, MaxBackoff: time.Second, MaxRetryAfter: -time.Second}, wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -71,6 +73,67 @@ func TestBackoffHonorsRetryAfterCapsAndZeroPolicy(t *testing.T) {
 	}
 	if got := Backoff(Policy{}, 1, 0); got >= 0 {
 		t.Fatalf("zero policy backoff = %s; want single-attempt exhaustion", got)
+	}
+}
+
+func TestBackoffStopsWhenRetryAfterIsOverTheLimit(t *testing.T) {
+	policy := func(maxBackoff, maxRetryAfter time.Duration) Policy {
+		return Policy{MaxAttempts: 3, InitialBackoff: time.Second, MaxBackoff: maxBackoff, MaxRetryAfter: maxRetryAfter}
+	}
+	for _, tt := range []struct {
+		name       string
+		policy     Policy
+		retryAfter time.Duration
+		want       time.Duration
+	}{
+		{name: "default limit", policy: policy(8*time.Second, 0), retryAfter: DefaultMaxRetryAfter, want: DefaultMaxRetryAfter},
+		{name: "over the default limit", policy: policy(8*time.Second, 0), retryAfter: DefaultMaxRetryAfter + time.Second, want: -1},
+		{name: "one year", policy: policy(8*time.Second, 0), retryAfter: 365 * 24 * time.Hour, want: -1},
+		{name: "own limit", policy: policy(8*time.Second, 10*time.Second), retryAfter: 11 * time.Second, want: -1},
+		{name: "higher own limit", policy: policy(8*time.Second, time.Hour), retryAfter: time.Hour, want: time.Hour},
+		{name: "longer maximum backoff", policy: policy(5*time.Minute, 0), retryAfter: 5 * time.Minute, want: 5 * time.Minute},
+		{name: "over the longer maximum backoff", policy: policy(5*time.Minute, 0), retryAfter: 6 * time.Minute, want: -1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := Backoff(tt.policy, 1, tt.retryAfter); got != tt.want {
+				t.Fatalf("Backoff() = %s; want %s", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestLongRetryAfterReturnsLastResultAtOnce(t *testing.T) {
+	policy := Policy{MaxAttempts: 5, InitialBackoff: time.Nanosecond, MaxBackoff: time.Nanosecond}
+	// The context ends the test when the retry layer waits for the upstream.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, retryAfter := range []string{"3600", "31536000", time.Now().Add(time.Hour).UTC().Format(http.TimeFormat)} {
+		calls := 0
+		base := doerFunc(func(req *http.Request) (*http.Response, error) {
+			calls++
+			resp := response(req, http.StatusServiceUnavailable, "busy")
+			resp.Header.Set("Retry-After", retryAfter)
+			return resp, nil
+		})
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://example.com", nil)
+		resp, err := NewClient(base, policy).Do(req)
+		if err != nil {
+			t.Fatalf("Retry-After %q: %v", retryAfter, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		if calls != 1 || resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != retryAfter || string(body) != "busy" {
+			t.Fatalf("Retry-After %q: calls=%d status=%d body=%q", retryAfter, calls, resp.StatusCode, body)
+		}
+	}
+
+	calls := 0
+	lastErr := errors.New("rate limited")
+	err := DoWithRetryAfter(ctx, policy, func() (bool, time.Duration, error) {
+		calls++
+		return true, time.Hour, lastErr
+	})
+	if !errors.Is(err, lastErr) || calls != 1 {
+		t.Fatalf("DoWithRetryAfter: calls=%d err=%v", calls, err)
 	}
 }
 
@@ -275,7 +338,7 @@ func TestClientCancellationDuringBackoff(t *testing.T) {
 		calls++
 		cancel()
 		resp := response(req, http.StatusServiceUnavailable, "retry")
-		resp.Header.Set("Retry-After", "3600")
+		resp.Header.Set("Retry-After", "30")
 		return resp, nil
 	})
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://example.com", nil)

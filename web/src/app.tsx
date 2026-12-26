@@ -1,6 +1,5 @@
 // The app shell: session handling, routing, navigation, search, theme, and
-// notifications. The session logic is unchanged from the earlier
-// single-file app.
+// notifications.
 import { QueryClientProvider } from "@tanstack/react-query";
 import {
   Activity, AppWindow, BadgeCheck, Globe2, KeyRound, LayoutDashboard, LogOut, Menu as MenuIcon, Monitor, Moon, Search, ShieldCheck, Sun, UserCog, Users
@@ -10,8 +9,8 @@ import { rowsOf, type NoticeTone } from "./lib/data";
 import { appTitle, certificateTitle, identityText, initials, label } from "./lib/format";
 import { useAsync, useDebounced } from "./lib/hooks";
 import {
-  api, authExpiredEvent, clearSession, copyLatestSession, isAdmin, loadSession, newLoginSession, queryClient, refreshSession, saveSession,
-  sessionAdoptedEvent, sessionSync, type Identity, type Session, type TokenResponse
+  authExpiredEvent, clearSession, copyLatestSession, finishOIDCLogin, isAdmin, loadSession, queryClient, refreshSession, reloadIdentity,
+  sessionAdoptedEvent, sessionSync, signOut, type Identity, type Session
 } from "./lib/session";
 import { accessRefreshDelayMs, isAccessCappedBySession, isAccessExpired, isSessionExpired, parseExpiresAt } from "./session-clock";
 import { adminOnlyPages, navPaths, parseRoute, type NavID, type PageProps, type RouteState } from "./routes";
@@ -118,23 +117,13 @@ function AppShell() {
     setRoute(parseRoute());
   };
   const refreshIdentity = async () => {
-    if (!session?.accessToken) return false;
-    const result = await api<{ identity: Identity }>("/v1/auth/me", session);
-    if (result.data?.identity) {
-      const next = { ...session, identity: result.data.identity };
-      saveSession(next);
-      setSession(next);
-      return true;
-    }
-    if (result.status === 401 || result.status === 403) {
-      saveSession(undefined);
-      setSession(undefined);
-    }
-    return false;
+    if (!session?.accessToken || !await reloadIdentity(session)) return false;
+    const next = loadSession();
+    setSession(next);
+    return Boolean(next);
   };
-  const logout = async () => {
-    if (session) await api("/v1/auth/logout", session, { method: "POST" });
-    clearSession();
+  const logout = () => {
+    void signOut(session);
     setSession(undefined);
     navigate("/", true);
   };
@@ -225,22 +214,13 @@ function AppShell() {
   }, [session?.accessToken, session?.identity]);
 
   useEffect(() => {
-    const url = new URL(window.location.href);
-    const handoff = url.searchParams.get("handoff_id") || url.searchParams.get("handoff");
-    if (!handoff) return;
-    url.search = "";
-    window.history.replaceState({}, "", url);
-    api<TokenResponse>("/v1/auth/oidc/handoff", undefined, {
-      method: "POST",
-      body: JSON.stringify({ handoff_id: handoff })
-    }).then((result) => {
-      if (result.data) {
-        const next = newLoginSession(result.data, result);
-        saveSession(next);
-        setSession(next);
-      } else {
-        setLoginNotice({ message: `SSO sign-in failed: ${result.error?.message || result.error?.code || `HTTP ${result.status}`}`, tone: "error" });
-      }
+    void finishOIDCLogin().then((result) => {
+      if (result.status === "none") return;
+      setRoute(parseRoute());
+      if (result.status === "completed") setSession(result.session);
+      else if (result.status === "failed") setLoginNotice({ message: `SSO sign-in failed: ${result.message}`, tone: "error" });
+      else if (result.status === "signed_in") notify("You are already signed in. The SSO sign-in link was not used.", "info");
+      else setLoginNotice({ message: "This SSO sign-in did not start in this browser tab, or it took too long. Sign in again.", tone: "error" });
     });
   }, []);
 
@@ -321,7 +301,7 @@ function AppShell() {
             })}
           </nav>
           <div className="sidebar-foot">
-            <UserMenu identity={session.identity} theme={theme} setTheme={setTheme} onProfile={() => navigate("/profile")} onLogout={() => void logout()} />
+            <UserMenu identity={session.identity} theme={theme} setTheme={setTheme} onProfile={() => navigate("/profile")} onLogout={logout} />
           </div>
         </aside>
         {navOpen ? <div className="nav-backdrop" onClick={() => setNavOpen(false)} /> : null}

@@ -104,6 +104,22 @@ type RenewalCandidate struct {
 	RenewalNotBefore time.Time
 }
 
+// RenewalCursor is a position in the expiry order of the renewal candidates.
+// The zero value is the position before the first candidate.
+type RenewalCursor struct {
+	NotAfter      time.Time
+	CertificateID string
+}
+
+// Cursor is the position of the candidate.
+func (c RenewalCandidate) Cursor() RenewalCursor {
+	cursor := RenewalCursor{CertificateID: c.CertificateID}
+	if c.ActiveVersion.NotAfter != nil {
+		cursor.NotAfter = *c.ActiveVersion.NotAfter
+	}
+	return cursor
+}
+
 type CreateIssuingVersionParams struct {
 	ID            string
 	CertificateID string
@@ -357,12 +373,30 @@ func (r Repository) Count(ctx context.Context, params ListCertificatesParams) (i
 	return total, nil
 }
 
+// ListRenewalCandidates returns the certificates that are due for automatic
+// renewal and expire first.
 func (r Repository) ListRenewalCandidates(ctx context.Context, limit int) ([]RenewalCandidate, error) {
+	return r.ListRenewalCandidatesAfter(ctx, RenewalCursor{}, limit, nil)
+}
+
+// ListRenewalCandidatesAfter returns the next renewal candidates behind the
+// cursor, without those of the skipped applications.
+func (r Repository) ListRenewalCandidatesAfter(ctx context.Context, after RenewalCursor, limit int, skipApplications []string) ([]RenewalCandidate, error) {
 	if limit <= 0 {
 		return nil, errors.New("limit must be positive")
 	}
 	if limit > storage.MaxListLimit {
 		limit = storage.MaxListLimit
+	}
+	var afterNotAfter, afterCertificateID any
+	if after != (RenewalCursor{}) {
+		if err := storage.ValidateUUID(after.CertificateID, "certificate_id"); err != nil {
+			return nil, err
+		}
+		afterNotAfter, afterCertificateID = after.NotAfter, after.CertificateID
+	}
+	if skipApplications == nil {
+		skipApplications = []string{} // nil is null in SQL and would match no row
 	}
 	rows, err := r.db.Query(ctx, `
 with latest as (
@@ -391,12 +425,15 @@ where c.deleted_at is null
   and c.enabled
   and i.status = 'active'
   and latest.not_after <= now() + (i.renewal_window_seconds * interval '1 second')
+  -- A version without a job is a renewal that a stop of the server interrupted.
   and not exists (
       select 1
       from certificate_versions issuing
+      join certificate_issuance_jobs j on j.certificate_version_id = issuing.id
       where issuing.certificate_id = c.id
         and issuing.status = 'issuing'
         and issuing.reason = 'renewal'
+        and j.status in ('pending', 'running')
   )
   and (
       select count(*)
@@ -413,8 +450,10 @@ where c.deleted_at is null
         and failed.reason = 'renewal'
         and failed.completed_at > now() - ($3 * interval '1 second')
   )
+  and ($4::timestamptz is null or (latest.not_after, latest.certificate_id) > ($4::timestamptz, $5::uuid))
+  and c.application_id <> all($6::uuid[])
 order by latest.not_after asc, latest.certificate_id asc
-limit $1`, limit, MaxActiveValidVersions, int64(RenewalFailureBackoff/time.Second))
+limit $1`, limit, MaxActiveValidVersions, int64(RenewalFailureBackoff/time.Second), afterNotAfter, afterCertificateID, skipApplications)
 	if err != nil {
 		return nil, fmt.Errorf("list renewal candidates: %w", err)
 	}
@@ -497,26 +536,70 @@ func (r Repository) GetLatestValidMaterial(ctx context.Context, certificateID st
 	if err := storage.ValidateUUID(certificateID, "certificate_id"); err != nil {
 		return CertificateVersion{}, err
 	}
+	return r.latestValidMaterial(ctx, "v.certificate_id = $1", certificateID)
+}
+
+// GetLatestValidMaterialForToken returns the newest valid material only while
+// the token of the actor may be used. Both conditions see the same snapshot, so
+// a token that was revoked before a version was stored never gets that version.
+func (r Repository) GetLatestValidMaterialForToken(ctx context.Context, certificateID string, actor ApplicationActor) (CertificateVersion, error) {
+	if err := storage.ValidateUUID(certificateID, "certificate_id"); err != nil {
+		return CertificateVersion{}, err
+	}
+	if err := validateApplicationActor(actor); err != nil {
+		return CertificateVersion{}, err
+	}
+	return r.latestValidMaterial(ctx, "v.certificate_id = $4 and c.application_id = $2 and "+activeTokenSQL, actor.TokenID, actor.ApplicationID, actor.TokenHash, certificateID)
+}
+
+func (r Repository) latestValidMaterial(ctx context.Context, where string, args ...any) (CertificateVersion, error) {
 	version, err := scanCertificateVersion(r.db.QueryRow(ctx, `
 select `+certificateVersionSelectSQL("v")+`
 from certificate_versions v
 join certificates c on c.id = v.certificate_id
-where v.certificate_id = $1
+where `+where+`
   and v.status = 'valid'
   and v.cert_pem is not null
   and v.chain_pem is not null
   and v.fullchain_pem is not null
   and v.private_key_pem is not null
-	  and v.material_etag is not null
-	  and v.not_before <= now()
-	  and v.not_after > now()
-	  and c.status not in ('failed', 'deleted')
-	order by v.version desc
-	limit 1`, certificateID))
+  and v.material_etag is not null
+  and v.not_before <= now()
+  and v.not_after > now()
+  and c.status not in ('failed', 'deleted')
+order by v.version desc
+limit 1`, args...))
 	if err != nil {
 		return CertificateVersion{}, fmt.Errorf("get latest valid certificate material: %w", err)
 	}
 	return version, nil
+}
+
+// activeTokenSQL is true while the application token $1 of the application $2
+// still has the token hash $3 and may be used.
+const activeTokenSQL = `exists (
+    select 1
+    from application_tokens t
+    join applications a on a.id = t.application_id
+    where t.id = $1
+      and t.application_id = $2
+      and t.token_hash = $3
+      and t.status = 'active'
+      and (t.expires_at is null or t.expires_at > now())
+      and a.status = 'active'
+)`
+
+// ApplicationTokenActive reports whether the token of the actor may still be
+// used.
+func (r Repository) ApplicationTokenActive(ctx context.Context, actor ApplicationActor) (bool, error) {
+	if err := validateApplicationActor(actor); err != nil {
+		return false, err
+	}
+	var active bool
+	if err := r.db.QueryRow(ctx, `select `+activeTokenSQL, actor.TokenID, actor.ApplicationID, actor.TokenHash).Scan(&active); err != nil {
+		return false, fmt.Errorf("check application token: %w", err)
+	}
+	return active, nil
 }
 
 func (r Repository) GetVersion(ctx context.Context, id string) (CertificateVersion, error) {
@@ -588,6 +671,10 @@ limit 1`, params.ID, params.CertificateID, string(params.Reason), string(parentS
 	return version, nil
 }
 
+// PrepareIssuingVersion stores the private key and the ACME order of an issuing
+// version before the CA uses them. The first private key stays. A new order URL
+// replaces the stored one, because a retry must not go back to an order that it
+// could not use.
 func (r Repository) PrepareIssuingVersion(ctx context.Context, params PrepareIssuingVersionParams) (CertificateVersion, error) {
 	if err := validatePrepareIssuingVersion(&params); err != nil {
 		return CertificateVersion{}, err
@@ -596,7 +683,7 @@ func (r Repository) PrepareIssuingVersion(ctx context.Context, params PrepareIss
 update certificate_versions v
 set private_key_pem = coalesce(v.private_key_pem, $2),
     key_fingerprint_sha256 = coalesce(v.key_fingerprint_sha256, $3),
-    acme_order_url = coalesce(v.acme_order_url, nullif($4, '')),
+    acme_order_url = coalesce(nullif($4, ''), v.acme_order_url),
     updated_at = now()
 where v.id = $1
   and v.status = 'issuing'
@@ -919,18 +1006,100 @@ returning `+certificateVersionSelectSQL("v"), params.CertificateVersionID, param
 	return version, nil
 }
 
+// LockApplication serializes the creation of certificates of one application
+// until the transaction ends. An unknown application is not an error.
+func (r Repository) LockApplication(ctx context.Context, applicationID string) error {
+	if err := storage.ValidateUUID(applicationID, "application_id"); err != nil {
+		return err
+	}
+	if _, err := r.db.Exec(ctx, `select 1 from applications where id = $1 for no key update`, applicationID); err != nil {
+		return fmt.Errorf("lock application: %w", err)
+	}
+	return nil
+}
+
+// CountNewCertificates counts the certificates that an application created in
+// the last 24 hours. It stops at limit. The audit events also have those that a
+// manager deleted, so a deletion makes no room.
+func (r Repository) CountNewCertificates(ctx context.Context, applicationID string, limit int) (int, error) {
+	if err := storage.ValidateUUID(applicationID, "application_id"); err != nil {
+		return 0, err
+	}
+	var created int
+	if err := r.db.QueryRow(ctx, `
+select count(*)
+from (
+    select 1
+    from audit_events e
+    where e.scope_application_id = $1
+      and e.action = 'certificate_created'
+      and e.created_at > now() - interval '24 hours'
+    limit $2
+) new_certificates`, applicationID, limit).Scan(&created); err != nil {
+		return 0, fmt.Errorf("count new certificates: %w", err)
+	}
+	return created, nil
+}
+
+// ClaimNextIssuanceJob leases the next due job to a worker. It prefers the
+// application with the fewest running jobs, so one application cannot hold all
+// workers while others wait. Applications with the same number draw lots: with
+// a fixed order, the longest queue would win each time. Inside an application,
+// work that protects an issued certificate goes before its replacement, and
+// both before new certificates.
+//
+// The turn of a job also counts the jobs of its application that wait before
+// it. Workers that claim at the same time skip each other's row, and the next
+// row in this order belongs to another application.
 func (r Repository) ClaimNextIssuanceJob(ctx context.Context, params ClaimIssuanceJobParams) (IssuanceJob, error) {
 	if err := validateClaimJob(params); err != nil {
 		return IssuanceJob{}, err
 	}
 	job, err := scanIssuanceJob(r.db.QueryRow(ctx, `
-with candidate as (
-    select id
-    from certificate_issuance_jobs
-    where (status = 'pending' and next_run_at <= now())
-       or (status = 'running' and locked_until <= now())
-    order by next_run_at asc, created_at asc, id asc
-    for update skip locked
+with running as (
+    select c.application_id, count(*) as jobs
+    from certificate_issuance_jobs j
+    join certificates c on c.id = j.certificate_id
+    where j.status = 'running'
+      and j.locked_until > now()
+    group by c.application_id
+), coin as materialized (
+    select random() < 0.5 as retries_wait
+), due as (
+    select j.id, j.next_run_at, j.created_at, c.application_id,
+           case
+               -- A retry waits like a new certificate, but half of the claims
+               -- take the retries of the first group first. So renewals that
+               -- fail again and again cannot hold back all new certificates, and
+               -- many new certificates cannot hold back these renewals.
+               when j.attempt > 1 and (j.reason not in ('revocation_retry', 'dns_cleanup', 'renewal') or coin.retries_wait) then 3
+               when j.reason in ('revocation_retry', 'dns_cleanup', 'renewal') then 1
+               when j.reason in ('key_rotation', 'reissue') then 2
+               else 3
+           end as priority
+    from certificate_issuance_jobs j
+    join certificates c on c.id = j.certificate_id
+    cross join coin
+    where (j.status = 'pending' and j.next_run_at <= now())
+       or (j.status = 'running' and j.locked_until <= now())
+), waiting as (
+    select d.id,
+           coalesce(r.jobs, 0) + row_number() over (partition by d.application_id order by d.priority, d.next_run_at, d.created_at, d.id) as turn,
+           random() as lot
+    from due d
+    left join running r on r.application_id = d.application_id
+    order by turn, lot
+    -- Enough rows for all workers that claim at the same time. Without the limit,
+    -- a claim would join and sort the whole queue again.
+    limit 100
+), candidate as (
+    select j.id
+    from waiting w
+    join certificate_issuance_jobs j on j.id = w.id
+    where (j.status = 'pending' and j.next_run_at <= now())
+       or (j.status = 'running' and j.locked_until <= now())
+    order by w.turn, w.lot
+    for update of j skip locked
     limit 1
 ), job as (
     update certificate_issuance_jobs j

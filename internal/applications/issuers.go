@@ -172,7 +172,7 @@ func (s *Service) ListApplicationIssuers(ctx context.Context, actor Actor, appli
 	if err := s.ready(); err != nil {
 		return ListApplicationIssuersResult{}, err
 	}
-	if err := s.requireManager(ctx, actor, applicationID); err != nil {
+	if _, err := s.requireManager(ctx, actor, applicationID); err != nil {
 		return ListApplicationIssuersResult{}, err
 	}
 	normalized, err := storage.NormalizeListOptions(opts)
@@ -195,12 +195,12 @@ func (s *Service) ListApplicationIssuers(ctx context.Context, actor Actor, appli
 // PKI) an application can use.
 func (s *Service) AddApplicationIssuer(ctx context.Context, actor Actor, applicationID, issuerID string, auditCtx AuditContext) (ApplicationIssuer, error) {
 	var result ApplicationIssuer
-	err := s.withWriteTx(ctx, func(txsvc *Service) error {
+	err := s.withWriteTx(ctx, actor, func(txsvc *Service, actor Actor) error {
 		if err := txsvc.ready(); err != nil {
 			return err
 		}
-		if !actor.admin() {
-			return ErrForbidden
+		if err := txsvc.requireAdmin(ctx, actor, applicationID); err != nil {
+			return err
 		}
 		app, err := txsvc.requireMutableManager(ctx, actor, applicationID)
 		if err != nil {
@@ -227,12 +227,12 @@ func (s *Service) AddApplicationIssuer(ctx context.Context, actor Actor, applica
 // RemoveApplicationIssuer removes an issuer from the allowlist. The
 // application then cannot create, renew, or read certificates of that issuer.
 func (s *Service) RemoveApplicationIssuer(ctx context.Context, actor Actor, applicationID, issuerID string, auditCtx AuditContext) error {
-	return s.withWriteTx(ctx, func(txsvc *Service) error {
+	return s.withWriteTx(ctx, actor, func(txsvc *Service, actor Actor) error {
 		if err := txsvc.ready(); err != nil {
 			return err
 		}
-		if !actor.admin() {
-			return ErrForbidden
+		if err := txsvc.requireAdmin(ctx, actor, applicationID); err != nil {
+			return err
 		}
 		app, err := txsvc.requireMutableManager(ctx, actor, applicationID)
 		if err != nil {

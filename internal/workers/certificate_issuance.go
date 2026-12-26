@@ -25,6 +25,7 @@ import (
 	"unicode/utf8"
 
 	acmedomain "github.com/torob/certhub/internal/acme"
+	appdomain "github.com/torob/certhub/internal/applications"
 	"github.com/torob/certhub/internal/certificates"
 	security "github.com/torob/certhub/internal/crypto"
 	"github.com/torob/certhub/internal/dnspropagation"
@@ -36,6 +37,17 @@ import (
 
 const (
 	defaultIssuanceLeaseDuration = 20 * time.Minute
+	// issuanceAttemptLeases limits the work of one job attempt to this number
+	// of lease durations. One lease covers an order timeout and a propagation
+	// timeout, and an attempt can wait up to three order timeouts for the CA.
+	issuanceAttemptLeases = 3
+	// dnsOperationTimeout limits one record change at a DNS provider, with all
+	// its requests and retries.
+	dnsOperationTimeout = 5 * time.Minute
+	// acmeClockSkew is how far the clock of a CA can be ahead. Certhub serves
+	// a version only after its not_before, so an early leaf does no harm.
+	acmeClockSkew                = 5 * time.Minute
+	maxChainRSAKeyBits           = 8192
 	defaultDNSChallengeTTL       = 120
 	defaultIssuanceMaxAttempts   = 5
 	defaultIssuanceRetryBackoff  = 30 * time.Second
@@ -71,6 +83,13 @@ type IssuanceIssuerStore interface {
 	GetVaultAuthEncrypted(context.Context, string) (string, error)
 }
 
+// IssuanceApplicationStore reads the current permissions of an Application.
+type IssuanceApplicationStore interface {
+	Get(context.Context, string) (appdomain.Application, error)
+	ListDomainScopes(context.Context, string, storage.ListOptions) ([]appdomain.DomainScope, error)
+	ApplicationIssuerAllowed(context.Context, string, string) (bool, error)
+}
+
 // VaultPKI is the Vault PKI client of vault issuers. vaultpki.Client
 // implements it.
 type VaultPKI interface {
@@ -89,6 +108,7 @@ type IssuanceDNSStore interface {
 
 type CertificateIssuanceService struct {
 	Certificates         CertificateIssuanceStore
+	Applications         IssuanceApplicationStore
 	Issuers              IssuanceIssuerStore
 	DNSProviders         IssuanceDNSStore
 	OrderManager         acmedomain.OrderManager
@@ -212,14 +232,23 @@ func (s *CertificateIssuanceService) CompleteNextIssuanceJob(ctx context.Context
 		}
 		return certificates.IssuanceJob{}, false, err
 	}
-	workCtx, heartbeat := s.startIssuanceLeaseHeartbeat(ctx, job.ID, workerID, lease)
+	delay := &upstreamDelay{}
+	leaseCtx, heartbeat := s.startIssuanceLeaseHeartbeat(context.WithValue(ctx, upstreamDelayKey{}, delay), job.ID, workerID, lease)
+	workCtx, cancelWork := context.WithTimeout(leaseCtx, issuanceAttemptLeases*lease)
+	defer cancelWork()
 	_ = s.recordEvent(workCtx, job, "certificate_issuance_started", certificates.EventResultSuccess, nil)
 	if err := s.completeClaimedJob(workCtx, workerID, job); err != nil {
 		if leaseErr := heartbeat.Err(); leaseErr != nil {
 			_ = heartbeat.Stop()
 			return job, true, leaseErr
 		}
-		_ = s.cleanupRecordedChallenges(workCtx, job)
+		if errors.Is(workCtx.Err(), context.DeadlineExceeded) {
+			err = issuanceFailure{code: "issuance_timeout", err: fmt.Errorf("the job attempt did not finish within %s: %w", issuanceAttemptLeases*lease, err)}
+		}
+		// The cleanup has its own time: workCtx can be over already.
+		cleanupCtx, cancelCleanup := context.WithTimeout(leaseCtx, lease)
+		_ = s.cleanupRecordedChallenges(cleanupCtx, job)
+		cancelCleanup()
 		if leaseErr := heartbeat.Stop(); leaseErr != nil {
 			return job, true, leaseErr
 		}
@@ -233,7 +262,7 @@ func (s *CertificateIssuanceService) CompleteNextIssuanceJob(ctx context.Context
 			FailureMessage: &message,
 			Retryable:      retryable,
 			MaxAttempts:    s.maxAttempts(),
-			RetryAfter:     s.retryBackoff(job.Attempt),
+			RetryAfter:     max(s.retryBackoff(job.Attempt), delay.remaining()),
 		})
 		eventMetadata := map[string]any{
 			"failure_code":             code,
@@ -283,9 +312,12 @@ func (s *CertificateIssuanceService) leaseDuration() time.Duration {
 	return defaultIssuanceLeaseDuration
 }
 
+// startIssuanceLeaseHeartbeat extends the job lease until Stop. The returned
+// context ends when the lease is lost. Both also end after the time for one
+// attempt and its cleanup, so work that hangs cannot keep the job.
 func (s *CertificateIssuanceService) startIssuanceLeaseHeartbeat(ctx context.Context, jobID, workerID string, lease time.Duration) (context.Context, *issuanceLeaseHeartbeat) {
-	workCtx, cancelWork := context.WithCancel(ctx)
-	heartbeatCtx, cancelHeartbeat := context.WithCancel(ctx)
+	workCtx, cancelWork := context.WithTimeout(ctx, (issuanceAttemptLeases+1)*lease)
+	heartbeatCtx, cancelHeartbeat := context.WithCancel(workCtx)
 	heartbeat := &issuanceLeaseHeartbeat{cancelHeartbeat: cancelHeartbeat, cancelWork: cancelWork, done: make(chan struct{})}
 	interval := lease / 3
 	if interval <= 0 {
@@ -358,7 +390,9 @@ func runCertificateIssuanceWorker(ctx context.Context, service *CertificateIssua
 	for {
 		processed, err := completeOneCertificateIssuanceJob(ctx, service, workerID)
 		if err != nil {
-			fmt.Fprintf(logWriter, "certificate issuance worker failed worker_id=%s error=%s\n", workerID, security.RedactString(err.Error()))
+			// The stored failure message leaves out network details, so this
+			// line has the full text.
+			fmt.Fprintf(logWriter, "certificate issuance worker failed worker_id=%s error=%s\n", workerID, singleLineMessage(security.RedactString(cutErrorText(err.Error())), maxLoggedErrorBytes))
 		}
 		if processed && err == nil {
 			continue
@@ -384,7 +418,7 @@ func completeOneCertificateIssuanceJob(ctx context.Context, service *Certificate
 
 func (s *CertificateIssuanceService) ready() error {
 	switch {
-	case s == nil, s.Certificates == nil, s.Issuers == nil, s.DNSProviders == nil, s.OrderManager == nil, s.KeySet == nil:
+	case s == nil, s.Certificates == nil, s.Applications == nil, s.Issuers == nil, s.DNSProviders == nil, s.OrderManager == nil, s.KeySet == nil:
 		return fmt.Errorf("certificate issuance service dependencies are required")
 	case s.Vault == nil:
 		return fmt.Errorf("vault pki client is required")
@@ -437,6 +471,9 @@ func (s *CertificateIssuanceService) completeClaimedJob(ctx context.Context, wor
 	if issuer.Status != issuerdomain.StatusActive {
 		return issuanceFailure{code: "issuer_not_configured", err: fmt.Errorf("certificate issuer status is %s; only an active issuer can issue", issuer.Status)}
 	}
+	if err := s.checkApplicationPermission(ctx, job, cert); err != nil {
+		return err
+	}
 	if issuer.Type == issuerdomain.TypeVault {
 		return s.completeVaultIssuance(ctx, workerID, job, cert, version, issuer)
 	}
@@ -460,7 +497,7 @@ func (s *CertificateIssuanceService) completeClaimedJob(ctx context.Context, wor
 		AccountURL:           account.AccountURL,
 		AccountPrivateKeyPEM: accountKeyPEM,
 	}
-	order, err := s.orderForVersion(ctx, orderParams, version, cert.NormalizedSANs)
+	order, err := s.orderForVersion(ctx, orderParams, version, signer.Public(), cert.NormalizedSANs)
 	if err != nil {
 		return err
 	}
@@ -488,7 +525,7 @@ func (s *CertificateIssuanceService) completeClaimedJob(ctx context.Context, wor
 		"acme_order_url": order.URL,
 	})
 	_, _ = s.Certificates.UpdateCertificateIssuanceStatus(ctx, certificates.UpdateCertificateIssuanceStatusParams{CertificateID: cert.ID, Status: certificates.StatusValidatingDNS})
-	if err := s.presentAndValidate(ctx, orderParams, job, version, order); err != nil {
+	if err := s.presentAndValidate(ctx, orderParams, job, version, order, cert.NormalizedSANs); err != nil {
 		return err
 	}
 	order, err = s.waitForOrderReady(ctx, orderParams, order)
@@ -517,6 +554,9 @@ func (s *CertificateIssuanceService) completeClaimedJob(ctx context.Context, wor
 	material, err := materialFromDERChain(bundle.DERChain, privateKeyPEM, keyFingerprint, s.KeySet)
 	if err != nil {
 		return err
+	}
+	if err := verifyACMEChain(bundle.DERChain, signer.Public(), cert.NormalizedSANs, time.Now()); err != nil {
+		return issuanceFailure{code: "acme_certificate_invalid", err: err}
 	}
 	if err := s.checkActiveValidVersionLimit(ctx, version, "certificate_material_store"); err != nil {
 		return err
@@ -561,6 +601,40 @@ func (s *CertificateIssuanceService) checkActiveValidVersionLimit(ctx context.Co
 	}
 	if activeValidCount >= certificates.MaxActiveValidVersions {
 		return certificateVersionOverlapFailure(activeValidCount, phase)
+	}
+	return nil
+}
+
+// checkApplicationPermission checks what the Application may issue now. An
+// admin can disable it, delete a domain scope, or remove the issuer from its
+// allowlist while the job waits in the queue.
+func (s *CertificateIssuanceService) checkApplicationPermission(ctx context.Context, job certificates.IssuanceJob, cert certificates.Certificate) error {
+	app, err := s.Applications.Get(ctx, cert.ApplicationID)
+	if err != nil {
+		return issuanceFailure{code: "application_check_failed", err: err}
+	}
+	// A renewal goes on, because the certificates of a disabled Application
+	// must not expire without notice.
+	if app.Status != appdomain.StatusActive && job.Reason != certificates.JobReasonRenewal {
+		return issuanceFailure{code: "application_disabled", err: fmt.Errorf("application status is %s; only an active application can issue", app.Status)}
+	}
+	scopes, err := s.Applications.ListDomainScopes(ctx, cert.ApplicationID, storage.ListOptions{Limit: storage.MaxListLimit})
+	if err != nil {
+		return issuanceFailure{code: "application_check_failed", err: err}
+	}
+	coverage, err := appdomain.ScopesCoverIdentifiers(scopes, cert.NormalizedSANs)
+	if err != nil {
+		return issuanceFailure{code: "domain_not_authorized", err: err}
+	}
+	if len(coverage.UncoveredIdentifiers) > 0 {
+		return issuanceFailure{code: "domain_not_authorized", err: fmt.Errorf("the domain scopes of the application do not cover %s", strings.Join(coverage.UncoveredIdentifiers, ", "))}
+	}
+	allowed, err := s.Applications.ApplicationIssuerAllowed(ctx, cert.ApplicationID, cert.IssuerID)
+	if err != nil {
+		return issuanceFailure{code: "application_check_failed", err: err}
+	}
+	if !allowed {
+		return issuanceFailure{code: "issuer_not_authorized", err: errors.New("the issuer is not on the issuer allowlist of the application")}
 	}
 	return nil
 }
@@ -711,7 +785,7 @@ func (s *CertificateIssuanceService) completeRevocationRetry(ctx context.Context
 	return retryErr
 }
 
-func (s *CertificateIssuanceService) orderForVersion(ctx context.Context, params acmedomain.OrderClientParams, version certificates.CertificateVersion, sans []string) (acmedomain.Order, error) {
+func (s *CertificateIssuanceService) orderForVersion(ctx context.Context, params acmedomain.OrderClientParams, version certificates.CertificateVersion, publicKey crypto.PublicKey, sans []string) (acmedomain.Order, error) {
 	orderCtx, cancel := s.orderContext(ctx)
 	defer cancel()
 	if version.ACMEOrderURL != nil && *version.ACMEOrderURL != "" {
@@ -719,7 +793,13 @@ func (s *CertificateIssuanceService) orderForVersion(ctx context.Context, params
 		if err != nil {
 			return acmedomain.Order{}, issuanceFailure{code: "acme_order_fetch_failed", err: err}
 		}
-		return order, nil
+		usable, err := s.storedOrderUsable(orderCtx, params, order, publicKey, sans)
+		if err != nil {
+			return acmedomain.Order{}, err
+		}
+		if usable {
+			return order, nil
+		}
 	}
 	order, err := s.OrderManager.CreateOrder(orderCtx, acmedomain.CreateOrderParams{OrderClientParams: params, Identifiers: sans})
 	if err != nil {
@@ -729,6 +809,21 @@ func (s *CertificateIssuanceService) orderForVersion(ctx context.Context, params
 		return acmedomain.Order{}, issuanceFailure{code: "acme_order_invalid", err: errors.New("acme order is missing required URLs")}
 	}
 	return order, nil
+}
+
+// storedOrderUsable reports whether a retry can go on with the order of the
+// version. A CA can give one pending order to two versions with the same names.
+// The certificate then belongs to the version that finalized the order, and the
+// other version must create a new order.
+func (s *CertificateIssuanceService) storedOrderUsable(ctx context.Context, params acmedomain.OrderClientParams, order acmedomain.Order, publicKey crypto.PublicKey, sans []string) (bool, error) {
+	if !strings.EqualFold(order.Status, "valid") || order.CertificateURL == "" {
+		return true, nil
+	}
+	chain, err := s.OrderManager.FetchCertificate(ctx, acmedomain.FetchCertificateParams{OrderClientParams: params, CertificateURL: order.CertificateURL, Bundle: true})
+	if err != nil {
+		return false, issuanceFailure{code: "acme_certificate_fetch_failed", err: err}
+	}
+	return verifyACMEChain(chain, publicKey, sans, time.Now()) == nil, nil
 }
 
 func (s *CertificateIssuanceService) waitForOrderReady(ctx context.Context, params acmedomain.OrderClientParams, order acmedomain.Order) (acmedomain.Order, error) {
@@ -756,24 +851,13 @@ func (s *CertificateIssuanceService) waitForOrderReady(ctx context.Context, para
 	return readyOrder, nil
 }
 
-func (s *CertificateIssuanceService) presentAndValidate(ctx context.Context, params acmedomain.OrderClientParams, job certificates.IssuanceJob, version certificates.CertificateVersion, order acmedomain.Order) error {
-	if len(order.AuthorizationURLs) == 0 {
-		return issuanceFailure{code: "acme_authorization_missing", err: errors.New("acme order has no authorizations")}
+func (s *CertificateIssuanceService) presentAndValidate(ctx context.Context, params acmedomain.OrderClientParams, job certificates.IssuanceJob, version certificates.CertificateVersion, order acmedomain.Order, sans []string) error {
+	authorizations, err := s.orderAuthorizations(ctx, params, job, version, order, sans)
+	if err != nil {
+		return err
 	}
-	challenges := make([]dnsAuthorizationChallenge, 0, len(order.AuthorizationURLs))
-	for _, authzURL := range order.AuthorizationURLs {
-		authz, err := s.OrderManager.FetchAuthorization(ctx, acmedomain.FetchAuthorizationParams{OrderClientParams: params, AuthorizationURL: authzURL})
-		if err != nil {
-			_ = s.recordVersionEvent(ctx, job, version.ID, "acme_authorization_fetch_failed", certificates.EventResultFailure, map[string]any{
-				"authorization_url": authzURL,
-			})
-			return issuanceFailure{code: "acme_authorization_fetch_failed", err: err}
-		}
-		_ = s.recordVersionEvent(ctx, job, version.ID, "acme_authorization_fetched", certificates.EventResultSuccess, map[string]any{
-			"authorization_url": authzURL,
-			"identifier":        authz.Identifier,
-			"status":            authz.Status,
-		})
+	challenges := make([]dnsAuthorizationChallenge, 0, len(authorizations))
+	for _, authz := range authorizations {
 		if strings.EqualFold(authz.Status, "valid") {
 			continue
 		}
@@ -810,17 +894,64 @@ func (s *CertificateIssuanceService) presentAndValidate(ctx context.Context, par
 		_ = s.recordVersionEvent(ctx, job, version.ID, "dns_challenge_propagated", certificates.EventResultSuccess, dnsChallengePropagationEventMetadata(challenge, checker, nil))
 	}
 	for _, challenge := range challenges {
-		if err := s.OrderManager.AcceptChallenge(ctx, acmedomain.AcceptChallengeParams{
+		acceptCtx, cancel := s.orderContext(ctx)
+		err := s.OrderManager.AcceptChallenge(acceptCtx, acmedomain.AcceptChallengeParams{
 			OrderClientParams: params,
 			ChallengeURL:      challenge.authz.DNSChallenge.URL,
 			Token:             challenge.authz.DNSChallenge.Token,
-		}); err != nil {
+		})
+		cancel()
+		if err != nil {
 			_ = s.recordVersionEvent(ctx, job, version.ID, "acme_challenge_accept_failed", certificates.EventResultFailure, dnsChallengeEventMetadata(challenge))
 			return issuanceFailure{code: "dns_validation_failed", err: err, redactions: []string{challenge.authz.DNSChallenge.Token, challenge.op.TXTValue}}
 		}
 		_ = s.recordVersionEvent(ctx, job, version.ID, "acme_challenge_accepted", certificates.EventResultSuccess, dnsChallengeEventMetadata(challenge))
 	}
 	return nil
+}
+
+// orderAuthorizations fetches the authorizations of an order. The CA chooses
+// the list, and Certhub writes a DNS record for each entry. So it refuses an
+// authorization that is not for a name of the certificate, or that repeats one,
+// before the first record is written.
+func (s *CertificateIssuanceService) orderAuthorizations(ctx context.Context, params acmedomain.OrderClientParams, job certificates.IssuanceJob, version certificates.CertificateVersion, order acmedomain.Order, sans []string) ([]acmedomain.Authorization, error) {
+	if len(order.AuthorizationURLs) == 0 {
+		return nil, issuanceFailure{code: "acme_authorization_missing", err: errors.New("acme order has no authorizations")}
+	}
+	if len(order.AuthorizationURLs) > len(sans) {
+		return nil, issuanceFailure{code: "acme_authorization_invalid", err: fmt.Errorf("acme order has %d authorizations for %d certificate names", len(order.AuthorizationURLs), len(sans))}
+	}
+	expected := make(map[string]bool, len(sans))
+	for _, name := range sans {
+		expected[name] = true
+	}
+	authorizations := make([]acmedomain.Authorization, 0, len(order.AuthorizationURLs))
+	for _, authzURL := range order.AuthorizationURLs {
+		authzCtx, cancel := s.orderContext(ctx)
+		authz, err := s.OrderManager.FetchAuthorization(authzCtx, acmedomain.FetchAuthorizationParams{OrderClientParams: params, AuthorizationURL: authzURL})
+		cancel()
+		if err != nil {
+			_ = s.recordVersionEvent(ctx, job, version.ID, "acme_authorization_fetch_failed", certificates.EventResultFailure, map[string]any{
+				"authorization_url": authzURL,
+			})
+			return nil, issuanceFailure{code: "acme_authorization_fetch_failed", err: err}
+		}
+		_ = s.recordVersionEvent(ctx, job, version.ID, "acme_authorization_fetched", certificates.EventResultSuccess, map[string]any{
+			"authorization_url": authzURL,
+			"identifier":        authz.Identifier,
+			"status":            authz.Status,
+		})
+		name, err := authorizationCertificateName(authz)
+		if err != nil {
+			return nil, issuanceFailure{code: "acme_authorization_invalid", err: err}
+		}
+		if !expected[name] {
+			return nil, issuanceFailure{code: "acme_authorization_invalid", err: fmt.Errorf("acme order has an unexpected or repeated authorization for %s", name)}
+		}
+		delete(expected, name)
+		authorizations = append(authorizations, authz)
+	}
+	return authorizations, nil
 }
 
 type dnsAuthorizationChallenge struct {
@@ -918,6 +1049,8 @@ func (s *CertificateIssuanceService) presentDNSChallenge(ctx context.Context, pr
 	if err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(ctx, dnsOperationTimeout)
+	defer cancel()
 	switch provider.Type {
 	case dnsdomain.ProviderTypeCloudflare:
 		var creds dnsdomain.CloudflareCredentials
@@ -1055,6 +1188,8 @@ func (s *CertificateIssuanceService) cleanupDNSChallenge(ctx context.Context, pr
 	if err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(ctx, dnsOperationTimeout)
+	defer cancel()
 	switch provider.Type {
 	case dnsdomain.ProviderTypeCloudflare:
 		var creds dnsdomain.CloudflareCredentials
@@ -1081,27 +1216,18 @@ func (s *CertificateIssuanceService) recordEventWithMessage(ctx context.Context,
 	if s == nil || s.Certificates == nil {
 		return nil
 	}
-	if metadata == nil {
-		metadata = map[string]any{}
-	}
-	metadata["job_reason"] = string(job.Reason)
-	metadata["job_attempt"] = job.Attempt
-	raw, err := json.Marshal(metadata)
-	if err != nil {
-		raw = []byte(`{}`)
-	}
 	var messagePtr *string
 	if message != "" {
 		messagePtr = &message
 	}
-	_, err = s.Certificates.RecordEvent(ctx, certificates.RecordEventParams{
+	_, err := s.Certificates.RecordEvent(ctx, certificates.RecordEventParams{
 		CertificateID:        job.CertificateID,
 		CertificateVersionID: job.CertificateVersionID,
 		IssuanceJobID:        &job.ID,
 		EventType:            eventType,
 		Result:               result,
 		Message:              messagePtr,
-		Metadata:             raw,
+		Metadata:             eventMetadataJSON(job, metadata),
 	})
 	return err
 }
@@ -1110,24 +1236,34 @@ func (s *CertificateIssuanceService) recordVersionEvent(ctx context.Context, job
 	if s == nil || s.Certificates == nil || versionID == "" {
 		return nil
 	}
-	if metadata == nil {
-		metadata = map[string]any{}
-	}
-	metadata["job_reason"] = string(job.Reason)
-	metadata["job_attempt"] = job.Attempt
-	raw, err := json.Marshal(metadata)
-	if err != nil {
-		raw = []byte(`{}`)
-	}
-	_, err = s.Certificates.RecordEvent(ctx, certificates.RecordEventParams{
+	_, err := s.Certificates.RecordEvent(ctx, certificates.RecordEventParams{
 		CertificateID:        job.CertificateID,
 		CertificateVersionID: &versionID,
 		IssuanceJobID:        &job.ID,
 		EventType:            eventType,
 		Result:               result,
-		Metadata:             raw,
+		Metadata:             eventMetadataJSON(job, metadata),
 	})
 	return err
+}
+
+// eventMetadataJSON adds the job fields and limits each text, because a CA, a
+// DNS server, or a proxy can choose the text and its length.
+func eventMetadataJSON(job certificates.IssuanceJob, metadata map[string]any) json.RawMessage {
+	out := make(map[string]any, len(metadata)+2)
+	for key, value := range metadata {
+		if text, ok := value.(string); ok {
+			value = singleLineMessage(text, maxFailureMessageBytes)
+		}
+		out[key] = value
+	}
+	out["job_reason"] = string(job.Reason)
+	out["job_attempt"] = job.Attempt
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return json.RawMessage(`{}`)
+	}
+	return raw
 }
 
 func dnsChallengeEventMetadata(challenge dnsAuthorizationChallenge) map[string]any {
@@ -1146,15 +1282,28 @@ func dnsChallengeEventMetadata(challenge dnsAuthorizationChallenge) map[string]a
 
 func dnsChallengePropagationEventMetadata(challenge dnsAuthorizationChallenge, checker TXTVisibilityChecker, err error) map[string]any {
 	metadata := dnsChallengeEventMetadata(challenge)
-	if checker != nil {
-		for key, value := range checker.Metadata() {
-			metadata[key] = value
-		}
+	for key, value := range resolverEventMetadata(checker) {
+		metadata[key] = value
 	}
 	for key, value := range issuanceFailureMetadata(err) {
 		metadata[key] = value
 	}
 	return metadata
+}
+
+// resolverEventMetadata is the resolver metadata without the address of the
+// resolver. Every User who can view the certificate can read its events.
+func resolverEventMetadata(checker TXTVisibilityChecker) map[string]any {
+	out := map[string]any{}
+	if checker == nil {
+		return out
+	}
+	for key, value := range checker.Metadata() {
+		if key != "dns_propagation_resolver_endpoint" && key != "dns_propagation_resolver_tls_server_name" {
+			out[key] = value
+		}
+	}
+	return out
 }
 
 func (s *CertificateIssuanceService) providerCredentials(ctx context.Context, provider dnsdomain.Provider) ([]byte, error) {
@@ -1226,34 +1375,32 @@ func (s *CertificateIssuanceService) waitForPropagation(ctx context.Context, cha
 	if timeout > 0 && poll > timeout {
 		poll = timeout
 	}
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
 	var lastErr error
 	for {
-		ok, err := checker.TXTVisible(ctx, challenge.op.RecordName, challenge.op.TXTValue)
+		ok, err := checker.TXTVisible(waitCtx, challenge.op.RecordName, challenge.op.TXTValue)
 		if err == nil && ok {
 			return nil
 		}
-		if err != nil {
+		// The end of the wait also stops the current lookup. That error must
+		// not hide the error of an earlier lookup.
+		if err != nil && (lastErr == nil || waitCtx.Err() == nil) {
 			lastErr = err
 		}
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-deadline.C:
+		case <-waitCtx.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			message := "dns challenge TXT record did not propagate before timeout"
 			failureErr := errors.New(message)
-			metadata := map[string]any{}
-			if checker != nil {
-				for key, value := range checker.Metadata() {
-					metadata[key] = value
-				}
-			}
+			metadata := resolverEventMetadata(checker)
 			if lastErr != nil {
 				failureErr = fmt.Errorf("%s: last lookup error: %w", message, lastErr)
-				metadata["last_lookup_error"] = security.RedactValues(lastErr.Error(), challenge.op.TXTValue)
+				metadata["last_lookup_error"] = security.RedactValues(publicErrorText(lastErr), challenge.op.TXTValue)
 			}
 			return issuanceFailure{code: "dns_propagation_timeout", err: failureErr, redactions: []string{challenge.op.TXTValue}, metadata: metadata}
 		case <-ticker.C:
@@ -1452,6 +1599,68 @@ func materialFromDERChain(derChain [][]byte, privateKeyPEM, keyFingerprint strin
 	}, nil
 }
 
+// verifyACMEChain checks the chain of an ACME order before Certhub stores it.
+// The leaf must have the key and the names of the version, must be valid now,
+// and must have the signature of one of the other certificates. Their order can
+// differ: a private CA with a renewed intermediate sends the new and the old one,
+// and RFC 8555 only recommends that each certificate signs the one before it. The
+// rules of vaultpki.VerifySignedLeaf are for a private PKI; a public CA breaks
+// them.
+func verifyACMEChain(derChain [][]byte, publicKey crypto.PublicKey, sans []string, now time.Time) error {
+	chain := make([]*x509.Certificate, 0, len(derChain))
+	for i, der := range derChain {
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			return fmt.Errorf("certificate %d of the acme chain is not a valid certificate", i+1)
+		}
+		// A signature check with a huge RSA key takes minutes of CPU time.
+		if key, ok := cert.PublicKey.(*rsa.PublicKey); ok && key.N.BitLen() > maxChainRSAKeyBits {
+			return fmt.Errorf("certificate %d of the acme chain has an RSA key with more than %d bits", i+1, maxChainRSAKeyBits)
+		}
+		chain = append(chain, cert)
+	}
+	if len(chain) < 2 {
+		return errors.New("the acme chain has no certificate of the issuing CA")
+	}
+	leaf := chain[0]
+	leafKey, ok := leaf.PublicKey.(interface{ Equal(crypto.PublicKey) bool })
+	if !ok || !leafKey.Equal(publicKey) {
+		return errors.New("the acme leaf has another public key than this certificate version")
+	}
+	if !sameDNSNames(leaf.DNSNames, sans) {
+		return errors.New("the acme leaf has other DNS names than the certificate")
+	}
+	if now.Add(acmeClockSkew).Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
+		return errors.New("the acme leaf is not valid now")
+	}
+	for _, issuer := range chain[1:] {
+		if leaf.CheckSignatureFrom(issuer) == nil {
+			return nil
+		}
+	}
+	return errors.New("no certificate of the acme chain signed the leaf")
+}
+
+func sameDNSNames(got, want []string) bool {
+	names := make(map[string]bool, len(want))
+	for _, name := range want {
+		names[strings.ToLower(name)] = false
+	}
+	for _, name := range got {
+		name = strings.ToLower(name)
+		if _, ok := names[name]; !ok {
+			return false
+		}
+		names[name] = true
+	}
+	for _, found := range names {
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
 func materialDescriptor(certPEM, chainPEM, fullchainPEM, privateKeyPEM string) string {
 	return strings.Join([]string{
 		"cth-material-v1",
@@ -1488,7 +1697,8 @@ func retryableIssuanceFailure(code string) bool {
 	case "dns_validation_failed", "dns_provider_not_found", "dns_challenge_present_failed", "dns_challenge_record_read_failed",
 		"dns_provider_credentials_unavailable", "dns_provider_zone_not_found", "dns_propagation_timeout",
 		"acme_order_fetch_failed", "acme_order_create_failed", "acme_order_wait_failed", "acme_authorization_fetch_failed",
-		"acme_finalize_failed", "acme_certificate_fetch_failed", "issuer_account_unavailable",
+		"acme_finalize_failed", "acme_certificate_fetch_failed", "acme_certificate_invalid", "issuer_account_unavailable",
+		"application_check_failed", "issuance_timeout",
 		"acme_revocation_failed", "issuer_revocation_record_failed", "dns_challenge_cleanup_failed",
 		"vault_login_failed", "vault_sign_failed", "vault_revocation_failed":
 		return true
@@ -1523,23 +1733,39 @@ func authorizationDNSName(authz acmedomain.Authorization) (string, error) {
 	return storage.NormalizeDNSName(identifier)
 }
 
+// authorizationCertificateName is the certificate name of an authorization. The
+// identifier of a wildcard authorization is the name without "*.".
+func authorizationCertificateName(authz acmedomain.Authorization) (string, error) {
+	name, err := authorizationDNSName(authz)
+	if err != nil {
+		return "", err
+	}
+	if authz.Wildcard || strings.HasPrefix(authz.Identifier, "*.") {
+		return "*." + name, nil
+	}
+	return name, nil
+}
+
 func sanitizedFailure(err error) (string, string) {
 	code := "issuance_failed"
-	var redactions []string
 	var failure issuanceFailure
 	if errors.As(err, &failure) && failure.code != "" {
 		code = failure.code
-		redactions = failure.redactions
 	}
-	message := singleLineMessage(security.RedactValues(err.Error(), redactions...), maxFailureMessageBytes)
+	message := failureMessage(err)
 	if message == "" {
 		message = code
 	}
 	return code, message
 }
 
-// maxFailureMessageBytes is the limit of the stored failure messages.
-const maxFailureMessageBytes = 2048
+const (
+	// maxFailureMessageBytes is the limit of the stored failure messages and
+	// of each text in the event metadata.
+	maxFailureMessageBytes = 2048
+	// maxLoggedErrorBytes is the limit of an error in the server log.
+	maxLoggedErrorBytes = 8192
+)
 
 // singleLineMessage makes an error text safe to store. errors.Join puts each
 // error on its own line, and the repository and the database refuse control

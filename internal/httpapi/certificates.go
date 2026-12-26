@@ -13,6 +13,7 @@ import (
 	auditdomain "github.com/torob/certhub/internal/audit"
 	"github.com/torob/certhub/internal/auth"
 	certdomain "github.com/torob/certhub/internal/certificates"
+	security "github.com/torob/certhub/internal/crypto"
 	tlsmaterial "github.com/torob/certhub/pkg/material"
 )
 
@@ -142,7 +143,7 @@ func (s *Server) handleSyncCertificate(w http.ResponseWriter, r *http.Request, r
 	if err != nil {
 		return writeCertificateError(w, certdomain.ErrInvalidRequest)
 	}
-	result, err := s.certs.EnsureForApplicationToken(r.Context(), certdomain.ApplicationActor{ApplicationID: current.Application.ID, TokenID: current.Token.ID}, criteria, certificateAuditContext(reqctx))
+	result, err := s.certs.EnsureForApplicationToken(r.Context(), certificateApplicationActor(current), criteria, certificateAuditContext(reqctx))
 	if err != nil {
 		return writeCertificateError(w, err)
 	}
@@ -196,7 +197,7 @@ func (s *Server) handleSyncMaterial(w http.ResponseWriter, r *http.Request, reqc
 		return writeCertificateError(w, certdomain.ErrInvalidRequest)
 	}
 	if inm := r.Header.Get("If-None-Match"); inm != "" {
-		meta, err := s.certs.MaterialMetadataForCriteria(r.Context(), certdomain.ApplicationActor{ApplicationID: current.Application.ID, TokenID: current.Token.ID}, criteria)
+		meta, err := s.certs.MaterialMetadataForCriteria(r.Context(), certificateApplicationActor(current), criteria)
 		if err != nil {
 			return writeCertificateError(w, err)
 		}
@@ -207,7 +208,7 @@ func (s *Server) handleSyncMaterial(w http.ResponseWriter, r *http.Request, reqc
 		}
 	}
 	auditCtx := certificateAuditContext(reqctx)
-	result, err := s.certs.MaterialForCriteria(r.Context(), certdomain.ApplicationActor{ApplicationID: current.Application.ID, TokenID: current.Token.ID}, criteria, auditCtx)
+	result, err := s.certs.MaterialForCriteria(r.Context(), certificateApplicationActor(current), criteria, auditCtx)
 	if err != nil {
 		return writeCertificateError(w, err)
 	}
@@ -609,6 +610,10 @@ func (s *Server) authenticateCertificateUser(w http.ResponseWriter, r *http.Requ
 	return s.authenticateUser(w, r)
 }
 
+// newCertificateRetryAfterSeconds is long, because an application above the
+// limit gets its next place when one of its new Certificates is a day old.
+const newCertificateRetryAfterSeconds = 600
+
 func writeCertificateError(w http.ResponseWriter, err error) (int, string) {
 	if status, code, ok := writeClientClosedRequest(w, err); ok {
 		return status, code
@@ -628,6 +633,8 @@ func writeCertificateError(w http.ResponseWriter, err error) (int, string) {
 		status, code, message = http.StatusServiceUnavailable, "service_unavailable", "Backend is not ready."
 	case errors.Is(err, certdomain.ErrInvalidRequest):
 		status, code, message = http.StatusBadRequest, "invalid_request", "Request body or query parameters are invalid."
+	case errors.Is(err, certdomain.ErrInvalidToken):
+		status, code, message = http.StatusUnauthorized, "invalid_token", "Authentication token is missing, invalid, or expired."
 	case errors.Is(err, certdomain.ErrForbidden):
 		status, code, message = http.StatusForbidden, "application_access_denied", "The authenticated identity is not allowed to access this resource."
 	case errors.Is(err, certdomain.ErrDomainNotAuthorized):
@@ -642,6 +649,10 @@ func writeCertificateError(w http.ResponseWriter, err error) (int, string) {
 		status, code, message = http.StatusConflict, "issuer_not_configured", "The certificate issuer is disabled."
 	case errors.Is(err, certdomain.ErrSystemManagedResource):
 		status, code, message = http.StatusConflict, "system_managed_resource", "Resource is managed by Certhub configuration."
+	case errors.Is(err, certdomain.ErrApplicationDisabled):
+		status, code, message = http.StatusConflict, "conflict", "The Application is disabled. An admin must activate it before a renewal, key rotation, or reissue can start."
+	case errors.Is(err, certdomain.ErrTooManyNewCertificates):
+		status, code, message, retryAfter = http.StatusConflict, "conflict", "This Application created too many Certificates in the last 24 hours. Retry later, or ask an admin to raise the limit.", newCertificateRetryAfterSeconds
 	case errors.As(err, &busy):
 		status, code, message = http.StatusConflict, "certificate_busy", "Certificate has active work or DNS challenges that are not cleaned."
 		details = map[string]any{"active_jobs": busy.ActiveJobs, "issuing_versions": busy.IssuingVersions, "unclean_dns_challenges": busy.UncleanChallenges}
@@ -724,7 +735,7 @@ func certificateStateDetails(state certdomain.StateError) map[string]any {
 		details["failure_code"] = *state.Certificate.FailureCode
 	}
 	if state.Certificate.FailureMessage != nil {
-		details["failure_message"] = *state.Certificate.FailureMessage
+		details["failure_message"] = security.PublicFailureText(*state.Certificate.FailureMessage)
 	}
 	if state.Certificate.RevocationReason != nil {
 		details["revocation_reason"] = string(*state.Certificate.RevocationReason)
@@ -740,7 +751,7 @@ func certificateStateDetails(state certdomain.StateError) map[string]any {
 			details["failure_code"] = *state.Version.FailureCode
 		}
 		if state.Version.FailureMessage != nil {
-			details["failure_message"] = *state.Version.FailureMessage
+			details["failure_message"] = security.PublicFailureText(*state.Version.FailureMessage)
 		}
 		if state.Version.NotAfter != nil {
 			details["not_after"] = state.Version.NotAfter
@@ -783,7 +794,11 @@ func certificateVersionPath(p string) (string, string, string, bool) {
 }
 
 func certificateActor(current auth.AuthenticatedUser) certdomain.Actor {
-	return certdomain.Actor{ID: current.User.ID, GlobalRole: current.User.GlobalRole}
+	return certdomain.Actor{ID: current.User.ID, SessionID: current.Session.ID, GlobalRole: current.User.GlobalRole}
+}
+
+func certificateApplicationActor(current appdomain.AuthenticatedApplication) certdomain.ApplicationActor {
+	return certdomain.ApplicationActor{ApplicationID: current.Application.ID, TokenID: current.Token.ID, TokenHash: current.Token.TokenHash}
 }
 
 func certificateAuditContext(reqctx RequestContext) certdomain.AuditContext {
@@ -800,7 +815,7 @@ func serializeCertificate(cert certdomain.Certificate) apiCertificate {
 		IssuerID:              cert.IssuerID,
 		Status:                string(cert.Status),
 		FailureCode:           cert.FailureCode,
-		FailureMessage:        cert.FailureMessage,
+		FailureMessage:        publicFailureMessage(cert.FailureMessage),
 		CreatedAt:             cert.CreatedAt,
 		UpdatedAt:             cert.UpdatedAt,
 		DeletedAt:             cert.DeletedAt,
@@ -840,14 +855,14 @@ func serializeCertificateVersion(version certdomain.CertificateVersion) apiCerti
 		IssuerRevocationAttempts:       version.IssuerRevocationAttempts,
 		IssuerRevokedAt:                version.IssuerRevokedAt,
 		IssuerRevocationFailureCode:    version.IssuerRevocationFailureCode,
-		IssuerRevocationFailureMessage: version.IssuerRevocationFailureMessage,
+		IssuerRevocationFailureMessage: publicFailureMessage(version.IssuerRevocationFailureMessage),
 		CreatedAt:                      version.CreatedAt,
 		UpdatedAt:                      version.UpdatedAt,
 		StartedAt:                      version.StartedAt,
 		CompletedAt:                    version.CompletedAt,
 		IssuedAt:                       version.IssuedAt,
 		FailureCode:                    version.FailureCode,
-		FailureMessage:                 version.FailureMessage,
+		FailureMessage:                 publicFailureMessage(version.FailureMessage),
 	}
 	if version.IssuerRevocationStatus != nil {
 		raw := string(*version.IssuerRevocationStatus)
@@ -860,11 +875,53 @@ func serializeCertificateVersion(version certdomain.CertificateVersion) apiCerti
 	return out
 }
 
-func serializeCertificateEvent(event certdomain.Event) apiCertificateEvent {
-	metadata := event.Metadata
-	if len(metadata) == 0 {
-		metadata = json.RawMessage(`{}`)
+// publicFailureMessage applies the rule for public failure texts to a stored
+// message, so that the answer has no internal address.
+func publicFailureMessage(message *string) *string {
+	if message == nil {
+		return nil
 	}
+	public := security.PublicFailureText(*message)
+	return &public
+}
+
+// publicEventMetadata applies the same rule to the metadata of a stored event.
+// Other metadata does not change.
+func publicEventMetadata(metadata json.RawMessage) json.RawMessage {
+	if len(metadata) == 0 {
+		return json.RawMessage(`{}`)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(metadata, &fields); err != nil {
+		return json.RawMessage(`{}`)
+	}
+	changed := false
+	for key, value := range fields {
+		if key == "dns_propagation_resolver_endpoint" || key == "dns_propagation_resolver_tls_server_name" {
+			delete(fields, key)
+			changed = true
+			continue
+		}
+		var text string
+		if json.Unmarshal(value, &text) != nil {
+			continue
+		}
+		if public := security.PublicFailureText(text); public != text {
+			fields[key], _ = json.Marshal(public)
+			changed = true
+		}
+	}
+	if !changed {
+		return metadata
+	}
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return json.RawMessage(`{}`)
+	}
+	return out
+}
+
+func serializeCertificateEvent(event certdomain.Event) apiCertificateEvent {
 	return apiCertificateEvent{
 		ID:                   event.ID,
 		CertificateID:        event.CertificateID,
@@ -873,8 +930,8 @@ func serializeCertificateEvent(event certdomain.Event) apiCertificateEvent {
 		EventType:            event.EventType,
 		Result:               string(event.Result),
 		CorrelationID:        event.CorrelationID,
-		Message:              event.Message,
-		Metadata:             metadata,
+		Message:              publicFailureMessage(event.Message),
+		Metadata:             publicEventMetadata(event.Metadata),
 		CreatedAt:            event.CreatedAt,
 	}
 }

@@ -120,6 +120,8 @@ func TestPasswordResetLinksAreOneTimeSupersedingAndRevokeSessions(t *testing.T) 
 		GlobalRole:          users.GlobalRoleUser,
 		Status:              users.StatusActive,
 	}
+	// A 2FA setup started before the reset.
+	target.PendingTOTPSecretEncrypted = &encryptedTOTP
 	repo := newPasswordFlowRepo(admin, target)
 	repo.sessions["32345678-1234-4234-9234-123456789abc"] = Session{
 		ID:               "32345678-1234-4234-9234-123456789abc",
@@ -162,11 +164,43 @@ func TestPasswordResetLinksAreOneTimeSupersedingAndRevokeSessions(t *testing.T) 
 	if updated.PasswordHash == nil || *updated.PasswordHash == oldHash || !updated.Password2FAEnabled || updated.TOTPSecretEncrypted == nil {
 		t.Fatalf("password reset mutated unexpected user fields: %#v", updated)
 	}
+	if updated.PendingTOTPSecretEncrypted != nil {
+		t.Fatal("password reset kept an unfinished 2FA setup")
+	}
 	if repo.sessions["32345678-1234-4234-9234-123456789abc"].Status != SessionStatusRevoked {
 		t.Fatalf("active session was not revoked")
 	}
 	if _, err := service.PreviewPasswordReset(context.Background(), second.ResetURL); !errors.Is(err, ErrInvalidPasswordReset) {
 		t.Fatalf("consumed reset preview err = %v", err)
+	}
+}
+
+// Parallel requests with one link would wait for each other with a database
+// connection each.
+func TestPasswordResetLinkServesOneRequestAtATime(t *testing.T) {
+	useFastArgon2(t)
+	admin := users.User{ID: "12345678-1234-4234-9234-123456789abc", Email: "admin@example.com", GlobalRole: users.GlobalRoleAdmin, Status: users.StatusActive}
+	service := newPasswordFlowService(passwordResetTestKeys(t), newPasswordFlowRepo(admin), false)
+	ctx := context.Background()
+	link, err := service.AdminCreatePasswordResetLink(ctx, AuthenticatedUser{User: admin}, admin.ID, nil, AuditContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	busy, err := service.loginLimiter.hash.acquire(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := make(chan error, 1)
+	go func() {
+		first <- service.CompletePasswordReset(ctx, link.ResetURL, "replacement horse battery staple", AuditContext{})
+	}()
+	waitForLimiter(t, func() bool { return service.loginLimiter.hash.waiting.Load() == 1 })
+	if err := service.CompletePasswordReset(ctx, link.ResetURL, "another horse battery staple", AuditContext{}); !errors.Is(err, ErrInvalidPasswordReset) {
+		t.Fatalf("second request: err = %v", err)
+	}
+	busy()
+	if err := <-first; err != nil {
+		t.Fatalf("first request: %v", err)
 	}
 }
 

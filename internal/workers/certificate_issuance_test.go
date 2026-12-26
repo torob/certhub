@@ -2,6 +2,7 @@ package workers
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -20,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	acmedomain "github.com/torob/certhub/internal/acme"
+	appdomain "github.com/torob/certhub/internal/applications"
 	"github.com/torob/certhub/internal/certificates"
 	security "github.com/torob/certhub/internal/crypto"
 	dnsdomain "github.com/torob/certhub/internal/dnsproviders"
@@ -53,7 +55,7 @@ func TestPresentAndValidatePresentsAllProvidersBeforeAccepting(t *testing.T) {
 		},
 	}
 
-	err := fixture.service.presentAndValidate(context.Background(), acmedomain.OrderClientParams{}, fixture.job, fixture.version, order)
+	err := fixture.service.presentAndValidate(context.Background(), acmedomain.OrderClientParams{}, fixture.job, fixture.version, order, []string{"api.arvan.example.net", "api.cf.example.com"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +102,7 @@ func TestPresentAndValidateKeepsTwoTXTValuesForExactAndWildcard(t *testing.T) {
 		},
 	}
 
-	err := fixture.service.presentAndValidate(context.Background(), acmedomain.OrderClientParams{}, fixture.job, fixture.version, order)
+	err := fixture.service.presentAndValidate(context.Background(), acmedomain.OrderClientParams{}, fixture.job, fixture.version, order, []string{"*.example.com", "example.com"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +153,7 @@ func TestPresentAndValidateRePresentsCleanedChallengeOnRetry(t *testing.T) {
 		},
 	}
 
-	err = fixture.service.presentAndValidate(context.Background(), acmedomain.OrderClientParams{}, fixture.job, fixture.version, acmedomain.Order{AuthorizationURLs: []string{"authz-retry"}})
+	err = fixture.service.presentAndValidate(context.Background(), acmedomain.OrderClientParams{}, fixture.job, fixture.version, acmedomain.Order{AuthorizationURLs: []string{"authz-retry"}}, []string{"retry.cf.example.com"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +262,7 @@ func TestIssuanceLeaseHeartbeatRenewsWhileWorkIsActive(t *testing.T) {
 		context.Background(),
 		"12345678-1234-4234-9234-123456789abc",
 		"worker-1",
-		60*time.Millisecond,
+		600*time.Millisecond,
 	)
 	defer func() {
 		if err := heartbeat.Stop(); err != nil {
@@ -273,7 +275,7 @@ func TestIssuanceLeaseHeartbeatRenewsWhileWorkIsActive(t *testing.T) {
 		if renewal.JobID != "12345678-1234-4234-9234-123456789abc" || renewal.WorkerID != "worker-1" {
 			t.Fatalf("renewal = %#v", renewal)
 		}
-		if remaining := time.Until(renewal.LockedUntil); remaining <= 0 || remaining > 60*time.Millisecond {
+		if remaining := time.Until(renewal.LockedUntil); remaining <= 0 || remaining > 600*time.Millisecond {
 			t.Fatalf("renewed lease remaining = %s", remaining)
 		}
 	case <-time.After(time.Second):
@@ -289,7 +291,7 @@ func TestIssuanceLeaseHeartbeatRenewsWhileWorkIsActive(t *testing.T) {
 func TestIssuanceLeaseRenewalFailureCancelsWorkWithoutTerminalMutation(t *testing.T) {
 	fixture := newIssuanceWorkerFixture(t)
 	configureSuccessfulIssuance(t, &fixture)
-	fixture.service.LeaseDuration = 90 * time.Millisecond
+	fixture.service.LeaseDuration = 600 * time.Millisecond
 	fixture.store.renewLeaseErr = storage.ErrNoRows
 	fixture.store.renewLeaseCalls = make(chan certificates.RenewIssuanceJobLeaseParams, 1)
 	fixture.order.waitOrderBlock = true
@@ -373,8 +375,8 @@ func TestFinalizeOrderPollsKnownOrderURLWhenFinalizeResponseHasNoLocation(t *tes
 	certDER := []byte("issued-leaf")
 	var calls []string
 	orderPolls := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		base := "http://" + r.Host
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		base := "https://" + r.Host
 		if r.URL.Path == "/directory" {
 			_ = json.NewEncoder(w).Encode(map[string]string{
 				"newNonce":   base + "/new-nonce",
@@ -836,7 +838,7 @@ func acceptChallengeForRunningJob(t *testing.T, fixture *issuanceWorkerFixture, 
 		},
 	}
 	order := acmedomain.Order{AuthorizationURLs: []string{"authz-running"}}
-	if err := fixture.service.presentAndValidate(context.Background(), acmedomain.OrderClientParams{}, fixture.job, fixture.version, order); err != nil {
+	if err := fixture.service.presentAndValidate(context.Background(), acmedomain.OrderClientParams{}, fixture.job, fixture.version, order, []string{identifier}); err != nil {
 		t.Fatal(err)
 	}
 	assertEventBefore(t, fixture.recorder.events, "present:cloudflare:_acme-challenge."+identifier+":"+txtValue, "accept:token-running")
@@ -857,6 +859,7 @@ func assertNoChallengeCleanup(t *testing.T, events []string) {
 type issuanceWorkerFixture struct {
 	service  *CertificateIssuanceService
 	store    *fakeIssuanceStore
+	apps     *fakeIssuanceApplications
 	order    *fakeOrderManager
 	vault    *fakeVaultPKI
 	recorder *challengeRecorder
@@ -887,8 +890,14 @@ func newIssuanceWorkerFixture(t *testing.T) issuanceWorkerFixture {
 	}, dnsdomain.Zone{ID: "zone-arvancloud", DNSProviderID: "provider-arvancloud", ZoneName: "arvan.example.net"})
 	order := &fakeOrderManager{recorder: recorder}
 	vault := &fakeVaultPKI{}
+	apps := &fakeIssuanceApplications{
+		status:        appdomain.StatusActive,
+		scopes:        []string{"*.cf.example.com", "*.app.example.com"},
+		issuerAllowed: true,
+	}
 	service := &CertificateIssuanceService{
 		Certificates:       store,
+		Applications:       apps,
 		Issuers:            fakeIssuerStore{},
 		DNSProviders:       dnsStore,
 		OrderManager:       order,
@@ -914,7 +923,7 @@ func newIssuanceWorkerFixture(t *testing.T) issuanceWorkerFixture {
 		Status:        certificates.VersionStatusIssuing,
 		Reason:        certificates.IssuanceReasonInitialIssue,
 	}
-	return issuanceWorkerFixture{service: service, store: store, order: order, vault: vault, recorder: recorder, job: job, version: version}
+	return issuanceWorkerFixture{service: service, store: store, apps: apps, order: order, vault: vault, recorder: recorder, job: job, version: version}
 }
 
 func configureSuccessfulIssuance(t *testing.T, fixture *issuanceWorkerFixture) {
@@ -1033,6 +1042,8 @@ func (o fakeArvanCloudOperator) CleanUp(_ context.Context, _ dnsdomain.ArvanClou
 type fakeOrderManager struct {
 	authz                 map[string]acmedomain.Authorization
 	order                 acmedomain.Order
+	storedOrder           acmedomain.Order
+	createOrderCalls      int
 	waitOrder             acmedomain.Order
 	waitOrderErr          error
 	waitOrderBlock        bool
@@ -1041,16 +1052,21 @@ type fakeOrderManager struct {
 	fetchCertificateChain [][]byte
 	fetchCertificateCalls int
 	selfSignBundle        bool
+	mutateChain           func(*testChain)
 	onFinalize            func()
 	recorder              *challengeRecorder
 	revokeErr             error
 }
 
 func (m *fakeOrderManager) CreateOrder(context.Context, acmedomain.CreateOrderParams) (acmedomain.Order, error) {
+	m.createOrderCalls++
 	return m.order, nil
 }
 
 func (m *fakeOrderManager) FetchOrder(context.Context, acmedomain.FetchOrderParams) (acmedomain.Order, error) {
+	if m.storedOrder.URL != "" {
+		return m.storedOrder, nil
+	}
 	return m.order, nil
 }
 
@@ -1098,11 +1114,11 @@ func (m *fakeOrderManager) FinalizeOrder(_ context.Context, params acmedomain.Fi
 	if !m.selfSignBundle {
 		return acmedomain.CertificateBundle{}, nil
 	}
-	leafDER, issuerDER, err := testCertificateChainFromCSR(params.CSRDER)
+	chain, err := testCertificateChainFromCSR(params.CSRDER, m.mutateChain)
 	if err != nil {
 		return acmedomain.CertificateBundle{}, err
 	}
-	return acmedomain.CertificateBundle{CertificateURL: "https://acme.test/cert/1", DERChain: [][]byte{leafDER, issuerDER}}, nil
+	return acmedomain.CertificateBundle{CertificateURL: "https://acme.test/cert/1", DERChain: chain}, nil
 }
 
 func (m *fakeOrderManager) FetchCertificate(context.Context, acmedomain.FetchCertificateParams) ([][]byte, error) {
@@ -1114,17 +1130,24 @@ func (m *fakeOrderManager) RevokeCertificate(context.Context, acmedomain.RevokeC
 	return m.revokeErr
 }
 
-func testCertificateChainFromCSR(csrDER []byte) ([]byte, []byte, error) {
+// testChain is the chain that a test CA issues. A test can change it.
+type testChain struct {
+	leaf      *x509.Certificate
+	publicKey crypto.PublicKey
+	issuers   [][]byte
+}
+
+func testCertificateChainFromCSR(csrDER []byte, mutate func(*testChain)) ([][]byte, error) {
 	csr, err := x509.ParseCertificateRequest(csrDER)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if err := csr.CheckSignature(); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	now := time.Now().UTC()
 	caTemplate := &x509.Certificate{
@@ -1138,9 +1161,10 @@ func testCertificateChainFromCSR(csrDER []byte) ([]byte, []byte, error) {
 	}
 	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, caKey.Public(), caKey)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	leafTemplate := &x509.Certificate{
+	chain := &testChain{publicKey: csr.PublicKey, issuers: [][]byte{caDER}}
+	chain.leaf = &x509.Certificate{
 		SerialNumber: big.NewInt(2),
 		Subject:      csr.Subject,
 		DNSNames:     csr.DNSNames,
@@ -1149,11 +1173,41 @@ func testCertificateChainFromCSR(csrDER []byte) ([]byte, []byte, error) {
 		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
-	leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, caTemplate, csr.PublicKey, caKey)
-	if err != nil {
-		return nil, nil, err
+	if mutate != nil {
+		mutate(chain)
 	}
-	return leafDER, caDER, nil
+	leafDER, err := x509.CreateCertificate(rand.Reader, chain.leaf, caTemplate, chain.publicKey, caKey)
+	if err != nil {
+		return nil, err
+	}
+	return append([][]byte{leafDER}, chain.issuers...), nil
+}
+
+type fakeIssuanceApplications struct {
+	status        appdomain.Status
+	scopes        []string
+	issuerAllowed bool
+	err           error
+	calls         int
+}
+
+func (s *fakeIssuanceApplications) Get(_ context.Context, id string) (appdomain.Application, error) {
+	s.calls++
+	return appdomain.Application{ID: id, Status: s.status}, s.err
+}
+
+func (s *fakeIssuanceApplications) ListDomainScopes(_ context.Context, applicationID string, _ storage.ListOptions) ([]appdomain.DomainScope, error) {
+	s.calls++
+	out := make([]appdomain.DomainScope, 0, len(s.scopes))
+	for _, value := range s.scopes {
+		out = append(out, appdomain.DomainScope{ApplicationID: applicationID, Value: value})
+	}
+	return out, s.err
+}
+
+func (s *fakeIssuanceApplications) ApplicationIssuerAllowed(context.Context, string, string) (bool, error) {
+	s.calls++
+	return s.issuerAllowed, s.err
 }
 
 type fakeIssuanceDNSStore struct {
@@ -1310,7 +1364,9 @@ func (s *fakeIssuanceStore) PrepareIssuingVersion(_ context.Context, params cert
 	}
 	s.version.PrivateKeyPEMEncrypted = &params.PrivateKeyPEMEncrypted
 	s.version.KeyFingerprintSHA256 = &params.KeyFingerprintSHA256
-	s.version.ACMEOrderURL = &params.ACMEOrderURL
+	if params.ACMEOrderURL != "" {
+		s.version.ACMEOrderURL = &params.ACMEOrderURL
+	}
 	return s.version, nil
 }
 

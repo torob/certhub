@@ -1,9 +1,10 @@
 package httpapi
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
-	"net/http"
 	"sync"
 	"time"
 
@@ -25,7 +26,7 @@ func WithLogWriter(out io.Writer) Option {
 	}
 }
 
-func (s *Server) logRequest(r *http.Request, ctx RequestContext, route string, status int, errorCode string, latency time.Duration) {
+func (s *Server) logRequest(method string, ctx RequestContext, route string, status int, errorCode string, latency time.Duration) {
 	if s.logger == nil {
 		return
 	}
@@ -33,7 +34,7 @@ func (s *Server) logRequest(r *http.Request, ctx RequestContext, route string, s
 		"timestamp":      time.Now().UTC().Format(time.RFC3339Nano),
 		"level":          requestLogLevel(status),
 		"event":          "http_request",
-		"method":         r.Method,
+		"method":         method,
 		"path_template":  route,
 		"status":         status,
 		"latency_ms":     float64(latency.Microseconds()) / 1000,
@@ -46,7 +47,7 @@ func (s *Server) logRequest(r *http.Request, ctx RequestContext, route string, s
 	})
 }
 
-func (s *Server) logForwardedHeaderSecurity(r *http.Request, ctx RequestContext, route string) {
+func (s *Server) logForwardedHeaderSecurity(method string, ctx RequestContext, route string) {
 	if s.logger == nil {
 		return
 	}
@@ -54,13 +55,43 @@ func (s *Server) logForwardedHeaderSecurity(r *http.Request, ctx RequestContext,
 		"timestamp":          time.Now().UTC().Format(time.RFC3339Nano),
 		"level":              "warn",
 		"event":              "security.forwarded_headers_rejected",
-		"method":             r.Method,
+		"method":             method,
 		"path_template":      route,
 		"request_id":         ctx.RequestID,
 		"correlation_id":     ctx.RequestID,
 		"source_ip":          sourceIPString(ctx),
 		"trusted_proxy_peer": ctx.TrustedProxyPeer,
 		"reason":             "malformed_or_conflicting_forwarded_headers",
+	})
+}
+
+// forwardedWarningInterval limits the warning about ignored forwarded headers,
+// because every client can send them.
+const forwardedWarningInterval = 10 * time.Minute
+
+// logIgnoredForwardedHeaders warns that a peer outside
+// http.trusted_proxy_cidrs sent forwarded headers. Behind a proxy that is not
+// in the list, all clients share the source IP of the proxy and one login rate
+// limit, and nothing else shows that to the operator.
+func (s *Server) logIgnoredForwardedHeaders(ctx RequestContext) {
+	if s.logger == nil {
+		return
+	}
+	now := time.Now()
+	last := s.forwardedWarnedAt.Load()
+	if last != nil && now.Sub(*last) < forwardedWarningInterval || !s.forwardedWarnedAt.CompareAndSwap(last, &now) {
+		return
+	}
+	s.logger.write(map[string]any{
+		"timestamp":      now.UTC().Format(time.RFC3339Nano),
+		"level":          "warn",
+		"event":          "security.forwarded_headers_ignored",
+		"request_id":     ctx.RequestID,
+		"correlation_id": ctx.RequestID,
+		"peer_ip":        sourceIPString(ctx),
+		"config_key":     "http.trusted_proxy_cidrs",
+		"reason":         "peer_is_not_a_trusted_proxy",
+		"message":        "If the peer is your reverse proxy, add it to http.trusted_proxy_cidrs. Until then all clients behind it share one source IP and one login rate limit.",
 	})
 }
 
@@ -86,9 +117,14 @@ func (l *jsonLogger) write(fields map[string]any) {
 	if l == nil || l.out == nil {
 		return
 	}
+	// Every request logs, so the lock covers only the write.
+	var line bytes.Buffer
+	if err := json.NewEncoder(&line).Encode(sanitizeLogMap(fields)); err != nil {
+		return
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	_ = json.NewEncoder(l.out).Encode(sanitizeLogMap(fields))
+	_, _ = l.out.Write(line.Bytes())
 }
 
 func sanitizeLogMap(in map[string]any) map[string]any {
@@ -99,14 +135,28 @@ func sanitizeLogMap(in map[string]any) map[string]any {
 	return out
 }
 
+// maxLogValueBytes limits one text value of a log line, because the redaction
+// of a long one is slow. A client can choose some values, for example the zone
+// of an IPv6 address in a forwarded header.
+const maxLogValueBytes = 1024
+
+// sanitizeLogText redacts a text value. It leaves a too long value out
+// completely, because the redaction can miss a secret that was cut.
+func sanitizeLogText(value string) string {
+	if len(value) > maxLogValueBytes {
+		return fmt.Sprintf("[%d bytes omitted]", len(value))
+	}
+	return security.RedactString(value)
+}
+
 func sanitizeLogValue(value any) any {
 	switch v := value.(type) {
 	case string:
-		return security.RedactString(v)
+		return sanitizeLogText(v)
 	case []string:
 		out := make([]string, 0, len(v))
 		for _, item := range v {
-			out = append(out, security.RedactString(item))
+			out = append(out, sanitizeLogText(item))
 		}
 		return out
 	case []any:

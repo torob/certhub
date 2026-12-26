@@ -55,6 +55,36 @@ func TestLoadAppliesDefaultsAndEnvSecrets(t *testing.T) {
 	}
 }
 
+func TestLoadNormalizesTrustedProxyCIDRs(t *testing.T) {
+	load := func(cidr string) (*Config, error) {
+		return Load([]byte(validYAML()+"  trusted_proxy_cidrs: [\""+cidr+"\"]\n"), "/safe/server.yaml", LoadOptions{Env: env(map[string]string{
+			"CERTHUB_DATABASE_URL":   "postgres://certhub:secret@db.example/certhub",
+			"CERTHUB_ENCRYPTION_KEY": validKey(),
+		})})
+	}
+	for cidr, want := range map[string]string{
+		"10.1.2.3/8":               "10.0.0.0/8",
+		"2001:db8::1/32":           "2001:db8::/32",
+		"::/0":                     "::/0",
+		"::ffff:10.1.2.3/104":      "10.0.0.0/8",
+		"::ffff:192.0.2.1/128":     "192.0.2.1/32",
+		"::ffff:0.0.0.0/96":        "0.0.0.0/0",
+		"::ffff:255.255.0.0/90":    "::ffc0:0:0/90",
+		"0:0:0:0:0:ffff:a00:0/104": "10.0.0.0/8",
+	} {
+		cfg, err := load(cidr)
+		if err != nil {
+			t.Fatalf("%s: %v", cidr, err)
+		}
+		if len(cfg.HTTP.TrustedProxyCIDRs) != 1 || cfg.HTTP.TrustedProxyCIDRs[0].String() != want {
+			t.Errorf("%s = %v, want %s", cidr, cfg.HTTP.TrustedProxyCIDRs, want)
+		}
+	}
+	if _, err := load("10.0.0.1"); err == nil {
+		t.Error("an address without a prefix length was accepted")
+	}
+}
+
 func TestLoadRejectsUnknownAndDuplicateKeys(t *testing.T) {
 	tests := map[string]string{
 		"unknown": validYAML() + "unexpected: true\n",
@@ -251,6 +281,34 @@ dns:
 	})})
 	if err == nil || !strings.Contains(err.Error(), "dns.propagation_poll_seconds") {
 		t.Fatalf("Load() error = %v", err)
+	}
+}
+
+func TestLoadNewCertificateLimit(t *testing.T) {
+	load := func(workers string) (*Config, error) {
+		return Load([]byte(validYAML()+workers), "/safe/server.yaml", LoadOptions{Env: env(map[string]string{
+			"CERTHUB_DATABASE_URL":   "postgres://certhub:secret@db.example/certhub",
+			"CERTHUB_ENCRYPTION_KEY": validKey(),
+		})})
+	}
+	for workers, want := range map[string]int{
+		"":                               1000,
+		"\nworkers:\n  concurrency: 2\n": 1000,
+		"\nworkers:\n  max_new_certificates_per_application_per_day: 0\n":  0,
+		"\nworkers:\n  max_new_certificates_per_application_per_day: 20\n": 20,
+	} {
+		cfg, err := load(workers)
+		if err != nil {
+			t.Fatalf("%q: Load() error = %v", workers, err)
+		}
+		if got := cfg.Workers.MaxNewCertificatesPerApplicationPerDay; got != want {
+			t.Fatalf("%q: limit = %d, want %d", workers, got, want)
+		}
+	}
+	for _, value := range []string{"-1", `"20"`, "many"} {
+		if _, err := load("\nworkers:\n  max_new_certificates_per_application_per_day: " + value + "\n"); err == nil {
+			t.Fatalf("limit %s was accepted", value)
+		}
 	}
 }
 

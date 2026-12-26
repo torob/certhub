@@ -31,7 +31,16 @@ var (
 	ErrDomainNotAuthorized           = errors.New("domain not authorized")
 	// ErrIssuerNotAuthorized means that the issuer is not on the
 	// application's issuer allowlist.
-	ErrIssuerNotAuthorized         = errors.New("issuer not authorized")
+	ErrIssuerNotAuthorized = errors.New("issuer not authorized")
+	// ErrInvalidToken means that the application token lost its access after
+	// the request was authenticated.
+	ErrInvalidToken = errors.New("invalid application token")
+	// ErrApplicationDisabled means that a user cannot start new issuance for
+	// the certificates of a disabled application.
+	ErrApplicationDisabled = errors.New("application disabled")
+	// ErrTooManyNewCertificates means that the application created too many
+	// certificates in the last 24 hours.
+	ErrTooManyNewCertificates      = errors.New("too many new certificates")
 	ErrSystemManagedResource       = errors.New("system managed resource")
 	ErrCertificateNotReady         = errors.New("certificate not ready")
 	ErrCertificateExpired          = errors.New("certificate expired")
@@ -73,6 +82,10 @@ type Store interface {
 	ListEvents(context.Context, ListEventsParams) ([]Event, error)
 	CountEvents(context.Context, ListEventsParams) (int64, error)
 	GetLatestValidMaterial(context.Context, string) (CertificateVersion, error)
+	GetLatestValidMaterialForToken(context.Context, string, ApplicationActor) (CertificateVersion, error)
+	ApplicationTokenActive(context.Context, ApplicationActor) (bool, error)
+	LockApplication(context.Context, string) error
+	CountNewCertificates(ctx context.Context, applicationID string, limit int) (int, error)
 	CreateIssuingVersion(context.Context, CreateIssuingVersionParams) (CertificateVersion, error)
 	EnsureIssuanceJob(context.Context, EnsureIssuanceJobParams) (IssuanceJob, error)
 	RevokeCertificateVersion(context.Context, RevokeCertificateVersionParams) (CertificateVersion, bool, error)
@@ -84,6 +97,7 @@ type ApplicationReader interface {
 	GetByName(context.Context, string) (appdomain.Application, error)
 	GetGrant(context.Context, string, string) (appdomain.UserGrant, error)
 	ListAccessibleApplicationIDs(context.Context, string) ([]string, error)
+	ListVisible(context.Context, string, appdomain.ListApplicationsParams) ([]appdomain.Application, error)
 	ListDomainScopes(context.Context, string, storage.ListOptions) ([]appdomain.DomainScope, error)
 	ApplicationIssuerAllowed(context.Context, string, string) (bool, error)
 }
@@ -105,25 +119,39 @@ type ServiceConfig struct {
 	AuditRepository   AuditRepository
 	KeySet            *security.KeySet
 	Storage           storage.Beginner
+	// MaxNewCertificatesPerDay is the number of certificates that one
+	// application may create in 24 hours. 0 means no limit.
+	MaxNewCertificatesPerDay int
 }
 
 type Service struct {
-	repo    Store
-	apps    ApplicationReader
-	issuers IssuerReader
-	audit   AuditRepository
-	keys    *security.KeySet
-	tx      storage.Beginner
+	repo                     Store
+	apps                     ApplicationReader
+	issuers                  IssuerReader
+	audit                    AuditRepository
+	keys                     *security.KeySet
+	tx                       storage.Beginner
+	maxNewCertificatesPerDay int
+	creations                *creationGate
+	// db is the open write transaction. It is nil outside withWriteTx.
+	db storage.DBTX
 }
 
 type Actor struct {
-	ID         string
+	ID string
+	// SessionID is the session that authenticated the user. It is optional.
+	SessionID  string
 	GlobalRole userdomain.GlobalRole
 }
 
+// ApplicationActor is an application that a token authenticated. The service
+// checks TokenID and TokenHash again when it writes or reads key material; a
+// rotated token keeps its ID but gets a new hash. An empty TokenID skips the
+// check.
 type ApplicationActor struct {
 	ApplicationID string
 	TokenID       string
+	TokenHash     string
 }
 
 type AuditContext struct {
@@ -250,34 +278,41 @@ func (e StateError) Unwrap() error {
 }
 
 func NewService(cfg ServiceConfig) *Service {
-	return &Service{repo: cfg.Repository, apps: cfg.ApplicationReader, issuers: cfg.IssuerReader, audit: cfg.AuditRepository, keys: cfg.KeySet, tx: cfg.Storage}
+	return &Service{repo: cfg.Repository, apps: cfg.ApplicationReader, issuers: cfg.IssuerReader, audit: cfg.AuditRepository, keys: cfg.KeySet, tx: cfg.Storage, maxNewCertificatesPerDay: cfg.MaxNewCertificatesPerDay, creations: newCreationGate()}
 }
 
 func (s *Service) EnsureForApplicationToken(ctx context.Context, actor ApplicationActor, criteria Criteria, auditCtx AuditContext) (EnsureResult, error) {
-	app, err := s.apps.Get(ctx, actor.ApplicationID)
-	if err != nil {
-		return EnsureResult{}, ErrNotFound
-	}
-	if systemManagedApplication(app) {
-		return EnsureResult{}, ErrSystemManagedResource
-	}
-	return s.ensure(ctx, actor.ApplicationID, criteria, auditIdentity{
+	identity := auditIdentity{
 		Type:    auditdomain.IdentityTypeApplication,
 		ID:      actor.ApplicationID,
 		TokenID: actor.TokenID,
 		Context: auditCtx,
+	}
+	return s.ensure(ctx, actor.ApplicationID, criteria, identity, func(txsvc *Service) error {
+		app, err := txsvc.lockApplication(ctx, actor.ApplicationID)
+		if err != nil {
+			return err
+		}
+		if err := txsvc.requireActiveToken(ctx, actor); err != nil {
+			return err
+		}
+		if systemManagedApplication(app) {
+			return ErrSystemManagedResource
+		}
+		return nil
 	})
 }
 
 func (s *Service) EnsureForUser(ctx context.Context, actor Actor, applicationID string, criteria Criteria, auditCtx AuditContext) (EnsureResult, error) {
-	app, err := s.requireApplicationRole(ctx, actor, applicationID, appdomain.GrantRoleManager, false)
-	if err != nil {
-		return EnsureResult{}, err
-	}
-	if systemManagedApplication(app) {
-		return EnsureResult{}, ErrSystemManagedResource
-	}
-	return s.ensure(ctx, applicationID, criteria, auditIdentity{Type: auditdomain.IdentityTypeUser, ID: actor.ID, Context: auditCtx})
+	identity := auditIdentity{Type: auditdomain.IdentityTypeUser, ID: actor.ID, Context: auditCtx}
+	return s.ensure(ctx, applicationID, criteria, identity, func(txsvc *Service) error {
+		actor, err := txsvc.reloadActor(ctx, actor)
+		if err != nil {
+			return err
+		}
+		_, err = txsvc.requireApplicationRole(ctx, actor, applicationID, appdomain.GrantRoleManager, false)
+		return err
+	})
 }
 
 func (s *Service) ListCertificates(ctx context.Context, actor Actor, params ListParams) (ListResult, error) {
@@ -288,53 +323,18 @@ func (s *Service) ListCertificates(ctx context.Context, actor Actor, params List
 	if err != nil {
 		return ListResult{}, ErrInvalidRequest
 	}
-	base, err := s.listParams(ctx, params)
+	base, visible, err := s.listParams(ctx, actor, params)
 	if err != nil {
 		return ListResult{}, err
 	}
-	var certs []Certificate
-	var total int64
-	if actor.admin() {
-		certs, err = s.repo.List(ctx, base)
-		if err == nil {
-			total, err = s.repo.Count(ctx, base)
-		}
-		if err != nil {
-			return ListResult{}, classifyReadError(err)
-		}
-		if err := s.attachLatestVersions(ctx, certs); err != nil {
-			return ListResult{}, err
-		}
-		return ListResult{Certificates: certs, Limit: opts.Limit, Offset: opts.Offset, Total: total}, nil
+	if !visible {
+		return ListResult{Limit: opts.Limit, Offset: opts.Offset, Total: 0}, nil
 	}
-	ids, err := s.apps.ListAccessibleApplicationIDs(ctx, actor.ID)
+	certs, err := s.repo.List(ctx, base)
 	if err != nil {
 		return ListResult{}, classifyReadError(err)
 	}
-	if base.ApplicationID != nil {
-		if !slices.Contains(ids, *base.ApplicationID) {
-			return ListResult{Limit: opts.Limit, Offset: opts.Offset, Total: 0}, nil
-		}
-		certs, err = s.repo.List(ctx, base)
-		if err == nil {
-			total, err = s.repo.Count(ctx, base)
-		}
-		if err != nil {
-			return ListResult{}, classifyReadError(err)
-		}
-		if err := s.attachLatestVersions(ctx, certs); err != nil {
-			return ListResult{}, err
-		}
-		return ListResult{Certificates: certs, Limit: opts.Limit, Offset: opts.Offset, Total: total}, nil
-	}
-	if len(ids) == 0 {
-		return ListResult{Limit: opts.Limit, Offset: opts.Offset, Total: 0}, nil
-	}
-	base.ApplicationIDs = ids
-	certs, err = s.repo.List(ctx, base)
-	if err == nil {
-		total, err = s.repo.Count(ctx, base)
-	}
+	total, err := s.repo.Count(ctx, base)
 	if err != nil {
 		return ListResult{}, classifyReadError(err)
 	}
@@ -350,25 +350,12 @@ func (s *Service) CertificateSummary(ctx context.Context, actor Actor, params Su
 	if err := s.ready(); err != nil {
 		return Summary{}, err
 	}
-	base, err := s.listParams(ctx, ListParams{Application: params.Application})
+	base, visible, err := s.listParams(ctx, actor, ListParams{Application: params.Application})
 	if err != nil {
 		return Summary{}, err
 	}
-	if !actor.admin() {
-		ids, err := s.apps.ListAccessibleApplicationIDs(ctx, actor.ID)
-		if err != nil {
-			return Summary{}, classifyReadError(err)
-		}
-		if base.ApplicationID != nil {
-			if !slices.Contains(ids, *base.ApplicationID) {
-				return emptySummary(), nil
-			}
-		} else {
-			if len(ids) == 0 {
-				return emptySummary(), nil
-			}
-			base.ApplicationIDs = ids
-		}
+	if !visible {
+		return emptySummary(), nil
 	}
 	summary, err := s.repo.Summary(ctx, base)
 	if err != nil {
@@ -411,7 +398,7 @@ func (s *Service) GetCertificateForEvents(ctx context.Context, actor Actor, id s
 
 func (s *Service) UpdateCertificateEnabled(ctx context.Context, actor Actor, certificateID string, enabled bool, auditCtx AuditContext) (Certificate, error) {
 	var updated Certificate
-	err := s.withWriteTx(ctx, func(txsvc *Service) error {
+	err := s.withUserWriteTx(ctx, actor, func(txsvc *Service, actor Actor) error {
 		current, err := txsvc.visibleCertificate(ctx, actor, certificateID, roleManager, false)
 		if err != nil {
 			return err
@@ -524,7 +511,7 @@ func (s *Service) MaterialForCriteria(ctx context.Context, actor ApplicationActo
 	if err != nil {
 		return MaterialResult{}, err
 	}
-	return s.materialForCertificate(ctx, cert, issuer)
+	return s.materialForCertificate(ctx, cert, issuer, actor)
 }
 
 func (s *Service) MaterialMetadataForCriteria(ctx context.Context, actor ApplicationActor, criteria Criteria) (MaterialMetadataResult, error) {
@@ -542,7 +529,7 @@ func (s *Service) MaterialMetadataForCriteria(ctx context.Context, actor Applica
 	if err != nil {
 		return MaterialMetadataResult{}, err
 	}
-	return s.materialMetadataForCertificate(ctx, cert)
+	return s.materialMetadataForCertificate(ctx, cert, actor)
 }
 
 func (s *Service) MaterialForID(ctx context.Context, actor Actor, certificateID string, _ AuditContext) (MaterialResult, error) {
@@ -554,7 +541,7 @@ func (s *Service) MaterialForID(ctx context.Context, actor Actor, certificateID 
 	if err != nil {
 		return MaterialResult{}, classifyReadError(err)
 	}
-	return s.materialForCertificate(ctx, cert, issuer)
+	return s.materialForCertificate(ctx, cert, issuer, ApplicationActor{})
 }
 
 func (s *Service) MaterialForVersionID(ctx context.Context, actor Actor, certificateID, versionID string, _ AuditContext) (MaterialResult, error) {
@@ -589,7 +576,7 @@ func (s *Service) MaterialMetadataForID(ctx context.Context, actor Actor, certif
 	if err != nil {
 		return MaterialMetadataResult{}, err
 	}
-	return s.materialMetadataForCertificate(ctx, cert)
+	return s.materialMetadataForCertificate(ctx, cert, ApplicationActor{})
 }
 
 func (s *Service) MaterialMetadataForVersionID(ctx context.Context, actor Actor, certificateID, versionID string) (MaterialMetadataResult, error) {
@@ -612,7 +599,7 @@ func (s *Service) MaterialMetadataForVersionID(ctx context.Context, actor Actor,
 
 func (s *Service) StartLifecycle(ctx context.Context, actor Actor, certificateID string, reason IssuanceReason, auditCtx AuditContext) (CertificateVersion, error) {
 	var version CertificateVersion
-	err := s.withWriteTx(ctx, func(txsvc *Service) error {
+	err := s.withUserWriteTx(ctx, actor, func(txsvc *Service, actor Actor) error {
 		cert, err := txsvc.visibleCertificate(ctx, actor, certificateID, roleManager, false)
 		if err != nil {
 			return err
@@ -623,6 +610,12 @@ func (s *Service) StartLifecycle(ctx context.Context, actor Actor, certificateID
 		}
 		if systemManagedApplication(app) {
 			return ErrSystemManagedResource
+		}
+		// A disabled application cannot create certificates, so a user must not
+		// get new versions of the existing ones either. The automatic renewal
+		// goes on, because it would otherwise stop without notice.
+		if app.Status != appdomain.StatusActive {
+			return ErrApplicationDisabled
 		}
 		if cert.Status == StatusDeleted {
 			return ErrNotFound
@@ -741,7 +734,7 @@ func (s *Service) StartLifecycle(ctx context.Context, actor Actor, certificateID
 
 func (s *Service) RevokeCertificateVersion(ctx context.Context, actor Actor, certificateID, versionID string, reason RevocationReason, auditCtx AuditContext) (CertificateVersion, error) {
 	var version CertificateVersion
-	err := s.withWriteTx(ctx, func(txsvc *Service) error {
+	err := s.withUserWriteTx(ctx, actor, func(txsvc *Service, actor Actor) error {
 		current, err := txsvc.visibleCertificate(ctx, actor, certificateID, roleManager, false)
 		if err != nil {
 			return err
@@ -799,7 +792,7 @@ func (s *Service) RevokeCertificateVersion(ctx context.Context, actor Actor, cer
 }
 
 func (s *Service) DeleteCertificate(ctx context.Context, actor Actor, certificateID string, force bool, auditCtx *AuditContext) error {
-	return s.withWriteTx(ctx, func(txsvc *Service) error {
+	return s.withUserWriteTx(ctx, actor, func(txsvc *Service, actor Actor) error {
 		cert, err := txsvc.visibleCertificate(ctx, actor, certificateID, roleManager, false)
 		if err != nil {
 			return err
@@ -847,9 +840,22 @@ func (s *Service) DeleteCertificate(ctx context.Context, actor Actor, certificat
 	})
 }
 
-func (s *Service) ensure(ctx context.Context, applicationID string, criteria Criteria, identity auditIdentity) (EnsureResult, error) {
+// ensure creates or reuses a certificate. authorize runs first in the write
+// transaction, because the access of the caller can end after the request was
+// authenticated. It also locks the application.
+func (s *Service) ensure(ctx context.Context, applicationID string, criteria Criteria, identity auditIdentity, authorize func(*Service) error) (EnsureResult, error) {
+	// The ID of a token's identity is its application, so many tokens of one
+	// application do not get many turns.
+	leave, err := s.creations.enter(ctx, identity.ID)
+	if err != nil {
+		return EnsureResult{}, err
+	}
+	defer leave()
 	var result EnsureResult
-	err := s.withWriteTx(ctx, func(txsvc *Service) error {
+	err = s.withWriteTx(ctx, func(txsvc *Service) error {
+		if err := authorize(txsvc); err != nil {
+			return err
+		}
 		normalized, issuer, err := txsvc.normalizeCriteria(ctx, criteria)
 		if err != nil {
 			return err
@@ -858,6 +864,9 @@ func (s *Service) ensure(ctx context.Context, applicationID string, criteria Cri
 			return err
 		}
 		if err := txsvc.requireDomainCoverage(ctx, applicationID, normalized.Domains); err != nil {
+			return err
+		}
+		if err := txsvc.requireNewCertificateQuota(ctx, applicationID, issuer.ID, normalized); err != nil {
 			return err
 		}
 		certificateID, err := storage.NewUUID()
@@ -899,6 +908,28 @@ func (s *Service) ensure(ctx context.Context, applicationID string, criteria Cri
 		return nil
 	})
 	return result, err
+}
+
+// requireNewCertificateQuota refuses a new certificate when the application
+// created too many of them in the last 24 hours. All applications share the
+// limits of the CA account, so one application must not use them up.
+func (s *Service) requireNewCertificateQuota(ctx context.Context, applicationID, issuerID string, normalized certcriteria.Normalized) error {
+	if s.maxNewCertificatesPerDay <= 0 {
+		return nil
+	}
+	created, err := s.repo.CountNewCertificates(ctx, applicationID, s.maxNewCertificatesPerDay)
+	if err != nil {
+		return classifyReadError(err)
+	}
+	if created < s.maxNewCertificatesPerDay {
+		return nil
+	}
+	// The limit does not refuse a certificate that already exists.
+	_, err = s.findCertificate(ctx, applicationID, issuerID, normalized)
+	if errors.Is(err, ErrNotFound) {
+		return ErrTooManyNewCertificates
+	}
+	return err
 }
 
 // startInitialIssuance creates or reuses the initial issuing version and its
@@ -1051,8 +1082,15 @@ func (s *Service) requireOverlapCapacity(ctx context.Context, cert Certificate) 
 	return nil
 }
 
+func normalizeNames(in Criteria) (certcriteria.Normalized, error) {
+	if len(in.Domains) > certcriteria.MaxDomains {
+		return certcriteria.Normalized{}, ErrInvalidRequest
+	}
+	return certcriteria.Normalize(certcriteria.Criteria{Domains: in.Domains, KeyType: in.KeyType, Issuer: in.Issuer})
+}
+
 func (s *Service) normalizeCriteria(ctx context.Context, in Criteria) (certcriteria.Normalized, issuerdomain.Issuer, error) {
-	normalized, err := certcriteria.Normalize(certcriteria.Criteria{Domains: in.Domains, KeyType: in.KeyType, Issuer: in.Issuer})
+	normalized, err := normalizeNames(in)
 	if err != nil {
 		return certcriteria.Normalized{}, issuerdomain.Issuer{}, ErrInvalidRequest
 	}
@@ -1067,7 +1105,7 @@ func (s *Service) normalizeCriteria(ctx context.Context, in Criteria) (certcrite
 // normalizeCriteria, a named issuer may be disabled: disabling an issuer stops
 // new issuance, but existing valid material stays available until it expires.
 func (s *Service) normalizeLookupCriteria(ctx context.Context, in Criteria) (certcriteria.Normalized, issuerdomain.Issuer, error) {
-	normalized, err := certcriteria.Normalize(certcriteria.Criteria{Domains: in.Domains, KeyType: in.KeyType, Issuer: in.Issuer})
+	normalized, err := normalizeNames(in)
 	if err != nil {
 		return certcriteria.Normalized{}, issuerdomain.Issuer{}, ErrInvalidRequest
 	}
@@ -1109,8 +1147,11 @@ func (s *Service) selectIssuer(ctx context.Context, name string) (issuerdomain.I
 	return issuer, nil
 }
 
-func (s *Service) listParams(ctx context.Context, params ListParams) (ListCertificatesParams, error) {
-	out := ListCertificatesParams{
+// listParams resolves the names in params. visible is false when the actor can
+// see no application that matches; every other filter is still validated, so
+// the answer to an invalid request does not depend on hidden applications.
+func (s *Service) listParams(ctx context.Context, actor Actor, params ListParams) (out ListCertificatesParams, visible bool, err error) {
+	out = ListCertificatesParams{
 		ListOptions:    params.ListOptions,
 		Statuses:       params.Statuses,
 		Search:         params.Search,
@@ -1129,10 +1170,15 @@ func (s *Service) listParams(ctx context.Context, params ListParams) (ListCertif
 	if params.ApplicationID != nil {
 		out.ApplicationID = params.ApplicationID
 	}
-	if params.Application != "" && out.ApplicationID == nil {
+	visible = true
+	if !actor.admin() {
+		if visible, err = s.limitToVisibleApplications(ctx, actor, params.Application, &out); err != nil {
+			return ListCertificatesParams{}, false, err
+		}
+	} else if params.Application != "" && out.ApplicationID == nil {
 		app, err := s.applicationBySelector(ctx, params.Application)
 		if err != nil {
-			return ListCertificatesParams{}, err
+			return ListCertificatesParams{}, false, err
 		}
 		out.ApplicationID = &app.ID
 	}
@@ -1141,24 +1187,66 @@ func (s *Service) listParams(ctx context.Context, params ListParams) (ListCertif
 	}
 	if params.Issuer != "" && out.IssuerID == nil {
 		issuer, err := s.issuers.GetByName(ctx, params.Issuer)
+		if err != nil && !actor.admin() && errors.Is(err, storage.ErrNoRows) {
+			// Only admins can list issuers. An ID that no issuer has gives a
+			// user the same answer as an issuer without visible certificates.
+			issuer.ID, err = storage.NewUUID()
+		}
 		if err != nil {
-			return ListCertificatesParams{}, ErrInvalidRequest
+			return ListCertificatesParams{}, false, ErrInvalidRequest
 		}
 		out.IssuerID = &issuer.ID
 	}
 	if params.Domain != "" {
 		normalized, err := storage.NormalizeCertificateIdentifier(params.Domain)
 		if err != nil {
-			return ListCertificatesParams{}, ErrInvalidRequest
+			return ListCertificatesParams{}, false, ErrInvalidRequest
 		}
 		out.NormalizedSANs = []string{normalized}
 	}
 	// The repository validates again; this check maps every invalid filter
 	// to ErrInvalidRequest (400) before a query runs.
 	if err := validateList(&out); err != nil {
-		return ListCertificatesParams{}, ErrInvalidRequest
+		return ListCertificatesParams{}, false, ErrInvalidRequest
 	}
-	return out, nil
+	return out, visible, nil
+}
+
+// limitToVisibleApplications restricts the filter to the applications that the
+// user has a grant on. It returns false for an unknown application and for one
+// without a grant, so a user cannot find out which hidden applications exist.
+func (s *Service) limitToVisibleApplications(ctx context.Context, actor Actor, selector string, out *ListCertificatesParams) (bool, error) {
+	ids, err := s.apps.ListAccessibleApplicationIDs(ctx, actor.ID)
+	if err != nil {
+		return false, classifyReadError(err)
+	}
+	if out.ApplicationID == nil && selector == "" {
+		out.ApplicationIDs = ids
+		return len(ids) > 0, nil
+	}
+	if out.ApplicationID == nil && storage.ValidateUUID(selector, "application_id") == nil {
+		out.ApplicationID = &selector
+	}
+	if out.ApplicationID != nil {
+		return slices.Contains(ids, *out.ApplicationID), nil
+	}
+	if storage.ValidateMachineName(selector, "application_name") != nil {
+		return false, ErrInvalidRequest
+	}
+	apps, err := s.apps.ListVisible(ctx, actor.ID, appdomain.ListApplicationsParams{
+		ListOptions: storage.ListOptions{Limit: storage.MaxListLimit},
+		Search:      selector,
+	})
+	if err != nil {
+		return false, classifyReadError(err)
+	}
+	for _, app := range apps {
+		if app.Name == selector {
+			out.ApplicationID = &app.ID
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (s *Service) attachLatestVersions(ctx context.Context, certs []Certificate) error {
@@ -1208,13 +1296,12 @@ func (s *Service) findCertificate(ctx context.Context, applicationID, issuerID s
 	return certs[0], nil
 }
 
-func (s *Service) materialForCertificate(ctx context.Context, cert Certificate, issuer issuerdomain.Issuer) (MaterialResult, error) {
-	if cert.Status == StatusDeleted || cert.DeletedAt != nil {
-		return MaterialResult{}, ErrNotFound
-	}
-	version, err := s.repo.GetLatestValidMaterial(ctx, cert.ID)
+// materialForCertificate returns the newest valid material. token is the zero
+// value when a user reads the material.
+func (s *Service) materialForCertificate(ctx context.Context, cert Certificate, issuer issuerdomain.Issuer, token ApplicationActor) (MaterialResult, error) {
+	version, err := s.latestMaterialVersion(ctx, cert, token)
 	if err != nil {
-		return MaterialResult{}, s.materialStateError(ctx, cert)
+		return MaterialResult{}, err
 	}
 	privateKey, err := s.decryptPrivateKey(version)
 	if err != nil {
@@ -1227,18 +1314,39 @@ func (s *Service) materialForCertificate(ctx context.Context, cert Certificate, 
 	return MaterialResult{Certificate: cert, Version: version, Material: material}, nil
 }
 
-func (s *Service) materialMetadataForCertificate(ctx context.Context, cert Certificate) (MaterialMetadataResult, error) {
-	if cert.Status == StatusDeleted || cert.DeletedAt != nil {
-		return MaterialMetadataResult{}, ErrNotFound
-	}
-	version, err := s.repo.GetLatestValidMaterial(ctx, cert.ID)
+func (s *Service) materialMetadataForCertificate(ctx context.Context, cert Certificate, token ApplicationActor) (MaterialMetadataResult, error) {
+	version, err := s.latestMaterialVersion(ctx, cert, token)
 	if err != nil {
-		return MaterialMetadataResult{}, s.materialStateError(ctx, cert)
+		return MaterialMetadataResult{}, err
 	}
 	if version.MaterialETag == nil || *version.MaterialETag == "" {
 		return MaterialMetadataResult{}, s.materialStateError(ctx, cert)
 	}
 	return MaterialMetadataResult{Certificate: cert, Version: version, MaterialETag: *version.MaterialETag}, nil
+}
+
+// latestMaterialVersion returns the newest valid material. One statement reads
+// it and checks the application token, so a token that was revoked never reads a
+// key that was stored later.
+func (s *Service) latestMaterialVersion(ctx context.Context, cert Certificate, token ApplicationActor) (CertificateVersion, error) {
+	if cert.Status == StatusDeleted || cert.DeletedAt != nil {
+		return CertificateVersion{}, ErrNotFound
+	}
+	if token.TokenID == "" {
+		version, err := s.repo.GetLatestValidMaterial(ctx, cert.ID)
+		if err != nil {
+			return CertificateVersion{}, s.materialStateError(ctx, cert)
+		}
+		return version, nil
+	}
+	version, err := s.repo.GetLatestValidMaterialForToken(ctx, cert.ID, token)
+	if err != nil {
+		if err := s.requireActiveToken(ctx, token); err != nil {
+			return CertificateVersion{}, err
+		}
+		return CertificateVersion{}, s.materialStateError(ctx, cert)
+	}
+	return version, nil
 }
 
 func (s *Service) enqueueRenewalIfDue(ctx context.Context, cert Certificate, issuer issuerdomain.Issuer, version CertificateVersion) error {
@@ -1382,6 +1490,39 @@ func (s *Service) AuditPrivateKeyRead(ctx context.Context, identityType auditdom
 	return err
 }
 
+// reloadActor returns the actor with the current role of the user. Unit tests
+// with fakes have no transaction and keep the given role.
+func (s *Service) reloadActor(ctx context.Context, actor Actor) (Actor, error) {
+	if s.db == nil {
+		return actor, nil
+	}
+	role, err := userdomain.ReloadActor(ctx, s.db, actor.ID, actor.SessionID)
+	if errors.Is(err, userdomain.ErrActorRevoked) {
+		return Actor{}, ErrForbidden
+	}
+	if err != nil {
+		return Actor{}, err
+	}
+	actor.GlobalRole = role
+	return actor, nil
+}
+
+// requireActiveToken checks an application token again after the request was
+// authenticated.
+func (s *Service) requireActiveToken(ctx context.Context, actor ApplicationActor) error {
+	if actor.TokenID == "" {
+		return nil
+	}
+	active, err := s.repo.ApplicationTokenActive(ctx, actor)
+	if err != nil {
+		return classifyReadError(err)
+	}
+	if !active {
+		return ErrInvalidToken
+	}
+	return nil
+}
+
 func (s *Service) visibleCertificate(ctx context.Context, actor Actor, id string, required roleRequirement, includeDeleted bool) (Certificate, error) {
 	if err := s.ready(); err != nil {
 		return Certificate{}, err
@@ -1396,8 +1537,14 @@ func (s *Service) visibleCertificate(ctx context.Context, actor Actor, id string
 	if actor.admin() {
 		return cert, nil
 	}
-	grant, err := s.apps.GetGrant(ctx, cert.ApplicationID, actor.ID)
-	if err != nil {
+	var grant appdomain.UserGrant
+	if required == roleManager {
+		// Only writes need the manager role.
+		grant, err = s.grantForWrite(ctx, cert.ApplicationID, actor.ID)
+		if err != nil {
+			return Certificate{}, err
+		}
+	} else if grant, err = s.apps.GetGrant(ctx, cert.ApplicationID, actor.ID); err != nil {
 		return Certificate{}, ErrNotFound
 	}
 	if !grantAllows(grant.Role, required) {
@@ -1406,10 +1553,42 @@ func (s *Service) visibleCertificate(ctx context.Context, actor Actor, id string
 	return cert, nil
 }
 
+// grantForWrite returns the grant that allows a user to change something. Every
+// write that depends on a grant reads it here, inside the write transaction: the
+// grant stays locked, so a removal or demotion waits for the write, or the write
+// sees its result.
+func (s *Service) grantForWrite(ctx context.Context, applicationID, userID string) (appdomain.UserGrant, error) {
+	if err := storage.ValidateUUID(applicationID, "application_id"); err != nil {
+		return appdomain.UserGrant{}, ErrNotFound
+	}
+	getGrant := s.apps.GetGrant
+	if s.db != nil {
+		getGrant = appdomain.NewRepository(s.db).GetGrantForUpdate
+	}
+	grant, err := getGrant(ctx, applicationID, userID)
+	if errors.Is(err, storage.ErrNoRows) {
+		return appdomain.UserGrant{}, ErrNotFound
+	}
+	return grant, err
+}
+
+// requireApplicationRole checks a creation that a user starts and locks the
+// application for it. The grant comes first: a user who may not create must not
+// delay others with the lock, and a user without a grant must not learn from the
+// answer that the application exists.
 func (s *Service) requireApplicationRole(ctx context.Context, actor Actor, applicationID string, required appdomain.GrantRole, allowSystem bool) (appdomain.Application, error) {
-	app, err := s.apps.Get(ctx, applicationID)
+	if !actor.admin() {
+		grant, err := s.grantForWrite(ctx, applicationID, actor.ID)
+		if err != nil {
+			return appdomain.Application{}, err
+		}
+		if required == appdomain.GrantRoleManager && grant.Role != appdomain.GrantRoleManager {
+			return appdomain.Application{}, ErrForbidden
+		}
+	}
+	app, err := s.lockApplication(ctx, applicationID)
 	if err != nil {
-		return appdomain.Application{}, ErrNotFound
+		return appdomain.Application{}, err
 	}
 	if app.Status != appdomain.StatusActive {
 		return appdomain.Application{}, ErrNotFound
@@ -1417,15 +1596,22 @@ func (s *Service) requireApplicationRole(ctx context.Context, actor Actor, appli
 	if !allowSystem && systemManagedApplication(app) {
 		return appdomain.Application{}, ErrSystemManagedResource
 	}
-	if actor.admin() {
-		return app, nil
+	return app, nil
+}
+
+// lockApplication returns the application and holds its row until the
+// transaction ends, so that parallel creations of one application count its new
+// certificates one after the other.
+func (s *Service) lockApplication(ctx context.Context, applicationID string) (appdomain.Application, error) {
+	if err := storage.ValidateUUID(applicationID, "application_id"); err != nil {
+		return appdomain.Application{}, ErrNotFound
 	}
-	grant, err := s.apps.GetGrant(ctx, applicationID, actor.ID)
+	if err := s.repo.LockApplication(ctx, applicationID); err != nil {
+		return appdomain.Application{}, err
+	}
+	app, err := s.apps.Get(ctx, applicationID)
 	if err != nil {
-		return appdomain.Application{}, ErrForbidden
-	}
-	if required == appdomain.GrantRoleManager && grant.Role != appdomain.GrantRoleManager {
-		return appdomain.Application{}, ErrForbidden
+		return appdomain.Application{}, ErrNotFound
 	}
 	return app, nil
 }
@@ -1471,6 +1657,7 @@ func (s *Service) withWriteTx(ctx context.Context, fn func(*Service) error) erro
 	}
 	return storage.WithTx(ctx, s.tx, func(ctx context.Context, tx storage.Tx) error {
 		txsvc := *s
+		txsvc.db = tx
 		txsvc.repo = NewRepository(tx)
 		txsvc.apps = appdomain.NewRepository(tx)
 		txsvc.issuers = issuerdomain.NewRepository(tx)
@@ -1479,6 +1666,19 @@ func (s *Service) withWriteTx(ctx context.Context, fn func(*Service) error) erro
 		}
 		txsvc.tx = nil
 		return fn(&txsvc)
+	})
+}
+
+// withUserWriteTx runs a write that a user starts. fn gets the actor with the
+// role that the user has now, not the role that the request had when it was
+// authenticated.
+func (s *Service) withUserWriteTx(ctx context.Context, actor Actor, fn func(*Service, Actor) error) error {
+	return s.withWriteTx(ctx, func(txsvc *Service) error {
+		current, err := txsvc.reloadActor(ctx, actor)
+		if err != nil {
+			return err
+		}
+		return fn(txsvc, current)
 	})
 }
 

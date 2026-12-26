@@ -19,10 +19,19 @@ import (
 
 const MaxAllowedAttempts = 10
 
+// DefaultMaxRetryAfter is the longest Retry-After that a policy without
+// MaxRetryAfter waits for.
+const DefaultMaxRetryAfter = time.Minute
+
 type Policy struct {
 	MaxAttempts    int
 	InitialBackoff time.Duration
 	MaxBackoff     time.Duration
+	// MaxRetryAfter is the longest Retry-After of an upstream that the policy
+	// waits for. A longer one ends the retries, so an upstream cannot hold the
+	// caller. Zero means DefaultMaxRetryAfter. The limit is never below
+	// MaxBackoff.
+	MaxRetryAfter time.Duration
 }
 
 type Doer interface {
@@ -86,7 +95,18 @@ func (p Policy) Validate() error {
 	if p.MaxBackoff < p.InitialBackoff {
 		return errors.New("retry maximum backoff must be at least the initial backoff")
 	}
+	if p.MaxRetryAfter < 0 {
+		return errors.New("retry maximum Retry-After must not be negative")
+	}
 	return nil
+}
+
+func (p Policy) maxRetryAfter() time.Duration {
+	limit := p.MaxRetryAfter
+	if limit == 0 {
+		limit = DefaultMaxRetryAfter
+	}
+	return max(limit, p.MaxBackoff)
 }
 
 func (p Policy) normalized() Policy {
@@ -98,11 +118,14 @@ func (p Policy) normalized() Policy {
 	return p
 }
 
-// Backoff returns the jittered delay before retry number n, where n starts at 1.
-// A non-positive result means the retry budget has been exhausted.
+// Backoff returns the delay before retry number n, where n starts at 1: the
+// Retry-After of the upstream, or else a jittered backoff. A non-positive
+// result means no more retries: the budget has been exhausted, or the upstream
+// asks for a longer delay than the policy allows. The caller then gets the last
+// response or error at once and can try again later, on its own schedule.
 func Backoff(policy Policy, n int, retryAfter time.Duration) time.Duration {
 	policy = policy.normalized()
-	if n < 1 || n >= policy.MaxAttempts {
+	if n < 1 || n >= policy.MaxAttempts || retryAfter > policy.maxRetryAfter() {
 		return -1
 	}
 	if retryAfter > 0 {

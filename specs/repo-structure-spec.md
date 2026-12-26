@@ -214,6 +214,9 @@ Rules:
 - Dockerfiles must build from repository source and must not contain environment-specific secrets.
 - `deploy/docker/cli.Dockerfile` builds the CLI image used for one-shot sync or built-in scheduler mode in Docker Compose and other container runtimes.
 - Helm charts must support installing server and operator independently.
+- Helm charts must leave `image.tag` empty in `values.yaml` and use the chart `appVersion`, so that a released chart deploys the image of its own release.
+- The server config in the server Helm chart must keep `http.require_https=true` and `auth.password.2fa_required=true`. The Compose example accepts plain HTTP for a trial on one host, so its default must publish the server port on `127.0.0.1` only.
+- Deployment instructions must create files with secrets, for example environment files and database dumps, with access for the owner only.
 - systemd units are examples for host-based server and long-running CLI sync deployments.
 - Server deployment manifests should mount or generate the YAML server config file and provide its path through `certhub-server run --config <path>` or `CERTHUB_SERVER_CONFIG`. Manifests that should apply migrations during startup must pass `--migrate` explicitly.
 - Deployment manifests should reference configuration through files, Kubernetes Secrets, Helm values, or component-specific environment variables where still allowed, not hard-coded credentials.
@@ -247,6 +250,7 @@ Required repository-level checks:
 - Container/image or package scans, when release artifacts are produced.
 - Container/image checks verify build secrets, package-manager credentials, shell history, and layer caches are absent from final images.
 - Deployment artifact checks verify Dockerfiles, Helm charts, and systemd examples contain no hard-coded credentials and grant only documented server, CLI, and operator filesystem and Kubernetes access.
+- Deployment artifact checks verify that a packaged Helm chart deploys the image of its `appVersion`, and that the server accepts the server configs of the Helm chart and the Compose example.
 - Markdown/spec lint where practical.
 
 ## Migration Plan

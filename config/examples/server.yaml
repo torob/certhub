@@ -11,6 +11,11 @@ http:
   trusted_proxy_cidrs: []
 self_certificate:
   sync_enabled: false
+workers:
+  concurrency: 4
+  # Number of Certificates that one Application may create in 24 hours. Certhub
+  # answers 409 conflict above it. 0 means no limit.
+  max_new_certificates_per_application_per_day: 1000
 outbound_http:
   retry:
     max_attempts: 5

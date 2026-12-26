@@ -107,9 +107,9 @@ Rules:
 - Configured certificate entries do not have names in v1. `certhub-cli run` syncs every configured certificate entry during each sync cycle.
 - `key_type` and `issuer` are optional per certificate entry.
 - Top-level `sync` contains default sync behavior for every configured certificate.
-- `sync.per_certificate_timeout` defaults to `5m` and bounds each configured certificate entry's full sync workflow within a cycle.
+- `sync.per_certificate_timeout` defaults to `5m` and bounds each configured certificate entry's full sync workflow within a cycle, including request retries, the waits between them, and the wait for the `out_dir` lock. One entry must not stop the entries after it.
 - `sync.request_timeout` defaults to `30s` and bounds each individual backend HTTP request attempt, including connection setup and response header wait.
-- `sync.retry_max_attempts`, `sync.retry_initial_backoff`, and `sync.retry_max_backoff` default to `5`, `1s`, and `8s`. Retries use jittered exponential backoff and honor `Retry-After`; `retry_max_attempts: 1` disables per-request retries.
+- `sync.retry_max_attempts`, `sync.retry_initial_backoff`, and `sync.retry_max_backoff` default to `5`, `1s`, and `8s`. Retries use jittered exponential backoff and honor a `Retry-After` of at most 60 seconds (or of at most `sync.retry_max_backoff` when that is longer); a longer one ends the retries at once; `retry_max_attempts: 1` disables per-request retries.
 - Top-level `scheduler` contains scheduler behavior for `certhub-cli run` when `--once` is not set.
 - `scheduler.interval` is required for scheduler mode and must be positive. One-shot mode does not require a `scheduler` block.
 - `scheduler.jitter` is optional, defaults to `0`, and adds a random delay up to the configured duration before each scheduled cycle to avoid synchronized fleet traffic.
@@ -172,8 +172,9 @@ Rules:
 - `certhub-cli run --once` runs one complete sync cycle for every configured certificate entry and exits.
 - `certhub-cli run` without `--once` runs scheduler mode and repeats the same full configured sync plan.
 - Each plan item uses the same backend flow independently.
+- For each plan item, the CLI checks an existing `out_dir` before it reads local metadata and before it sends a request. An unsafe `out_dir` fails that item with code `9`.
 - For each plan item, the first request is always `POST /v1/sync/certificates/tls-material`.
-- If that item's local metadata contains `material_etag`, the CLI sends `If-None-Match`.
+- If that item's local metadata contains `material_etag`, the CLI sends `If-None-Match`. Metadata that is damaged, larger than 1 MiB, or not a regular file counts as missing.
 - If the backend returns `200 OK`, the CLI writes the returned material to that item's output directory and updates metadata.
 - If the backend returns `204 No Content`, the CLI leaves that item's existing files unchanged and marks the item successful.
 - If the backend returns `404 certificate_not_found`, the CLI calls `POST /v1/sync/certificates` once with the same criteria, then retries `POST /v1/sync/certificates/tls-material`.
@@ -238,6 +239,9 @@ Write rules:
 
 - The CLI must create each configured certificate's `out_dir`, `releases`, and `.certhub-staging` directories if they do not exist.
 - Directories created by the CLI should use mode `0750`.
+- `out_dir` must be a directory, not a symlink. Only with a slash at its end, a symlink stands for the directory that it points to. The directory must be owned by root or by the user that runs the CLI, and must not be writable by group or others.
+- Directories above `out_dir` may belong to another user or be writable by group or others, for example when the service that uses the certificate owns them. In such a directory and below it, the CLI must refuse a symlink in the path of `out_dir`, and it needs read permission on the directories between it and `out_dir`. Symlinks that only root or the CLI user can replace, such as `/var/run`, are followed.
+- The CLI must open `out_dir` once per update and do all work below it relative to that open directory, so that a replaced directory or symlink in the path cannot redirect a write, rename, mode change, or removal. File modes must be set on the open file, not by path.
 - `privkey.pem` must be written with mode `0600`.
 - Certificate and chain files should be written with mode `0644`.
 - `.certhub-material.json` should be written with mode `0644` and must not contain private key material or tokens.
@@ -246,7 +250,7 @@ Write rules:
 - The CLI must never modify files inside an existing release directory.
 - If any step fails before the `current` symlink switch, the previous `current` target must remain unchanged.
 - If the symlink switch succeeds but later cleanup fails, the sync is still successful and cleanup can be retried later.
-- The CLI should hold an exclusive lock per `out_dir` while updating that directory to avoid concurrent writers racing on `current`.
+- The CLI should hold an exclusive lock per `out_dir` while updating that directory to avoid concurrent writers racing on `current`. It waits for the lock only until `per_certificate_timeout` ends; then that item fails with code `9`.
 - Old release directories may be garbage-collected only after a successful switch, and the CLI should keep at least the previous release by default.
 - PEM material must not be printed to stdout/stderr or logs.
 - Existing releases are not modified. Updating local material means publishing a new release and switching `current`.
@@ -319,7 +323,7 @@ Mapping:
 - `certificate_issuance_failed` and `certificate_no_active_version`: `7`. If present, include nested `failure_code` or no-active-version metadata in error output.
 - `issuer_not_configured`: `1`.
 - `service_unavailable`, `issuer_unavailable`, `dns_provider_unavailable`, `dns_zone_discovery_failed`, `rate_limited`, polling timeout, backend HTTP request timeout, and HTTP transport failures: `8`.
-- Local file write, permission, atomic rename, or metadata write failure: `9`.
+- Unsafe `out_dir`, or local file write, permission, lock, atomic rename, or metadata write failure: `9`.
 
 ## Polling Behavior
 
@@ -328,7 +332,7 @@ Polling is used only for configured certificate entries whose config has `wait=t
 Default:
 
 - Poll interval: backend `Retry-After` or `retry_after_seconds`, otherwise configured `poll_interval`.
-- Per-certificate timeout: configured `per_certificate_timeout`, applied independently to each configured certificate entry.
+- Per-certificate timeout: configured `per_certificate_timeout`, applied independently to each configured certificate entry. The last poll starts at the latest when one tenth of it is left, so that its request has time to finish.
 - Request timeout: configured `sync.request_timeout`, applied independently to each backend HTTP request attempt.
 
 Per-certificate flow:
@@ -422,6 +426,10 @@ Required CLI scenarios:
 - Atomic update tests include symlink race attempts for final material filenames and `current`; the CLI must fail without following the attacker-controlled path.
 - CLI refuses to write when `out_dir`, `releases`, `.certhub-staging`, or `current` is an unsafe symlink, non-directory, or path escaping the configured output directory.
 - CLI refuses to use existing `out_dir`, `releases`, or `.certhub-staging` directories that are owned by another user or are group/world-writable.
+- CLI refuses an unsafe `out_dir` before it sends a request.
+- CLI accepts an `out_dir` below a directory that another user can change, and refuses a symlink in or below that directory.
+- A directory that replaces `out_dir` during an update gets no new file, and no file that a symlink in it points to changes its mode.
+- A named pipe instead of `.certhub-material.json`, a lock that is held, a long `Retry-After`, or a request without an answer does not prevent later items from syncing.
 - Existing release directories are immutable: a sync never modifies files inside a previous release, even when cleanup fails.
 - Failed writes, failed fsyncs, and failed renames leave no partial private key or backend material JSON in the active `current` release.
 - `404 certificate_not_found` calls `POST /v1/sync/certificates` once, then resumes material polling.

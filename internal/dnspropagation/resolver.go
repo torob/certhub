@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/torob/certhub/internal/config"
 	"github.com/torob/certhub/pkg/netretry"
 	"golang.org/x/net/dns/dnsmessage"
 )
@@ -29,6 +30,10 @@ const (
 
 	maxCNAMEHops  = 8
 	lookupTimeout = 5 * time.Second
+
+	// maxProxyConnectResponseBytes limits what a proxy can send before the
+	// tunnel is open. http.ReadResponse has no limit of its own.
+	maxProxyConnectResponseBytes = 64 << 10
 )
 
 type Config struct {
@@ -84,8 +89,15 @@ func NewChecker(cfg Config) (*Checker, error) {
 		}
 		client := cfg.HTTPClient
 		if client == nil {
-			client = directHTTPClient()
+			var err error
+			client, err = config.NewOutboundHTTPClient(config.OutboundHTTPConfig{}, "", nil)
+			if err != nil {
+				return nil, err
+			}
 		}
+		// The operator configures one endpoint. A redirect would let its server
+		// choose another target, so it is an error like every non-2xx status.
+		client = config.RefuseRedirects(client)
 		r = dohResolver{endpoint: cfg.Endpoint, client: netretry.NewClient(client, policy, netretry.WithRetryableMethods(http.MethodPost))}
 		metadata["dns_propagation_resolver_endpoint"] = cfg.Endpoint
 		if cfg.ProxyName != "" {
@@ -515,9 +527,15 @@ func proxyConnectExchange(conn net.Conn, req *http.Request) (*bufio.Reader, erro
 	if err := req.Write(conn); err != nil {
 		return nil, fmt.Errorf("proxy CONNECT: %w", err)
 	}
-	reader := bufio.NewReader(conn)
+	// Only the CONNECT response is limited: bufferedConn takes the bytes that
+	// reader already holds and then reads the tunnel from conn.
+	limited := &io.LimitedReader{R: conn, N: maxProxyConnectResponseBytes}
+	reader := bufio.NewReader(limited)
 	resp, err := http.ReadResponse(reader, req)
 	if err != nil {
+		if limited.N <= 0 {
+			return nil, errors.New("proxy CONNECT: response is too large")
+		}
 		return nil, fmt.Errorf("proxy CONNECT: %w", err)
 	}
 	// Close the response body here, while the handshake deadline applies.
@@ -542,12 +560,6 @@ func (c *bufferedConn) Read(p []byte) (int, error) {
 		return c.reader.Read(p)
 	}
 	return c.Conn.Read(p)
-}
-
-func directHTTPClient() *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	return &http.Client{Transport: transport, Timeout: 30 * time.Second}
 }
 
 func absoluteDNSName(value string) string {

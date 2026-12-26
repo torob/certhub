@@ -781,7 +781,7 @@ func applicationPathParts(p string) ([]string, bool) {
 }
 
 func applicationActor(current auth.AuthenticatedUser) appdomain.Actor {
-	return appdomain.Actor{ID: current.User.ID, GlobalRole: current.User.GlobalRole}
+	return appdomain.Actor{ID: current.User.ID, GlobalRole: current.User.GlobalRole, SessionID: current.Session.ID}
 }
 
 func applicationAuditContext(reqctx RequestContext) appdomain.AuditContext {

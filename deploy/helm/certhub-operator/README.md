@@ -193,6 +193,27 @@ Set `rbac.create=false` to supply all RBAC resources outside the chart. Set
 `serviceAccount.create=false` and `serviceAccount.name` to use an existing
 ServiceAccount.
 
+## Limits
+
+- A certificate has at most 100 names. The operator reports a longer
+  `spec.domains` as an invalid spec.
+- Each namespace can create 500 new certificates in Certhub in 24 hours: 250 at
+  once, and the others in equal steps over the day. The next ones stay `Pending`
+  with the reason `CreationRateLimited` until their turn comes. Certificates
+  that Certhub already has do not count. This limit protects the namespaces from
+  each other, so it is off when the operator watches only one. Set
+  `certhub.maxNewCertificatesPerNamespacePerDay` to change it, or to `0` to turn
+  it off.
+- All namespaces of an operator share its Certhub Application, with one queue for
+  new certificates and one limit: 1000 new certificates in 24 hours by default
+  (`workers.max_new_certificates_per_application_per_day` in the server config).
+  When the namespaces do not trust each other, set a limit so that all namespaces
+  of one tenant together stay well below that number. A lower limit also keeps
+  the queue short for the others. Give each operator its own Application: an
+  operator that watches only one namespace has no limit by default.
+- The operator reconciles at most five Certificates at the same time, and at
+  most two of one namespace.
+
 ## Breaking value changes
 
 The singular `watchNamespace` value has been replaced by `watchNamespaces`,
@@ -210,11 +231,26 @@ the Application token directly from `CERTHUB_TOKEN`. `WATCH_NAMESPACE`,
 `CERTHUB_ALLOWED_SECRET_NAMES`, and the three `CERTHUB_TOKEN_SECRET_*`
 variables are rejected.
 
+The metric `certhub_operator_condition` with the labels `namespace` and `name`
+is no longer exported by default. For dashboards and alerts that use it, set
+`metrics.perCertificate=true` or change to `certhub_operator_certificates` (see
+[Metrics](#metrics)).
+
 ## Metrics
 
 The operator exposes `/metrics`, `/healthz`, and `/readyz` on the configured
 metrics port. A ClusterIP Service is enabled by default. Service annotations and
 labels can be set under `metrics.service`.
+
+The metrics port has no authentication. The default metrics therefore contain
+no namespace and no Certificate name: `certhub_operator_certificates` counts the
+Certificates for each `condition` and `status`, for example
+`certhub_operator_certificates{condition="Ready",status="False"} 2`. To see the
+state of each Certificate, set `metrics.perCertificate=true`. This adds
+`certhub_operator_condition` with the labels `namespace`, `name`, and
+`condition` and the value `1` or `0`. Every client that can reach the port can
+then read these names, so limit the access with a [network
+policy](#network-policy).
 
 An optional Prometheus Operator `ServiceMonitor` is available:
 
@@ -355,11 +391,13 @@ namespaceResourceWhitelist:
 | `certhub.url` | `""` | Required absolute HTTPS Certhub URL |
 | `certhub.tokenSecretName` | `certhub-token` | Token Secret in the Helm release namespace |
 | `certhub.tokenSecretKey` | `token` | Application-token key in the token Secret |
+| `certhub.maxNewCertificatesPerNamespacePerDay` | `null` | New certificates that one namespace can create in Certhub in 24 hours; `0` means no limit, `null` means `500`, or no limit with only one watched namespace |
 | `certhub.resyncInterval` | `6h` | Requeue interval of a ready Certificate and period of the safety-net namespace list; minimum `30s` |
-| `certhub.reconcileBackoff` | `1m` | Base of the per-Certificate exponential failure backoff (capped at 32x and at `resyncInterval`) and poll interval while issuance is pending without `Retry-After` |
+| `certhub.reconcileBackoff` | `1m` | Base of the per-Certificate exponential failure backoff (capped at 32x and at `resyncInterval`) and first poll delay while issuance is pending without `Retry-After` |
 | `certhub.caBundle.configMapName` | `""` | ConfigMap in the release namespace with additional PEM CA certificates to trust |
 | `certhub.caBundle.secretName` | `""` | Secret in the release namespace with additional PEM CA certificates; exclusive with `configMapName` |
 | `certhub.caBundle.key` | `ca.crt` | Key in the CA ConfigMap or Secret |
+| `metrics.perCertificate` | `false` | Add condition metrics with the namespace and name of each Certificate |
 | `metrics.service.enabled` | `true` | Create the metrics Service |
 | `metrics.serviceMonitor.enabled` | `false` | Create a ServiceMonitor |
 | `networkPolicy.enabled` | `false` | Create a policy selecting the operator pod |

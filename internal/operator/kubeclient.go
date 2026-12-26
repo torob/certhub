@@ -37,7 +37,10 @@ const (
 )
 
 type CertificateLister interface {
-	ListCertificates(ctx context.Context, namespace string) ([]*CerthubCertificate, error)
+	// ListCertificates calls handle for each Certificate of the namespace,
+	// or of all namespaces when it is empty. An error can come after some
+	// calls, so the caller must not take the list as complete then.
+	ListCertificates(ctx context.Context, namespace string, handle func(*CerthubCertificate)) error
 }
 
 type CertificateGetter interface {
@@ -73,7 +76,26 @@ const (
 	// A stream that ends cleanly after at least watchMinHealthyDuration is
 	// resumed at once; a shorter one waits for the watch retry delay.
 	watchMinHealthyDuration = time.Second
+	// listPageSize is the number of Certificates in one list response. A page
+	// of the largest objects must arrive within kubeRequestTimeout.
+	listPageSize = 50
+	// listPageMaxBytes is the size of a page of the largest objects that the
+	// API server accepts (3 MiB each).
+	listPageMaxBytes = listPageSize * 3 << 20
 )
+
+// transientReadError marks a read that failed for a moment, such as a
+// connection error or a 503. The read is not repeated in place, because a
+// sleeping worker would hold up other Certificates: the scheduler repeats the
+// reconcile after the request retry delay.
+type transientReadError struct {
+	err        error
+	retryAfter time.Duration
+}
+
+func (e *transientReadError) Error() string { return e.err.Error() }
+
+func (e *transientReadError) Unwrap() error { return e.err }
 
 type RESTKubeClient struct {
 	baseURL string
@@ -128,6 +150,7 @@ func newInClusterRESTKubeClient(dir string) (*RESTKubeClient, error) {
 			TLSHandshakeTimeout:   10 * time.Second,
 			ResponseHeaderTimeout: kubeRequestTimeout,
 			IdleConnTimeout:       90 * time.Second,
+			MaxIdleConnsPerHost:   maxReconciles,
 		}, Timeout: kubeRequestTimeout},
 		retry: netretry.DefaultPolicy(),
 	}, nil
@@ -505,23 +528,120 @@ func (c *RESTKubeClient) EmitEvent(ctx context.Context, event Event) error {
 	return c.do(ctx, http.MethodPost, coreNamespacedPath(event.Namespace, "events", ""), body, nil, http.StatusCreated, http.StatusOK)
 }
 
-func (c *RESTKubeClient) ListCertificates(ctx context.Context, namespace string) ([]*CerthubCertificate, error) {
-	var list struct {
-		Items []CerthubCertificate `json:"items"`
+// ListCertificates reads the list in pages and decodes one Certificate at a
+// time, so a namespace with many large objects cannot exhaust the memory. A
+// list runs outside the workers, so it can repeat a failed request in place.
+func (c *RESTKubeClient) ListCertificates(ctx context.Context, namespace string, handle func(*CerthubCertificate)) error {
+	if c == nil || c.httpClient == nil {
+		return errors.New("Kubernetes REST client is not configured")
 	}
 	listPath := "/apis/" + APIGroup + "/v1alpha1/certhubcertificates"
 	if namespace != "" {
 		listPath = "/apis/" + APIGroup + "/v1alpha1/namespaces/" + url.PathEscape(namespace) + "/certhubcertificates"
 	}
-	if err := c.do(ctx, http.MethodGet, listPath, nil, &list, http.StatusOK); err != nil {
-		return nil, err
+	query := url.Values{"limit": {strconv.Itoa(listPageSize)}}
+	for {
+		next, err := c.listCertificatePage(ctx, listPath, query, handle)
+		if err != nil {
+			return err
+		}
+		if next == "" {
+			return nil
+		}
+		query.Set("continue", next)
 	}
-	out := make([]*CerthubCertificate, 0, len(list.Items))
-	for i := range list.Items {
-		item := list.Items[i]
-		out = append(out, &item)
+}
+
+func (c *RESTKubeClient) listCertificatePage(ctx context.Context, listPath string, query url.Values, handle func(*CerthubCertificate)) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+listPath+"?"+query.Encode(), nil)
+	if err != nil {
+		return "", fmt.Errorf("build Kubernetes request: %w", err)
 	}
-	return out, nil
+	req.Header.Set("Accept", "application/json")
+	resp, err := c.send(c.retryClient(), req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", responseError(http.MethodGet, listPath, resp)
+	}
+	next, err := decodeCertificatePage(resp.Body, listPageMaxBytes, handle)
+	if err != nil {
+		return "", fmt.Errorf("decode Kubernetes list: %w", err)
+	}
+	return next, nil
+}
+
+// listedCertificate leaves out the status. The scheduler does not need it, and
+// a user who can write the status of one Certificate must not be able to make
+// the whole list unreadable.
+type listedCertificate struct {
+	Metadata Metadata               `json:"metadata"`
+	Spec     CerthubCertificateSpec `json:"spec"`
+}
+
+// decodeCertificatePage calls handle for each item of a list response and
+// returns the token of the next page.
+func decodeCertificatePage(body io.ReadCloser, maxBytes int64, handle func(*CerthubCertificate)) (string, error) {
+	dec := json.NewDecoder(http.MaxBytesReader(nil, body, maxBytes))
+	if _, err := expectDelim(dec, '{'); err != nil {
+		return "", err
+	}
+	var next string
+	for dec.More() {
+		field, err := dec.Token()
+		if err != nil {
+			return "", err
+		}
+		switch field {
+		case "items":
+			// null is an empty list.
+			if isList, err := expectDelim(dec, '['); err != nil {
+				return "", err
+			} else if !isList {
+				continue
+			}
+			for dec.More() {
+				var item listedCertificate
+				if err := dec.Decode(&item); err != nil {
+					return "", err
+				}
+				handle(&CerthubCertificate{Metadata: item.Metadata, Spec: item.Spec})
+			}
+			if _, err := dec.Token(); err != nil {
+				return "", err
+			}
+		case "metadata":
+			var metadata struct {
+				Continue string `json:"continue"`
+			}
+			if err := dec.Decode(&metadata); err != nil {
+				return "", err
+			}
+			next = metadata.Continue
+		default:
+			var ignored json.RawMessage
+			if err := dec.Decode(&ignored); err != nil {
+				return "", err
+			}
+		}
+	}
+	_, err := dec.Token()
+	return next, err
+}
+
+// expectDelim reads the start of an object or a list. It returns false for a
+// null value.
+func expectDelim(dec *json.Decoder, want json.Delim) (bool, error) {
+	token, err := dec.Token()
+	if err != nil || token == nil {
+		return false, err
+	}
+	if token != want {
+		return false, fmt.Errorf("unexpected %v; want %v", token, want)
+	}
+	return true, nil
 }
 
 func (c *RESTKubeClient) GetCertificate(ctx context.Context, namespace, name string) (*CerthubCertificate, error) {
@@ -537,7 +657,7 @@ func (c *RESTKubeClient) GetCertificate(ctx context.Context, namespace, name str
 // the next stream resumes from the last seen resourceVersion. After 410 Gone
 // it restarts without a resourceVersion and sends WatchEventRelist.
 func (c *RESTKubeClient) WatchCertificateChanges(ctx context.Context, namespace string) (<-chan CertificateWatchEvent, error) {
-	ch := make(chan CertificateWatchEvent, 16)
+	ch := make(chan CertificateWatchEvent)
 	go func() {
 		defer close(ch)
 		resourceVersion := ""
@@ -701,15 +821,14 @@ func (c *RESTKubeClient) doWithContentType(ctx context.Context, method, requestP
 	if body != nil {
 		req.Header.Set("Content-Type", contentType)
 	}
-	resp, err := c.send(c.retryClient(), req)
+	resp, err := c.send(c.httpClient, req)
 	if err != nil {
+		if method == http.MethodGet && netretry.IsTransientForContext(ctx, err) {
+			return &transientReadError{err: err}
+		}
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		return ErrNotFound
-	}
 	for _, ok := range okStatuses {
 		if resp.StatusCode == ok {
 			if out != nil {
@@ -719,10 +838,24 @@ func (c *RESTKubeClient) doWithContentType(ctx context.Context, method, requestP
 			return nil
 		}
 	}
+	err = responseError(method, requestPath, resp)
+	if method == http.MethodGet && netretry.RetryableStatus(resp.StatusCode) {
+		return &transientReadError{err: err, retryAfter: netretry.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now().UTC())}
+	}
+	return err
+}
+
+func responseError(method, requestPath string, resp *http.Response) error {
+	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return ErrNotFound
+	}
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	return fmt.Errorf("Kubernetes API %s %s failed: status=%d body=%s", method, requestPath, resp.StatusCode, Sanitize(string(data)))
 }
 
+// retryClient repeats a failed read in place. Only a list uses it: the
+// requests of a reconcile must not sleep.
 func (c *RESTKubeClient) retryClient() netretry.Doer {
 	if c.client != nil {
 		return c.client

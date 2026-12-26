@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -17,29 +18,63 @@ import (
 	"github.com/torob/certhub/pkg/netretry"
 )
 
-func TestRESTKubeClientRetriesReadsButNotMutations(t *testing.T) {
-	t.Run("GET eventually succeeds", func(t *testing.T) {
+func TestRESTKubeClientRetriesListsInPlaceOnly(t *testing.T) {
+	unavailableUntil := func(t *testing.T, call int, value any) (*RESTKubeClient, *int) {
+		t.Helper()
 		calls := 0
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			calls++
 			requireKubeAuth(t, r)
 			if r.Method != http.MethodGet {
-				t.Fatalf("method = %s; want GET", r.Method)
+				t.Errorf("method = %s; want GET", r.Method)
 			}
-			if calls < 3 {
+			if calls < call {
+				w.Header().Set("Retry-After", "1")
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
-			writeKubeJSON(t, w, &Secret{Metadata: Metadata{Name: "token", Namespace: "ns"}, Data: map[string][]byte{"token": []byte("value")}})
+			writeKubeJSON(t, w, value)
 		}))
-		defer server.Close()
+		t.Cleanup(server.Close)
 		client := testRESTKubeClient(server.URL)
 		client.retry = netretry.Policy{MaxAttempts: 3, InitialBackoff: time.Nanosecond, MaxBackoff: time.Nanosecond}
-		if _, err := client.GetSecret(context.Background(), "ns", "token"); err != nil {
-			t.Fatal(err)
+		return client, &calls
+	}
+
+	t.Run("list eventually succeeds", func(t *testing.T) {
+		client, calls := unavailableUntil(t, 2, map[string]any{"items": []CerthubCertificate{*testCertificate()}})
+		items, err := listAllCertificates(context.Background(), client, "ns")
+		if err != nil || len(items) != 1 {
+			t.Fatalf("list = %d items, %v", len(items), err)
 		}
-		if calls != 3 {
-			t.Fatalf("GET calls = %d; want 3", calls)
+		if *calls != 2 {
+			t.Fatalf("list calls = %d; want 2", *calls)
+		}
+	})
+
+	// A reconcile must not sleep between two tries, so the scheduler repeats it.
+	t.Run("read of a reconcile is sent once", func(t *testing.T) {
+		client, calls := unavailableUntil(t, 100, nil)
+		_, secretErr := client.GetSecret(context.Background(), "ns", "token")
+		_, certificateErr := client.GetCertificate(context.Background(), "ns", "gateway")
+		for _, err := range []error{secretErr, certificateErr} {
+			var transient *transientReadError
+			if !errors.As(err, &transient) || transient.retryAfter != time.Second {
+				t.Fatalf("503 read error = %#v; want a transient error with Retry-After", err)
+			}
+		}
+		if *calls != 2 {
+			t.Fatalf("GET calls = %d; want one for each read", *calls)
+		}
+	})
+
+	t.Run("refused read is not transient", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) }))
+		defer server.Close()
+		_, err := testRESTKubeClient(server.URL).GetSecret(context.Background(), "ns", "token")
+		var transient *transientReadError
+		if err == nil || errors.As(err, &transient) {
+			t.Fatalf("403 read error = %#v; want a permanent error", err)
 		}
 	})
 
@@ -411,7 +446,7 @@ func TestRESTKubeClientStatusFinalizersListAndWatch(t *testing.T) {
 				ResourceVersion: "rv-finalizer",
 				Finalizers:      []string{Finalizer},
 			}})
-		case r.Method == http.MethodGet && r.URL.Path == "/apis/certs.torob.dev/v1alpha1/namespaces/ns/certhubcertificates" && r.URL.RawQuery == "":
+		case r.Method == http.MethodGet && r.URL.Path == "/apis/certs.torob.dev/v1alpha1/namespaces/ns/certhubcertificates" && r.URL.RawQuery == "limit=50":
 			writeKubeJSON(t, w, map[string]any{"items": []CerthubCertificate{*testCertificate()}})
 		case r.Method == http.MethodGet && r.URL.Path == "/apis/certs.torob.dev/v1alpha1/namespaces/ns/certhubcertificates" && r.URL.Query().Get("watch") == "true":
 			w.Header().Set("Content-Type", "application/json")
@@ -440,7 +475,7 @@ func TestRESTKubeClientStatusFinalizersListAndWatch(t *testing.T) {
 	if cert.Metadata.ResourceVersion != "rv-finalizer" || !slices.Contains(cert.Metadata.Finalizers, Finalizer) {
 		t.Fatalf("finalizer response metadata not adopted: %#v", cert.Metadata)
 	}
-	items, err := client.ListCertificates(ctx, "ns")
+	items, err := listAllCertificates(ctx, client, "ns")
 	if err != nil {
 		t.Fatalf("list failed: %v", err)
 	}
@@ -611,6 +646,97 @@ func TestRESTKubeClientWatchResumesAndRelistsAfterGone(t *testing.T) {
 	}
 }
 
+// The list arrives in pages, and the caller gets the Certificates of a page
+// before the client asks for the next one.
+func TestRESTKubeClientListsInPages(t *testing.T) {
+	var handled []string
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requireKubeAuth(t, r)
+		query := r.URL.Query()
+		requests = append(requests, query.Get("limit")+"/"+query.Get("continue"))
+		page := func(token string, names ...string) {
+			items := make([]CerthubCertificate, 0, len(names))
+			for _, name := range names {
+				item := *testCertificate()
+				item.Metadata.Name = name
+				items = append(items, item)
+			}
+			writeKubeJSON(t, w, map[string]any{"apiVersion": APIVersion, "items": items, "kind": Kind + "List", "metadata": map[string]any{"continue": token, "resourceVersion": "7"}})
+		}
+		switch query.Get("continue") {
+		case "":
+			page("page/2", "a", "b")
+		case "page/2":
+			if !slices.Equal(handled, []string{"a", "b"}) {
+				t.Errorf("handled before the second page = %v; want the first page", handled)
+			}
+			page("page/3", "c")
+		case "page/3":
+			page("", "d")
+		default:
+			t.Errorf("unexpected continue token %q", query.Get("continue"))
+		}
+	}))
+	defer server.Close()
+
+	err := testRESTKubeClient(server.URL).ListCertificates(context.Background(), "ns", func(cert *CerthubCertificate) {
+		if cert.Metadata.UID != "uid-1" || !slices.Equal(cert.Spec.Domains, []string{"gateway.example.com"}) {
+			t.Errorf("listed Certificate = %#v", cert)
+		}
+		handled = append(handled, cert.Metadata.Name)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(handled, []string{"a", "b", "c", "d"}) {
+		t.Fatalf("handled = %v", handled)
+	}
+	if want := []string{"50/", "50/page/2", "50/page/3"}; !slices.Equal(requests, want) {
+		t.Fatalf("list requests = %v; want %v", requests, want)
+	}
+}
+
+func TestDecodeCertificatePage(t *testing.T) {
+	tests := []struct {
+		name     string
+		body     string
+		maxBytes int64
+		want     []string
+		next     string
+		wantErr  bool
+	}{
+		{name: "metadata first", body: `{"metadata":{"continue":"next"},"items":[{"metadata":{"name":"a"}}]}`, want: []string{"a"}, next: "next"},
+		{name: "empty list", body: `{"items":[],"metadata":{}}`},
+		{name: "null list", body: `{"items":null,"metadata":{}}`},
+		// The CRD schema accepts a time in lower case, and time.Time does not.
+		{name: "unreadable status", body: `{"items":[{"metadata":{"name":"a"},"status":{"conditions":[{"lastTransitionTime":"2026-01-01t00:00:00z"}]}},{"metadata":{"name":"b"}}]}`, want: []string{"a", "b"}},
+		{name: "cut between items", body: `{"items":[{"metadata":{"name":"a"}},`, want: []string{"a"}, wantErr: true},
+		{name: "cut after items", body: `{"items":[{"metadata":{"name":"a"}}]`, want: []string{"a"}, wantErr: true},
+		{name: "not a list", body: `{"items":"a"}`, wantErr: true},
+		{name: "not an object", body: `[]`, wantErr: true},
+		{name: "empty body", wantErr: true},
+		{name: "too large", body: `{"items":[{"metadata":{"name":"a"}},{"metadata":{"name":"b"}}],"metadata":{}}`, maxBytes: 40, want: []string{"a"}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.maxBytes == 0 {
+				tt.maxBytes = 1 << 10
+			}
+			var names []string
+			next, err := decodeCertificatePage(io.NopCloser(strings.NewReader(tt.body)), tt.maxBytes, func(cert *CerthubCertificate) {
+				names = append(names, cert.Metadata.Name)
+			})
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("error = %v; want error %v", err, tt.wantErr)
+			}
+			if !slices.Equal(names, tt.want) || err == nil && next != tt.next {
+				t.Fatalf("names = %v, next = %q; want %v, %q", names, next, tt.want, tt.next)
+			}
+		})
+	}
+}
+
 func TestRESTKubeClientGetCertificate(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requireKubeAuth(t, r)
@@ -675,6 +801,12 @@ func TestRESTKubeClientRejectsAlteredFinalizerPatchResponse(t *testing.T) {
 			}
 		})
 	}
+}
+
+func listAllCertificates(ctx context.Context, lister CertificateLister, namespace string) ([]*CerthubCertificate, error) {
+	var items []*CerthubCertificate
+	err := lister.ListCertificates(ctx, namespace, func(cert *CerthubCertificate) { items = append(items, cert) })
+	return items, err
 }
 
 func testRESTKubeClient(baseURL string) *RESTKubeClient {

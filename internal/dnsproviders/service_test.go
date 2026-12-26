@@ -115,6 +115,41 @@ func TestSystemActorAuditsDNSMutationsAsSystemIdentity(t *testing.T) {
 	}
 }
 
+type zoneListerFunc func(context.Context, json.RawMessage) ([]string, error)
+
+func (f zoneListerFunc) ListZones(ctx context.Context, raw json.RawMessage) ([]string, error) {
+	return f(ctx, raw)
+}
+
+func TestZoneDiscoveryHasADeadline(t *testing.T) {
+	keys, err := security.NewKeySet(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &dnsServiceStore{}
+	var left time.Duration
+	service := NewService(ServiceConfig{Repository: store, AuditRepository: &dnsAuditStore{}, KeySet: keys, ZoneListers: ZoneListerRegistry{
+		ProviderTypeCloudflare: zoneListerFunc(func(ctx context.Context, _ json.RawMessage) ([]string, error) {
+			if deadline, ok := ctx.Deadline(); ok {
+				left = time.Until(deadline)
+			}
+			return nil, nil
+		}),
+	}})
+	provider, err := service.CreateProvider(context.Background(), Actor{ID: "12345678-1234-4234-9234-123456789abc", GlobalRole: users.GlobalRoleAdmin}, CreateProviderServiceParams{
+		Name: "cloudflare_main", Type: ProviderTypeCloudflare, ZoneMode: ZoneModeAuto, Status: StatusActive, Credentials: json.RawMessage(`{"api_token":"token"}`),
+	}, AuditContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := service.discoverProviderZones(context.Background(), provider.ID); err != nil {
+		t.Fatal(err)
+	}
+	if left <= 0 || left > zoneDiscoveryTimeout {
+		t.Fatalf("time left for the zone list = %s, want at most %s", left, zoneDiscoveryTimeout)
+	}
+}
+
 type dnsServiceStore struct {
 	now      time.Time
 	provider Provider

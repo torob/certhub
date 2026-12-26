@@ -18,14 +18,21 @@ import (
 var namespaceNameRE = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 
 type Config struct {
-	CerthubURL       string
-	Token            string
-	WatchNamespaces  []string
-	MetricsBindAddr  string
-	ResyncInterval   time.Duration
-	ReconcileBackoff time.Duration
-	HTTPTimeout      time.Duration
-	RetryPolicy      netretry.Policy
+	CerthubURL      string
+	Token           string
+	WatchNamespaces []string
+	MetricsBindAddr string
+	// MetricsPerCertificate adds condition series with the namespace and name
+	// of each CerthubCertificate to the metrics endpoint.
+	MetricsPerCertificate bool
+	// MaxNewCertificatesPerNamespacePerDay is the number of certificates that
+	// the operator creates in Certhub for one namespace in 24 hours. 0 means no
+	// limit.
+	MaxNewCertificatesPerNamespacePerDay int
+	ResyncInterval                       time.Duration
+	ReconcileBackoff                     time.Duration
+	HTTPTimeout                          time.Duration
+	RetryPolicy                          netretry.Policy
 }
 
 func LoadConfigFromEnv() (Config, error) {
@@ -74,6 +81,25 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 	if err := certhubclient.ValidateApplicationToken(cfg.Token); err != nil {
 		return Config{}, err
+	}
+	if value := strings.TrimSpace(getenv("CERTHUB_METRICS_PER_CERTIFICATE")); value != "" {
+		perCertificate, err := strconv.ParseBool(value)
+		if err != nil {
+			return Config{}, errors.New("CERTHUB_METRICS_PER_CERTIFICATE must be true or false")
+		}
+		cfg.MetricsPerCertificate = perCertificate
+	}
+	// The limit protects the namespaces from each other, so it is off by default
+	// when there is only one.
+	if len(cfg.WatchNamespaces) != 1 {
+		cfg.MaxNewCertificatesPerNamespacePerDay = defaultMaxNewCertificatesPerDay
+	}
+	if value := strings.TrimSpace(getenv("CERTHUB_MAX_NEW_CERTIFICATES_PER_NAMESPACE_PER_DAY")); value != "" {
+		limit, err := strconv.Atoi(value)
+		if err != nil || limit < 0 {
+			return Config{}, errors.New("CERTHUB_MAX_NEW_CERTIFICATES_PER_NAMESPACE_PER_DAY must be a number of 0 or more")
+		}
+		cfg.MaxNewCertificatesPerNamespacePerDay = limit
 	}
 	if value := strings.TrimSpace(getenv("CERTHUB_RESYNC_INTERVAL")); value != "" {
 		interval, err := time.ParseDuration(value)

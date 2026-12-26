@@ -11,6 +11,7 @@ import (
 	"github.com/torob/certhub/internal/audit"
 	"github.com/torob/certhub/internal/config"
 	security "github.com/torob/certhub/internal/crypto"
+	"github.com/torob/certhub/internal/storage"
 )
 
 func TestCreateUserRequiresProvisioningWhenPassword2FARequired(t *testing.T) {
@@ -166,6 +167,106 @@ func TestSignupUserInviteForced2FARequiresVerifiedCode(t *testing.T) {
 	}
 	if done.Status != "completed" || store.created.TOTPSecretEncrypted == nil || !store.created.Password2FAEnabled {
 		t.Fatalf("done = %#v created = %#v", done, store.created)
+	}
+}
+
+func TestSignupUserInviteHashesOnePasswordAtATimePerInvite(t *testing.T) {
+	const password = "correct horse battery staple"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	token := "cth_inv_v1_" + strings.Repeat("C", 43)
+	keys := serviceTestKeySet(t)
+	hasher := &serviceBlockingHasher{started: make(chan string, 3), release: make(chan struct{})}
+	service := NewService(ServiceConfig{
+		Repository: &serviceFakeStore{invite: UserInvite{
+			ID:              "22345678-1234-4234-9234-123456789abc",
+			Email:           "invitee@example.com",
+			GlobalRole:      GlobalRoleUser,
+			Status:          "active",
+			TokenHash:       keys.HashToken(token),
+			CreatedByUserID: "12345678-1234-4234-9234-123456789abc",
+		}},
+		AuditRepository: &serviceFakeAudit{},
+		KeySet:          keys,
+		Config:          config.AuthConfig{Password: config.PasswordConfig{Enabled: true, TwoFARequired: true}},
+		PasswordHasher:  hasher,
+	})
+	signup := func() error {
+		_, err := service.SignupUserInvite(ctx, token, SignupUserInviteParams{DisplayName: "Invitee User", Password: password}, AuditContext{})
+		return err
+	}
+	first := make(chan error, 1)
+	go func() { first <- signup() }()
+	if got := <-hasher.started; got != password {
+		t.Fatalf("configured hasher got %q", got)
+	}
+	if err := signup(); !errors.Is(err, ErrConflict) {
+		t.Fatalf("parallel signup err = %v, want ErrConflict", err)
+	}
+	if len(hasher.started) != 0 {
+		t.Fatal("parallel signup started a second hash")
+	}
+	close(hasher.release)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	// The invitee can start again, for example after closing the QR code page.
+	if err := signup(); err != nil {
+		t.Fatalf("signup after the first one ended: %v", err)
+	}
+}
+
+func TestUpdateUserEndsLostAccess(t *testing.T) {
+	admin := User{ID: "32345678-1234-4234-9234-123456789abc", Email: "admin@example.com", GlobalRole: GlobalRoleAdmin, Status: StatusActive}
+	userRole, disabled := GlobalRoleUser, StatusDisabled
+	newName := "New Name"
+	cases := []struct {
+		name          string
+		params        UpdateUserServiceParams
+		wantLinksEnd  bool
+		wantAccessEnd bool
+	}{
+		{name: "rename", params: UpdateUserServiceParams{DisplayName: &newName}},
+		{name: "demote", params: UpdateUserServiceParams{GlobalRole: &userRole}, wantLinksEnd: true},
+		{name: "disable", params: UpdateUserServiceParams{Status: &disabled}, wantLinksEnd: true, wantAccessEnd: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &serviceFakeStore{user: admin}
+			sessions := &serviceFakeSessionRevoker{}
+			service := NewService(ServiceConfig{
+				Repository:        store,
+				AuditRepository:   &serviceFakeAudit{},
+				KeySet:            serviceTestKeySet(t),
+				NewSessionRevoker: func(storage.DBTX) SessionRevoker { return sessions },
+			})
+			if _, err := service.UpdateUser(context.Background(), Actor{ID: "12345678-1234-4234-9234-123456789abc", GlobalRole: GlobalRoleAdmin}, admin.ID, tc.params, AuditContext{}); err != nil {
+				t.Fatal(err)
+			}
+			wantUser := ""
+			if tc.wantLinksEnd {
+				wantUser = admin.ID
+			}
+			if store.expiredInvitesOf != wantUser || store.supersededResetsOf != wantUser || store.supersededOwnResets != tc.wantAccessEnd {
+				t.Fatalf("store = %#v", store)
+			}
+			if (len(sessions.userIDs) == 1 && sessions.userIDs[0] == admin.ID) != tc.wantAccessEnd {
+				t.Fatalf("sessions revoked for %v, want revoked = %v", sessions.userIDs, tc.wantAccessEnd)
+			}
+		})
+	}
+}
+
+func TestUpdateUserRefusesToDisableWithoutSessionRevoker(t *testing.T) {
+	disabled := StatusDisabled
+	service := NewService(ServiceConfig{
+		Repository:      &serviceFakeStore{user: User{ID: "32345678-1234-4234-9234-123456789abc", GlobalRole: GlobalRoleUser, Status: StatusActive}},
+		AuditRepository: &serviceFakeAudit{},
+		KeySet:          serviceTestKeySet(t),
+	})
+	_, err := service.UpdateUser(context.Background(), Actor{ID: "12345678-1234-4234-9234-123456789abc", GlobalRole: GlobalRoleAdmin}, "32345678-1234-4234-9234-123456789abc", UpdateUserServiceParams{Status: &disabled}, AuditContext{})
+	if !errors.Is(err, ErrUserServiceUnavailable) {
+		t.Fatalf("err = %v, want ErrUserServiceUnavailable", err)
 	}
 }
 
@@ -337,13 +438,17 @@ func TestBootstrapCreateAdminConfirmationRunsBeforeCreate(t *testing.T) {
 }
 
 type serviceFakeStore struct {
-	lookupUser        User
-	invite            UserInvite
-	count             int64
-	created           CreateUserParams
-	createdInvite     CreateUserInviteParams
-	pendingInvite     SetInvitePendingSignupParams
-	consumedTokenHash string
+	user                User
+	lookupUser          User
+	invite              UserInvite
+	count               int64
+	created             CreateUserParams
+	createdInvite       CreateUserInviteParams
+	pendingInvite       SetInvitePendingSignupParams
+	consumedTokenHash   string
+	expiredInvitesOf    string
+	supersededResetsOf  string
+	supersededOwnResets bool
 }
 
 func (s *serviceFakeStore) Create(_ context.Context, params CreateUserParams) (User, error) {
@@ -371,11 +476,30 @@ func (s *serviceFakeStore) Count(context.Context, ListUsersParams) (int64, error
 }
 
 func (s *serviceFakeStore) Get(context.Context, string) (User, error) {
+	if s.user.ID != "" {
+		return s.user, nil
+	}
 	return User{}, errors.New("not implemented")
 }
 
-func (s *serviceFakeStore) Update(context.Context, string, UpdateUserParams) (User, error) {
-	return User{}, errors.New("not implemented")
+func (s *serviceFakeStore) Update(_ context.Context, _ string, params UpdateUserParams) (User, error) {
+	if params.GlobalRole.Set {
+		s.user.GlobalRole = GlobalRole(*params.GlobalRole.Value)
+	}
+	if params.Status.Set {
+		s.user.Status = Status(*params.Status.Value)
+	}
+	return s.user, nil
+}
+
+func (s *serviceFakeStore) ExpireInvitesCreatedBy(_ context.Context, userID string) error {
+	s.expiredInvitesOf = userID
+	return nil
+}
+
+func (s *serviceFakeStore) SupersedePasswordResets(_ context.Context, userID string, ownPassword bool) error {
+	s.supersededResetsOf, s.supersededOwnResets = userID, ownPassword
+	return nil
 }
 
 func (s *serviceFakeStore) LookupActiveByNormalizedEmail(context.Context, string) (User, error) {
@@ -409,6 +533,10 @@ func (s *serviceFakeStore) GetActiveInviteByTokenHash(context.Context, string) (
 	return UserInvite{}, errors.New("not implemented")
 }
 
+func (s *serviceFakeStore) GetActiveInviteForUpdate(ctx context.Context, tokenHash string) (UserInvite, error) {
+	return s.GetActiveInviteByTokenHash(ctx, tokenHash)
+}
+
 func (s *serviceFakeStore) SetInvitePendingSignup(_ context.Context, params SetInvitePendingSignupParams) (UserInvite, error) {
 	s.pendingInvite = params
 	s.invite.PendingUserID = &params.PendingUserID
@@ -432,6 +560,31 @@ type serviceFakeAudit struct {
 func (s *serviceFakeAudit) Append(_ context.Context, params audit.AppendEventParams) (audit.Event, error) {
 	s.event = params
 	return audit.Event{}, nil
+}
+
+// serviceBlockingHasher keeps a hash in progress until release is closed.
+type serviceBlockingHasher struct {
+	started chan string
+	release chan struct{}
+}
+
+func (h *serviceBlockingHasher) HashPassword(ctx context.Context, password string) (string, error) {
+	h.started <- password
+	select {
+	case <-h.release:
+		return "hash", nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+type serviceFakeSessionRevoker struct {
+	userIDs []string
+}
+
+func (f *serviceFakeSessionRevoker) RevokeDisabledUserSessions(_ context.Context, userID string) error {
+	f.userIDs = append(f.userIDs, userID)
+	return nil
 }
 
 type serviceFakeGrantReader struct {

@@ -73,6 +73,18 @@ func validVaultSecret(value string) bool {
 	return true
 }
 
+// recheckAdmin checks the actor again right before a login test. The test
+// sends credentials to the given address before the write transaction starts,
+// so the check in that transaction is too late for it.
+func (s *Service) recheckAdmin(ctx context.Context, actor Actor) error {
+	return s.withWriteTx(ctx, actor, func(_ *Service, actor Actor) error {
+		if !actor.admin() {
+			return ErrForbidden
+		}
+		return nil
+	})
+}
+
 // testVaultLogin logs in with the AppRole credentials, then revokes the
 // token. Vault refusing the login gives ErrVaultLoginRejected; a network
 // error or a Vault error status gives ErrUpstreamDependency.
@@ -137,6 +149,9 @@ func (s *Service) prepareVaultCreate(ctx context.Context, actor Actor, params *C
 		return ErrInvalidRequest
 	}
 	params.Vault.AuthMount = vaultCopy.AuthMount
+	if err := s.recheckAdmin(ctx, actor); err != nil {
+		return err
+	}
 	return s.testVaultLogin(ctx, params.Vault.Address, params.Vault.AuthMount, creds)
 }
 
@@ -213,6 +228,9 @@ func (s *Service) prepareVaultUpdate(ctx context.Context, actor Actor, id string
 		if err != nil {
 			return vaultUpdate{}, ErrIssuerServiceUnavailable
 		}
+	}
+	if err := s.recheckAdmin(ctx, actor); err != nil {
+		return vaultUpdate{}, err
 	}
 	if err := s.testVaultLogin(ctx, address, authMount, creds); err != nil {
 		return vaultUpdate{}, err

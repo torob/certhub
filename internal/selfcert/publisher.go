@@ -11,13 +11,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/torob/certhub/internal/config"
 	tlsmaterial "github.com/torob/certhub/pkg/material"
 )
 
 type PublishOptions struct {
 	OutputDir string
 	Material  tlsmaterial.TLSMaterial
-	Now       func() time.Time
+	// Hostname is the name that the certificate must cover.
+	Hostname string
+	Now      func() time.Time
 }
 
 type PublishResult struct {
@@ -33,8 +36,17 @@ func Publish(ctx context.Context, opts PublishOptions) (PublishResult, error) {
 	if opts.OutputDir == "" {
 		return PublishResult{}, errors.New("self_certificate.output_dir is required")
 	}
+	if opts.Hostname == "" {
+		return PublishResult{}, errors.New("server.public_hostname is required")
+	}
 	if err := ctx.Err(); err != nil {
 		return PublishResult{}, err
+	}
+	// Apply the checks of the TLS loader before `current` can point to the pair,
+	// and also when it already does: the loader refuses a bad pair, so the next
+	// start would have no certificate to serve.
+	if err := config.ValidateTLSCertificatePair([]byte(opts.Material.FullchainPEM), []byte(opts.Material.PrivateKeyPEM), opts.Hostname, opts.Now()); err != nil {
+		return PublishResult{}, fmt.Errorf("self-certificate pair is refused: %w", err)
 	}
 	outputDir, err := filepath.Abs(opts.OutputDir)
 	if err != nil {

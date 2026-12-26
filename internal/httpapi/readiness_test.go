@@ -5,7 +5,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func readinessTestHandler(t *testing.T, checks staticReadiness) (http.Handler, string) {
@@ -92,4 +96,132 @@ func TestReadinessOtherMethodsAreUnknownRoutes(t *testing.T) {
 		assertErrorCode(t, getReadiness(handler, method, ""), http.StatusUnauthorized, "invalid_token")
 		assertUnknownRoute(t, getReadiness(handler, method, token))
 	}
+}
+
+// slowReadiness is a checker whose check needs some time. The result is the
+// state at the start of the check.
+type slowReadiness struct {
+	duration time.Duration
+	failed   atomic.Bool
+	runs     atomic.Int64
+	active   atomic.Int64
+	parallel atomic.Bool
+}
+
+func (s *slowReadiness) CheckReadiness() []ReadinessCheck {
+	s.runs.Add(1)
+	if s.active.Add(1) > 1 {
+		s.parallel.Store(true)
+	}
+	defer s.active.Add(-1)
+	status := "ok"
+	if s.failed.Load() {
+		status = "failed"
+	}
+	time.Sleep(s.duration)
+	return []ReadinessCheck{{Name: "postgresql", Status: status}}
+}
+
+func readyzStatus(handler http.Handler) int {
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	return rec.Code
+}
+
+// /readyz needs no login, so a flood of requests must not start more checks.
+func TestReadinessFloodSharesOneCheck(t *testing.T) {
+	for duration, wantRuns := range map[time.Duration]int64{
+		0:                       5,
+		100 * time.Millisecond:  5,
+		1250 * time.Millisecond: 4,
+	} {
+		t.Run(duration.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				checker := &slowReadiness{duration: duration}
+				server := New(testConfig(t, ""), WithReadinessChecker(checker))
+				start := time.Now()
+				var wg sync.WaitGroup
+				for range 20 {
+					wg.Go(func() {
+						for time.Since(start) < 5*time.Second {
+							if got := readyzStatus(server.Handler()); got != http.StatusOK {
+								t.Errorf("readyz status = %d", got)
+								return
+							}
+							rec := httptest.NewRecorder()
+							server.MetricsHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+							if !strings.Contains(rec.Body.String(), "certhub_platform_ready 1\n") {
+								t.Errorf("metrics = %s", rec.Body.String())
+								return
+							}
+							time.Sleep(50 * time.Millisecond)
+						}
+					})
+				}
+				wg.Wait()
+				if runs := checker.runs.Load(); runs != wantRuns {
+					t.Errorf("checks in 5 seconds = %d, want %d", runs, wantRuns)
+				}
+				if checker.parallel.Load() {
+					t.Error("two checks ran at the same time")
+				}
+			})
+		})
+	}
+}
+
+func TestReadinessAnswerIsAtMostTwoSecondsOld(t *testing.T) {
+	// The checks of the server end after two seconds.
+	for _, duration := range []time.Duration{0, 500 * time.Millisecond, 2 * time.Second} {
+		t.Run(duration.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				checker := &slowReadiness{duration: duration}
+				handler := New(testConfig(t, ""), WithReadinessChecker(checker)).Handler()
+				for _, tc := range []struct {
+					failed bool
+					want   int
+				}{{true, http.StatusServiceUnavailable}, {false, http.StatusOK}} {
+					go readyzStatus(handler) // starts a check just before the change
+					synctest.Wait()
+					checker.failed.Store(tc.failed)
+					changed := time.Now()
+					for time.Since(changed) < 6*time.Second {
+						if got := readyzStatus(handler); got != tc.want && time.Since(changed) > 2*time.Second {
+							t.Fatalf("status = %d %s after the change, want %d", got, time.Since(changed), tc.want)
+						}
+						time.Sleep(10 * time.Millisecond)
+					}
+				}
+			})
+		})
+	}
+}
+
+type panicReadiness struct{ calls atomic.Int64 }
+
+func (p *panicReadiness) CheckReadiness() []ReadinessCheck {
+	if p.calls.Add(1) == 1 {
+		time.Sleep(time.Millisecond)
+		panic("checker bug")
+	}
+	return []ReadinessCheck{{Name: "postgresql", Status: "ok"}}
+}
+
+// A panic in a check must not block the callers that wait for the same run.
+func TestReadinessPanicDoesNotBlockOtherCallers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		handler := New(testConfig(t, ""), WithReadinessChecker(&panicReadiness{})).Handler()
+		go func() {
+			defer func() { _ = recover() }()
+			readyzStatus(handler)
+		}()
+		synctest.Wait()
+		if got := readyzStatus(handler); got != http.StatusServiceUnavailable {
+			t.Fatalf("status of a waiting caller = %d", got)
+		}
+		time.Sleep(readinessMaxAge)
+		if got := readyzStatus(handler); got != http.StatusOK {
+			t.Fatalf("status after the panic = %d", got)
+		}
+	})
 }

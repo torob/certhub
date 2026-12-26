@@ -68,6 +68,16 @@ func HashPassword(password string) (string, error) {
 	return formatPHC(CurrentPasswordParams, salt, hash), nil
 }
 
+// UnmatchablePasswordHash returns a hash that belongs to no password. Its
+// verification costs the same as the verification of a new password hash.
+func UnmatchablePasswordHash() (string, error) {
+	random := make([]byte, CurrentPasswordParams.SaltLength+CurrentPasswordParams.KeyLength)
+	if _, err := rand.Read(random); err != nil {
+		return "", err
+	}
+	return formatPHC(CurrentPasswordParams, random[:CurrentPasswordParams.SaltLength], random[CurrentPasswordParams.SaltLength:]), nil
+}
+
 func VerifyPassword(password, phc string) (match bool, needsRehash bool, err error) {
 	params, salt, expected, err := parsePHC(phc)
 	if err != nil {

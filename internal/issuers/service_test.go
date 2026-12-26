@@ -109,12 +109,96 @@ func TestCreateIssuerWithSystemActorAuditsSystemIdentity(t *testing.T) {
 	}
 }
 
+func TestCreateACMEIssuerRegistersAccountBeforeTheFirstWrite(t *testing.T) {
+	service, store, _, _ := newVaultIssuerService(t, &fakeVaultAuthenticator{})
+	registrations := 0
+	service.accounts = staticRegistrar{
+		registration: acme.AccountRegistration{AccountURL: "https://acme.example/acct/123", PrivateKeyPEM: []byte("key")},
+		onRegister: func(ctx context.Context, params acme.AccountRegistrationParams) {
+			registrations++
+			if store.createCalls != 0 {
+				t.Fatal("the CA was called after the issuer was written")
+			}
+			deadline, ok := ctx.Deadline()
+			if !ok || time.Until(deadline) > acmeRegistrationTimeout {
+				t.Fatalf("registration deadline = %v, %v", deadline, ok)
+			}
+			if params.DirectoryURL != "https://acme.example/directory" || params.Email != "platform@example.com" {
+				t.Fatalf("registration params = %#v", params)
+			}
+		},
+	}
+	issuer, err := service.CreateIssuer(context.Background(), adminActor(), acmeCreateParams(), AuditContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if registrations != 1 || issuer.Status != StatusActive || store.account.IssuerID != issuer.ID || store.account.AccountURL != "https://acme.example/acct/123" {
+		t.Fatalf("registrations = %d issuer = %#v account = %#v", registrations, issuer, store.account)
+	}
+}
+
+func TestCreateACMEIssuerRefusesBeforeRegistration(t *testing.T) {
+	for name, tt := range map[string]struct {
+		mutate func(*CreateIssuerParams)
+		actor  Actor
+		want   error
+	}{
+		"taken name":            {mutate: func(p *CreateIssuerParams) { p.Name = "taken" }, actor: adminActor(), want: ErrConflict},
+		"private directory url": {mutate: func(p *CreateIssuerParams) { p.DirectoryURL = "https://127.0.0.1/dir" }, actor: adminActor(), want: ErrInvalidRequest},
+		"bad contact email":     {mutate: func(p *CreateIssuerParams) { p.ContactEmail = "platform" }, actor: adminActor(), want: ErrInvalidRequest},
+		"bad status":            {mutate: func(p *CreateIssuerParams) { p.Status = "paused" }, actor: adminActor(), want: ErrInvalidRequest},
+		"short renewal window":  {mutate: func(p *CreateIssuerParams) { p.RenewalWindowSeconds = 60 }, actor: adminActor(), want: ErrInvalidRequest},
+		"vault fields":          {mutate: func(p *CreateIssuerParams) { p.Vault = &CreateVaultParams{} }, actor: adminActor(), want: ErrInvalidRequest},
+		"not an admin":          {mutate: func(*CreateIssuerParams) {}, actor: Actor{ID: adminActor().ID, GlobalRole: users.GlobalRoleUser}, want: ErrForbidden},
+	} {
+		t.Run(name, func(t *testing.T) {
+			service, store, _, _ := newVaultIssuerService(t, &fakeVaultAuthenticator{})
+			store.issuer.Name = "taken"
+			service.accounts = staticRegistrar{onRegister: func(context.Context, acme.AccountRegistrationParams) {
+				t.Fatal("the CA was called")
+			}}
+			params := acmeCreateParams()
+			tt.mutate(&params)
+			if _, err := service.CreateIssuer(context.Background(), tt.actor, params, AuditContext{}); err != tt.want {
+				t.Fatalf("err = %v, want %v", err, tt.want)
+			}
+			if store.createCalls != 0 {
+				t.Fatal("a refused issuer was stored")
+			}
+		})
+	}
+}
+
+func TestCreateACMEIssuerStoresNothingWhenRegistrationFails(t *testing.T) {
+	service, store, auditRepo, _ := newVaultIssuerService(t, &fakeVaultAuthenticator{})
+	service.accounts = staticRegistrar{err: acme.ErrAccountRegistration}
+	if _, err := service.CreateIssuer(context.Background(), adminActor(), acmeCreateParams(), AuditContext{}); err != ErrUpstreamDependency {
+		t.Fatalf("err = %v", err)
+	}
+	if store.createCalls != 0 || len(auditRepo.events) != 0 {
+		t.Fatalf("create calls = %d events = %d", store.createCalls, len(auditRepo.events))
+	}
+}
+
+func acmeCreateParams() CreateIssuerParams {
+	return CreateIssuerParams{
+		Name:         "letsencrypt_staging",
+		Type:         TypeACME,
+		DirectoryURL: "https://acme.example/directory",
+		ContactEmail: "Platform@Example.COM",
+	}
+}
+
 type staticRegistrar struct {
 	registration acme.AccountRegistration
 	err          error
+	onRegister   func(context.Context, acme.AccountRegistrationParams)
 }
 
-func (s staticRegistrar) RegisterOrReuseAccount(context.Context, acme.AccountRegistrationParams) (acme.AccountRegistration, error) {
+func (s staticRegistrar) RegisterOrReuseAccount(ctx context.Context, params acme.AccountRegistrationParams) (acme.AccountRegistration, error) {
+	if s.onRegister != nil {
+		s.onRegister(ctx, params)
+	}
 	return s.registration, s.err
 }
 
@@ -124,6 +208,7 @@ type issuerServiceStore struct {
 	created      CreateIssuerParams
 	createCalls  int
 	updateCalls  int
+	updateErr    error
 	account      CreateACMEAccountParams
 	vaultAuth    string
 	replacedAuth []string
@@ -173,6 +258,13 @@ func (s *issuerServiceStore) ReplaceVaultAuth(_ context.Context, _ string, encry
 
 func (s *issuerServiceStore) Get(context.Context, string) (Issuer, error) { return s.issuer, nil }
 
+func (s *issuerServiceStore) GetByName(_ context.Context, name string) (Issuer, error) {
+	if s.issuer.Name != name {
+		return Issuer{}, storage.ErrNoRows
+	}
+	return s.issuer, nil
+}
+
 // GetForUpdate returns a copy, like the real repository: Update changes
 // s.issuer.Vault in place.
 func (s *issuerServiceStore) GetForUpdate(context.Context, string) (Issuer, error) {
@@ -193,6 +285,9 @@ func (s *issuerServiceStore) Count(context.Context, ListIssuersParams) (int64, e
 
 func (s *issuerServiceStore) Update(_ context.Context, _ string, params UpdateIssuerParams) (Issuer, error) {
 	s.updateCalls++
+	if s.updateErr != nil {
+		return Issuer{}, s.updateErr
+	}
 	if params.VaultAddress.Set {
 		s.issuer.Vault.Address = *params.VaultAddress.Value
 	}
@@ -236,7 +331,11 @@ type issuerAuditStore struct {
 	events []audit.AppendEventParams
 }
 
-func (s *issuerAuditStore) Append(_ context.Context, params audit.AppendEventParams) (audit.Event, error) {
+// Append fails like the database when the request is already closed.
+func (s *issuerAuditStore) Append(ctx context.Context, params audit.AppendEventParams) (audit.Event, error) {
+	if err := ctx.Err(); err != nil {
+		return audit.Event{}, err
+	}
 	s.events = append(s.events, params)
 	return audit.Event{}, nil
 }
@@ -248,6 +347,7 @@ const (
 
 type fakeVaultAuthenticator struct {
 	err         error
+	onLogin     func()
 	logins      []string
 	revokedSelf int
 	lastCreds   vaultpki.Credentials
@@ -256,6 +356,9 @@ type fakeVaultAuthenticator struct {
 func (f *fakeVaultAuthenticator) Login(_ context.Context, address, authMount string, creds vaultpki.Credentials) (vaultpki.Token, error) {
 	f.logins = append(f.logins, address+"|"+authMount)
 	f.lastCreds = creds
+	if f.onLogin != nil {
+		f.onLogin()
+	}
 	if f.err != nil {
 		return vaultpki.Token{}, f.err
 	}

@@ -47,6 +47,18 @@ func TestDNSProviderDiscoveryErrorIsRetryable(t *testing.T) {
 	}
 }
 
+// The services need the session to refuse a write of a User who logged out
+// after the authentication of the request.
+func TestIssuerAndDNSProviderActorsNameTheSession(t *testing.T) {
+	current := auth.AuthenticatedUser{User: fakeUser(), Session: auth.Session{ID: "52345678-1234-4234-9234-123456789abc"}}
+	if actor := issuerActor(current); actor.ID != current.User.ID || actor.GlobalRole != current.User.GlobalRole || actor.SessionID != current.Session.ID || actor.System {
+		t.Fatalf("issuer actor = %#v", actor)
+	}
+	if actor := dnsActor(current); actor.ID != current.User.ID || actor.GlobalRole != current.User.GlobalRole || actor.SessionID != current.Session.ID || actor.System {
+		t.Fatalf("dns provider actor = %#v", actor)
+	}
+}
+
 func TestRefreshDNSProviderZonesRejectsUnknownLifecycleFields(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/dns-providers/123/zones/refresh", strings.NewReader(`{"extra":"nope"}`))
 	if err := decodeOptionalLifecycleNote(req); err == nil {

@@ -16,6 +16,10 @@ var (
 	ErrAccessTokenReused  = errors.New("access token was already used")
 	ErrAccessTokenExpired = errors.New("access token expired")
 	ErrSessionInactive    = errors.New("session is not active")
+
+	// errSessionAlreadyEnded comes together with ErrAccessTokenReused when the
+	// reuse did not end the session, because it was not active any more.
+	errSessionAlreadyEnded = errors.New("session already ended")
 )
 
 type AuthMethod string
@@ -362,6 +366,8 @@ set status = 'expired'
 where user_id = $1 and status = 'active'`, userID); err != nil {
 		return 0, fmt.Errorf("invalidate oidc login handoffs: %w", err)
 	}
+	// Expired sessions give no access and only make this slower. The margin is
+	// for a clock difference between the servers and the database.
 	rows, err := r.db.Query(ctx, `
 update user_sessions
 set status = 'revoked',
@@ -369,6 +375,7 @@ set status = 'revoked',
     revoked_reason = coalesce(revoked_reason, $2)
 where user_id = $1
   and status = 'active'
+  and session_expires_at > now() - interval '5 minutes'
 returning id`, userID, string(reason))
 	if err != nil {
 		return 0, fmt.Errorf("revoke user sessions: %w", err)
@@ -388,15 +395,14 @@ returning id`, userID, string(reason))
 	if len(sessionIDs) == 0 {
 		return 0, nil
 	}
-	for _, id := range sessionIDs {
-		if _, err := r.db.Exec(ctx, `
+	// One statement for all sessions, because a User can create many thousands.
+	if _, err := r.db.Exec(ctx, `
 update user_session_token_history
-set status = case when status = 'active' then 'revoked' else status end,
+set status = 'revoked',
     last_seen_at = coalesce(last_seen_at, now())
-where user_session_id = $1
-  and status = 'active'`, id); err != nil {
-			return 0, fmt.Errorf("revoke user session token history: %w", err)
-		}
+where user_session_id = any($1::uuid[])
+  and status = 'active'`, sessionIDs); err != nil {
+		return 0, fmt.Errorf("revoke user session token history: %w", err)
 	}
 	return int64(len(sessionIDs)), nil
 }
@@ -573,27 +579,11 @@ func RotateAccessTokenTx(ctx context.Context, db storage.DBTX, params RotateAcce
 	if err := validateRotateAccess(params); err != nil {
 		return Session{}, err
 	}
-	token, err := scanSessionToken(db.QueryRow(ctx, sessionTokenSelectSQL()+` where access_token_hash = $1 for update`, params.CurrentAccessTokenHash))
+	token, session, err := claimAccessToken(ctx, db, params.CurrentAccessTokenHash)
 	if err != nil {
-		return Session{}, fmt.Errorf("lookup session token: %w", err)
-	}
-	if token.Status != SessionTokenStatusActive {
-		if err := markTokenReuse(ctx, db, token.UserSessionID, token.ID); err != nil {
-			return Session{}, fmt.Errorf("mark session token reuse: %w", err)
-		}
-		return Session{}, ErrAccessTokenReused
+		return Session{}, err
 	}
 	now := time.Now().UTC()
-	session, err := scanSession(db.QueryRow(ctx, sessionSelectSQL()+` where id = $1 for update`, token.UserSessionID))
-	if err != nil {
-		return Session{}, fmt.Errorf("lock user session: %w", err)
-	}
-	if session.Status != SessionStatusActive || session.AccessTokenHash != params.CurrentAccessTokenHash {
-		if err := markTokenReuse(ctx, db, token.UserSessionID, token.ID); err != nil {
-			return Session{}, fmt.Errorf("mark session token reuse: %w", err)
-		}
-		return Session{}, ErrAccessTokenReused
-	}
 	if !session.SessionExpiresAt.After(now) {
 		_, _ = db.Exec(ctx, `
 update user_session_token_history
@@ -653,6 +643,56 @@ returning id, user_id, auth_method, access_token_hash,
 	return rotated, nil
 }
 
+// revokeReusedAccessToken ends the session of an access token that is not the
+// current one any more. It returns the ID of the session that it ended, or ""
+// for an unknown token, a current token, and a session that had ended before.
+func revokeReusedAccessToken(ctx context.Context, db storage.DBTX, accessTokenHash string) (string, error) {
+	if err := storage.ValidateTokenHash(accessTokenHash, "access_token_hash"); err != nil {
+		return "", err
+	}
+	_, session, err := claimAccessToken(ctx, db, accessTokenHash)
+	switch {
+	case err == nil, errors.Is(err, storage.ErrNoRows), errors.Is(err, errSessionAlreadyEnded):
+		return "", nil
+	case errors.Is(err, ErrAccessTokenReused):
+		return session.ID, nil
+	default:
+		return "", err
+	}
+}
+
+// claimAccessToken locks the session and the history row of an access token.
+// If the token is not the current one of an active session, it ends the session
+// and returns ErrAccessTokenReused; the caller must then commit.
+//
+// Every writer locks the user_sessions row first. With another order here, a
+// refresh can deadlock with a logout or an account recovery and roll it back.
+func claimAccessToken(ctx context.Context, db storage.DBTX, accessTokenHash string) (SessionToken, Session, error) {
+	token, err := scanSessionToken(db.QueryRow(ctx, sessionTokenSelectSQL()+` where access_token_hash = $1`, accessTokenHash))
+	if err != nil {
+		return SessionToken{}, Session{}, fmt.Errorf("lookup session token: %w", err)
+	}
+	session, err := scanSession(db.QueryRow(ctx, sessionSelectSQL()+` where id = $1 for update`, token.UserSessionID))
+	if err != nil {
+		return SessionToken{}, Session{}, fmt.Errorf("lock user session: %w", err)
+	}
+	// The token can have changed while this transaction waited for the session.
+	token, err = scanSessionToken(db.QueryRow(ctx, sessionTokenSelectSQL()+` where id = $1 for update`, token.ID))
+	if err != nil {
+		return SessionToken{}, Session{}, fmt.Errorf("lock session token: %w", err)
+	}
+	if token.Status == SessionTokenStatusActive && session.Status == SessionStatusActive && session.AccessTokenHash == accessTokenHash {
+		return token, session, nil
+	}
+	if err := markTokenReuse(ctx, db, token.UserSessionID, token.ID); err != nil {
+		return SessionToken{}, Session{}, fmt.Errorf("mark session token reuse: %w", err)
+	}
+	if session.Status != SessionStatusActive {
+		return token, session, errors.Join(ErrAccessTokenReused, errSessionAlreadyEnded)
+	}
+	return token, session, ErrAccessTokenReused
+}
+
 func (r Repository) CreateOIDCState(ctx context.Context, params CreateOIDCStateParams) (OIDCLoginState, error) {
 	if params.ID == "" {
 		id, err := storage.NewUUID()
@@ -697,6 +737,50 @@ returning id, state_hash, nonce, code_verifier_encrypted,
 		return OIDCLoginState{}, fmt.Errorf("consume oidc login state: %w", err)
 	}
 	return state, nil
+}
+
+// deleteExpiredOIDCHandoffs deletes up to limit expired handoffs and returns
+// their number.
+func deleteExpiredOIDCHandoffs(ctx context.Context, db storage.DBTX, limit int) (int64, error) {
+	tag, err := db.Exec(ctx, `
+with expired as (
+    select id
+    from oidc_login_handoffs
+    where expires_at <= now()
+    limit $1
+    for update skip locked
+)
+delete from oidc_login_handoffs
+where id in (select id from expired)`, limit)
+	if err != nil {
+		return 0, fmt.Errorf("delete expired oidc login handoffs: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
+// deleteExpiredOIDCStates deletes up to limit expired states and returns their
+// number. It keeps a state whose handoff still exists.
+func deleteExpiredOIDCStates(ctx context.Context, db storage.DBTX, limit int) (int64, error) {
+	tag, err := db.Exec(ctx, `
+with expired as (
+    select state.id
+    from oidc_login_states state
+    -- A callback can still wait for the provider with a state that expired now.
+    where state.expires_at <= now() - interval '1 minute'
+      and not exists (
+        select 1
+        from oidc_login_handoffs handoff
+        where handoff.oidc_login_state_id = state.id
+    )
+    limit $1
+    for update of state skip locked
+)
+delete from oidc_login_states
+where id in (select id from expired)`, limit)
+	if err != nil {
+		return 0, fmt.Errorf("delete expired oidc login states: %w", err)
+	}
+	return tag.RowsAffected(), nil
 }
 
 func (r Repository) CreateOIDCHandoff(ctx context.Context, params CreateOIDCHandoffParams) (OIDCLoginHandoff, error) {

@@ -88,6 +88,9 @@ type LogConfig struct {
 
 type WorkersConfig struct {
 	Concurrency int
+	// MaxNewCertificatesPerApplicationPerDay is the number of certificates that
+	// one application may create in 24 hours. 0 means no limit.
+	MaxNewCertificatesPerApplicationPerDay int
 }
 
 type APIConfig struct {
@@ -214,7 +217,8 @@ type rawLog struct {
 }
 
 type rawWorkers struct {
-	Concurrency *int `yaml:"concurrency"`
+	Concurrency                            *int `yaml:"concurrency"`
+	MaxNewCertificatesPerApplicationPerDay *int `yaml:"max_new_certificates_per_application_per_day"`
 }
 
 type rawAPI struct {
@@ -348,7 +352,7 @@ func normalize(raw rawConfig, path string, env func(string) (string, bool)) (*Co
 			SyncIntervalSeconds: 300,
 		},
 		Log:     LogConfig{Level: "info"},
-		Workers: WorkersConfig{Concurrency: 4},
+		Workers: WorkersConfig{Concurrency: 4, MaxNewCertificatesPerApplicationPerDay: 1000},
 		API:     APIConfig{DefaultRetryAfterSeconds: 10},
 		ACME:    ACMEConfig{OrderTimeoutSeconds: 600},
 		DNS: DNSConfig{
@@ -405,7 +409,7 @@ func normalize(raw rawConfig, path string, env func(string) (string, bool)) (*Co
 		if err != nil {
 			return nil, fieldError("http.trusted_proxy_cidrs", "must contain valid CIDRs")
 		}
-		cfg.HTTP.TrustedProxyCIDRs = append(cfg.HTTP.TrustedProxyCIDRs, prefix.Masked())
+		cfg.HTTP.TrustedProxyCIDRs = append(cfg.HTTP.TrustedProxyCIDRs, unmapPrefix(prefix).Masked())
 	}
 
 	host, err := normalizeHostname(raw.Server.PublicHostname)
@@ -467,6 +471,12 @@ func normalize(raw rawConfig, path string, env func(string) (string, bool)) (*Co
 
 	if err := positiveInt("workers.concurrency", raw.Workers.Concurrency, &cfg.Workers.Concurrency); err != nil {
 		return nil, err
+	}
+	if limit := raw.Workers.MaxNewCertificatesPerApplicationPerDay; limit != nil {
+		if *limit < 0 {
+			return nil, fieldError("workers.max_new_certificates_per_application_per_day", "must not be negative")
+		}
+		cfg.Workers.MaxNewCertificatesPerApplicationPerDay = *limit
 	}
 	if err := positiveInt("api.default_retry_after_seconds", raw.API.DefaultRetryAfterSeconds, &cfg.API.DefaultRetryAfterSeconds); err != nil {
 		return nil, err
@@ -625,6 +635,17 @@ func validateListenAddr(value string) error {
 		return errors.New("must use a numeric port from 0 to 65535")
 	}
 	return nil
+}
+
+// unmapPrefix returns the IPv4 form of an IPv4-mapped IPv6 prefix such as
+// ::ffff:192.0.2.0/120. The server compares the prefixes with addresses in the
+// IPv4 form, which a mapped prefix never contains.
+func unmapPrefix(prefix netip.Prefix) netip.Prefix {
+	const mappedBits = 96
+	if prefix.Addr().Is4In6() && prefix.Bits() >= mappedBits {
+		return netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-mappedBits)
+	}
+	return prefix
 }
 
 func positiveInt(field string, raw *int, target *int) error {

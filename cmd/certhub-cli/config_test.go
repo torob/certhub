@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -153,6 +154,22 @@ func TestBuildPlanRejectsMixedShapesAndNormalizes(t *testing.T) {
 	cfg.Domains = []string{"api.example.com"}
 	if _, err := BuildPlan(cfg); err == nil {
 		t.Fatalf("BuildPlan accepted mixed shorthand and certificates")
+	}
+}
+
+// The server refuses a certificate with more than 100 names. That is an error of
+// one entry, and the other entries of the host must still sync.
+func TestBuildPlanLeavesTheNumberOfNamesToTheServer(t *testing.T) {
+	names := make([]string, 101)
+	for i := range names {
+		names[i] = fmt.Sprintf("host-%d.example.com", i)
+	}
+	plan, err := BuildPlan(Config{
+		Certificates: []CertificateConfig{{Domains: names, OutDir: "/tls/many"}, {Domains: names[:1], OutDir: "/tls/one"}},
+		Sync:         SyncConfig{PerCertificateTimeout: time.Minute, PollInterval: time.Second},
+	})
+	if err != nil || len(plan) != 2 || len(plan[0].Criteria.Domains) != len(names) {
+		t.Fatalf("plan = %d entries, %v; want both entries", len(plan), err)
 	}
 }
 

@@ -139,7 +139,7 @@ type failingRenewalStore struct {
 	CertificateRenewalStore
 }
 
-func (failingRenewalStore) ListRenewalCandidates(context.Context, int) ([]certificates.RenewalCandidate, error) {
+func (failingRenewalStore) ListRenewalCandidatesAfter(context.Context, certificates.RenewalCursor, int, []string) ([]certificates.RenewalCandidate, error) {
 	return nil, errors.New("renewal scan failed")
 }
 

@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -33,27 +34,29 @@ const (
 
 func TestPublishAtomicPreservesCurrentOnReleaseCollision(t *testing.T) {
 	dir := t.TempDir()
-	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
-	oldMaterial := testMaterial("old.example.com", "OLD-FULLCHAIN", "OLD-KEY")
+	now := time.Now().UTC()
+	oldCert, oldKey := generateTLSPEM(t, "certhub.example.com")
+	newCert, newKey := generateTLSPEM(t, "certhub.example.com")
+	oldMaterial := testMaterial("certhub.example.com", oldCert, oldKey)
 	newMaterial := oldMaterial
-	newMaterial.FullchainPEM = "NEW-FULLCHAIN"
-	newMaterial.PrivateKeyPEM = "NEW-KEY"
+	newMaterial.FullchainPEM = newCert
+	newMaterial.PrivateKeyPEM = newKey
 
-	first, err := Publish(context.Background(), PublishOptions{OutputDir: dir, Material: oldMaterial, Now: func() time.Time { return now }})
+	first, err := Publish(context.Background(), PublishOptions{OutputDir: dir, Material: oldMaterial, Hostname: "certhub.example.com", Now: func() time.Time { return now }})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !first.Changed {
 		t.Fatalf("first publish Changed = false")
 	}
-	if _, err := Publish(context.Background(), PublishOptions{OutputDir: dir, Material: newMaterial, Now: func() time.Time { return now }}); err == nil {
+	if _, err := Publish(context.Background(), PublishOptions{OutputDir: dir, Material: newMaterial, Hostname: "certhub.example.com", Now: func() time.Time { return now }}); err == nil {
 		t.Fatalf("second publish unexpectedly succeeded despite immutable release collision")
 	}
 	currentFullchain, err := os.ReadFile(filepath.Join(dir, "current", "fullchain.pem"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(currentFullchain) != "OLD-FULLCHAIN" {
+	if string(currentFullchain) != oldCert {
 		t.Fatalf("current fullchain was overwritten: %q", string(currentFullchain))
 	}
 	keyInfo, err := os.Stat(filepath.Join(first.ReleaseDir, "privkey.pem"))
@@ -67,17 +70,18 @@ func TestPublishAtomicPreservesCurrentOnReleaseCollision(t *testing.T) {
 
 func TestPublishIdenticalMaterialIsNoop(t *testing.T) {
 	dir := t.TempDir()
-	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
-	material := testMaterial("certhub.example.com", "FULLCHAIN", "KEY")
+	now := time.Now().UTC()
+	certPEM, keyPEM := generateTLSPEM(t, "certhub.example.com")
+	material := testMaterial("certhub.example.com", certPEM, keyPEM)
 
-	first, err := Publish(context.Background(), PublishOptions{OutputDir: dir, Material: material, Now: func() time.Time { return now }})
+	first, err := Publish(context.Background(), PublishOptions{OutputDir: dir, Material: material, Hostname: "certhub.example.com", Now: func() time.Time { return now }})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !first.Changed {
 		t.Fatalf("first publish Changed = false")
 	}
-	second, err := Publish(context.Background(), PublishOptions{OutputDir: dir, Material: material, Now: func() time.Time { return now }})
+	second, err := Publish(context.Background(), PublishOptions{OutputDir: dir, Material: material, Hostname: "certhub.example.com", Now: func() time.Time { return now }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,16 +98,17 @@ func TestPublishIdenticalMaterialIsNoop(t *testing.T) {
 
 func TestPublishRepublishesWhenCurrentPEMChanges(t *testing.T) {
 	dir := t.TempDir()
-	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
-	material := testMaterial("certhub.example.com", "FULLCHAIN", "KEY")
+	now := time.Now().UTC()
+	certPEM, keyPEM := generateTLSPEM(t, "certhub.example.com")
+	material := testMaterial("certhub.example.com", certPEM, keyPEM)
 
-	if _, err := Publish(context.Background(), PublishOptions{OutputDir: dir, Material: material, Now: func() time.Time { return now }}); err != nil {
+	if _, err := Publish(context.Background(), PublishOptions{OutputDir: dir, Material: material, Hostname: "certhub.example.com", Now: func() time.Time { return now }}); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "current", "fullchain.pem"), []byte("TAMPERED"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	published, err := Publish(context.Background(), PublishOptions{OutputDir: dir, Material: material, Now: func() time.Time { return now.Add(time.Second) }})
+	published, err := Publish(context.Background(), PublishOptions{OutputDir: dir, Material: material, Hostname: "certhub.example.com", Now: func() time.Time { return now.Add(time.Second) }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,11 +119,65 @@ func TestPublishRepublishesWhenCurrentPEMChanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(currentFullchain) != "FULLCHAIN" {
-		t.Fatalf("current fullchain = %q want FULLCHAIN", string(currentFullchain))
+	if string(currentFullchain) != certPEM {
+		t.Fatalf("current fullchain = %q want %q", string(currentFullchain), certPEM)
 	}
 	if got := releaseCount(t, dir); got != 2 {
 		t.Fatalf("release count = %d want 2", got)
+	}
+}
+
+func TestPublishRefusesABadPairAndKeepsCurrent(t *testing.T) {
+	const hostname = "certhub.example.com"
+	goodCert, goodKey := generateTLSPEM(t, hostname)
+	_, otherKey := generateTLSPEM(t, hostname)
+	otherHostCert, otherHostKey := generateTLSPEM(t, "other.example.com")
+	newCert, newKey := generateTLSPEM(t, hostname)
+	now := time.Now().UTC()
+	for name, tt := range map[string]struct {
+		certPEM, keyPEM string
+		now             time.Time
+		want            string
+	}{
+		"key of another certificate": {certPEM: newCert, keyPEM: otherKey, now: now, want: "does not match tls.key_file"},
+		"malformed certificate":      {certPEM: "not a certificate", keyPEM: newKey, now: now, want: "is malformed"},
+		"malformed key":              {certPEM: newCert, keyPEM: "not a key", now: now, want: "is malformed"},
+		"wrong hostname":             {certPEM: otherHostCert, keyPEM: otherHostKey, now: now, want: "does not match server.public_hostname"},
+		"expired":                    {certPEM: newCert, keyPEM: newKey, now: now.Add(48 * time.Hour), want: "is expired"},
+		"not valid yet":              {certPEM: newCert, keyPEM: newKey, now: now.Add(-48 * time.Hour), want: "is not valid yet"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			first, err := Publish(context.Background(), PublishOptions{OutputDir: dir, Material: testMaterial(hostname, goodCert, goodKey), Hostname: hostname, Now: func() time.Time { return now }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			bad := PublishOptions{OutputDir: dir, Material: testMaterial(hostname, tt.certPEM, tt.keyPEM), Hostname: hostname, Now: func() time.Time { return tt.now }}
+			if _, err := Publish(context.Background(), bad); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("Publish() error = %v; want %q", err, tt.want)
+			}
+			if got := currentReleaseDir(dir); got != first.ReleaseDir {
+				t.Fatalf("current = %q; want %q", got, first.ReleaseDir)
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 2 || releaseCount(t, dir) != 1 {
+				t.Fatalf("output directory has files of the refused pair: %v", entries)
+			}
+
+			// Make the bad pair live without the sync. An unchanged bad pair is
+			// still not a successful sync.
+			for _, file := range publishFiles(bad.Material) {
+				if err := os.WriteFile(filepath.Join(dir, "current", file.name), file.data, file.mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if result, err := Publish(context.Background(), bad); err == nil {
+				t.Fatalf("Publish() of a live bad pair = %#v; want an error", result)
+			}
+		})
 	}
 }
 
@@ -245,7 +304,7 @@ func TestPublishThenReloadPendingTLSLoader(t *testing.T) {
 	material.ChainPEM = ""
 	material.FullchainPEM = certPEM
 	material.PrivateKeyPEM = keyPEM
-	if _, err := Publish(context.Background(), PublishOptions{OutputDir: dir, Material: material}); err != nil {
+	if _, err := Publish(context.Background(), PublishOptions{OutputDir: dir, Material: material, Hostname: "certhub.example.com"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := loader.ReloadIfChanged(); err != nil {
@@ -257,6 +316,45 @@ func TestPublishThenReloadPendingTLSLoader(t *testing.T) {
 	}
 	if loaded == nil || loaded.Leaf == nil || loaded.Leaf.DNSNames[0] != "certhub.example.com" {
 		t.Fatalf("loaded certificate = %#v", loaded)
+	}
+}
+
+func TestPublishReplacesTheInvalidPairOfAPendingTLSLoader(t *testing.T) {
+	const hostname = "certhub.example.com"
+	dir := t.TempDir()
+	oldCert, oldKey := generateTLSPEM(t, hostname)
+	if _, err := Publish(context.Background(), PublishOptions{OutputDir: dir, Material: testMaterial(hostname, oldCert, oldKey), Hostname: hostname}); err != nil {
+		t.Fatal(err)
+	}
+	_, otherKey := generateTLSPEM(t, hostname)
+	if err := os.WriteFile(filepath.Join(dir, "current", "privkey.pem"), []byte(otherKey), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loader, err := config.NewTLSCertificateLoader(&config.Config{
+		Server:          config.ServerConfig{PublicHostname: hostname},
+		TLS:             config.TLSConfig{CertFile: filepath.Join(dir, "current", "fullchain.pem"), KeyFile: filepath.Join(dir, "current", "privkey.pem")},
+		SelfCertificate: config.SelfCertificateConfig{SyncEnabled: true, OutputDir: dir},
+	})
+	if err != nil {
+		t.Fatalf("a bad pair of the sync stopped the start: %v", err)
+	}
+	if !loader.Pending() {
+		t.Fatal("loader should start pending")
+	}
+	newCert, newKey := generateTLSPEM(t, hostname)
+	published, err := Publish(context.Background(), PublishOptions{OutputDir: dir, Material: testMaterial(hostname, newCert, newKey), Hostname: hostname})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := NewService(ServiceConfig{TLSReloader: loader})
+	if err := service.reloadPublishedTLS(published); err != nil {
+		t.Fatal(err)
+	}
+	if err := loader.ReadinessError(); err != nil {
+		t.Fatalf("readiness after the sync = %v", err)
+	}
+	if _, err := loader.GetCertificate(nil); err != nil {
+		t.Fatal(err)
 	}
 }
 

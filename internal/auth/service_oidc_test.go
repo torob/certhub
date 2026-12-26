@@ -9,12 +9,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1595,6 +1597,463 @@ func TestCompleteOIDCCallbackRejectsFakeCodeWithoutLocalBypass(t *testing.T) {
 	}
 	if repo.createdHandoff {
 		t.Fatalf("fake OIDC code created a handoff")
+	}
+}
+
+// oidcTestProvider accepts every authorization code. onToken can replace the
+// answer of the token endpoint.
+type oidcTestProvider struct {
+	*httptest.Server
+	email          string
+	nonce          string
+	onToken        func(http.ResponseWriter) bool
+	discoveryCalls atomic.Int32
+	tokenCalls     atomic.Int32
+}
+
+func newOIDCTestProvider(t *testing.T) *oidcTestProvider {
+	t.Helper()
+	signingKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const kid = "provider-key"
+	provider := &oidcTestProvider{}
+	provider.Server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			provider.discoveryCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"issuer": provider.URL, "authorization_endpoint": provider.URL + "/authorize",
+				"token_endpoint": provider.URL + "/token", "jwks_uri": provider.URL + "/jwks",
+			})
+		case "/token":
+			provider.tokenCalls.Add(1)
+			if provider.onToken != nil && provider.onToken(w) {
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{"id_token": signedOIDCTestToken(t, signingKey, kid, map[string]any{
+				"iss": provider.URL, "sub": "subject-" + provider.email, "aud": "certhub-web", "nonce": provider.nonce,
+				"exp": time.Now().Add(time.Hour).Unix(), "email": provider.email, "email_verified": true,
+			})})
+		case "/jwks":
+			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{{
+				"kty": "RSA", "kid": kid, "use": "sig", "alg": "RS256",
+				"n": base64.RawURLEncoding.EncodeToString(signingKey.N.Bytes()),
+				"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(signingKey.E)).Bytes()),
+			}}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(provider.Close)
+	return provider
+}
+
+func (p *oidcTestProvider) service(t *testing.T, repo SessionRepository, userRepo UserRepository, auditRepo AuditRepository, db storage.Beginner) *Service {
+	t.Helper()
+	return NewService(ServiceConfig{
+		AuthRepository: repo, UserRepository: userRepo, AuditRepository: auditRepo, KeySet: passwordResetTestKeys(t), Storage: db,
+		Config: config.AuthConfig{
+			UserAccessTokenTTLSeconds: 300, UserSessionTTLSeconds: 3600,
+			OIDC: config.OIDCConfig{Enabled: true, IssuerURL: p.URL, ClientID: "certhub-web", RedirectURL: "https://certhub.example.com/v1/auth/oidc/callback"},
+		},
+		HTTPClient:  p.Client(),
+		RetryPolicy: netretry.Policy{MaxAttempts: 5, InitialBackoff: time.Millisecond, MaxBackoff: time.Millisecond},
+	})
+}
+
+// startLogin returns the state of a new login.
+func (p *oidcTestProvider) startLogin(t *testing.T, ctx context.Context, service *Service) string {
+	t.Helper()
+	start, err := service.StartOIDCLogin(ctx, "", AuditContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorization, err := url.Parse(start.AuthorizationURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.nonce = authorization.Query().Get("nonce")
+	return authorization.Query().Get("state")
+}
+
+// The pool has one connection. The callback must release it before it writes a
+// failure event and before it calls the provider.
+func TestOIDCCallbackHoldsNoConnectionWithPostgres(t *testing.T) {
+	pool := singleConnectionPool(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	userRepo := users.NewRepository(pool)
+	id, err := storage.NewUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := userRepo.Create(ctx, users.CreateUserParams{ID: id, Email: id + "@example.com", DisplayName: "OIDC callback", Status: users.StatusActive}); err != nil {
+		t.Fatal(err)
+	}
+	provider := newOIDCTestProvider(t)
+	service := provider.service(t, NewRepository(pool), userRepo, audit.NewRepository(pool), pool)
+	for _, tc := range []struct {
+		name       string
+		email      string
+		rejectCode bool
+		wantErr    error
+		wantReason string
+	}{
+		{name: "rejected code", rejectCode: true, wantErr: ErrOIDCValidationFailed, wantReason: "oidc_validation_failed"},
+		{name: "user without an account", email: "nobody-" + id + "@example.com", wantErr: ErrOIDCUserNotProvisioned, wantReason: "user_not_provisioned"},
+		{name: "login", email: id + "@example.com"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := provider.startLogin(t, ctx, service)
+			provider.email = tc.email
+			provider.onToken = func(w http.ResponseWriter) bool {
+				requireFreeConnection(t, pool)
+				if tc.rejectCode {
+					w.WriteHeader(http.StatusBadRequest)
+				}
+				return tc.rejectCode
+			}
+			correlationID, err := storage.NewUUID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			calls := provider.tokenCalls.Load()
+			if _, err := service.CompleteOIDCCallback(ctx, "code", state, AuditContext{CorrelationID: correlationID}); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("callback: err = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr != nil {
+				assertOIDCFailureEvent(t, ctx, pool, correlationID, tc.wantReason)
+			}
+			// One state starts one login, also when this login failed.
+			if _, err := service.CompleteOIDCCallback(ctx, "code", state, AuditContext{}); !errors.Is(err, ErrOIDCValidationFailed) {
+				t.Fatalf("second callback: err = %v", err)
+			}
+			if got := provider.tokenCalls.Load() - calls; got != 1 {
+				t.Fatalf("the state started %d token requests", got)
+			}
+		})
+	}
+	t.Run("parallel callbacks with unknown states", func(t *testing.T) {
+		results := make(chan error, 20)
+		for i := range cap(results) {
+			go func() {
+				_, err := service.CompleteOIDCCallback(ctx, "code", fmt.Sprintf("unknown-%d", i), AuditContext{SourceIP: fmt.Sprintf("203.0.113.%d", i)})
+				results <- err
+			}()
+		}
+		for range cap(results) {
+			if err := <-results; !errors.Is(err, ErrOIDCValidationFailed) {
+				t.Fatalf("err = %v", err)
+			}
+		}
+		requireFreeConnection(t, pool)
+	})
+}
+
+func assertOIDCFailureEvent(t *testing.T, ctx context.Context, pool *storage.Pool, correlationID, wantReason string) {
+	t.Helper()
+	var reason string
+	if err := pool.QueryRow(ctx, "select metadata->>'reason' from audit_events where correlation_id = $1 and action = 'user_login_failed'", correlationID).Scan(&reason); err != nil || reason != wantReason {
+		t.Fatalf("failure event reason = %q, %v, want %q", reason, err, wantReason)
+	}
+}
+
+func TestOIDCProviderRequestsShareOneDeadline(t *testing.T) {
+	provider := newOIDCTestProvider(t)
+	repo := &oidcFakeRepo{}
+	service := provider.service(t, repo, repo, repo, nil)
+	service.oidcProviderTimeout = 200 * time.Millisecond
+	requireDeadline := func(call func() error) {
+		t.Helper()
+		start := time.Now()
+		if err := call(); !errors.Is(err, ErrOIDCValidationFailed) {
+			t.Fatalf("err = %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Fatalf("the provider held the login for %v", elapsed)
+		}
+	}
+	// A throttled provider can ask for a long wait before the next retry.
+	throttled := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "3600")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer throttled.Close()
+	throttledService := *service
+	throttledService.cfg.OIDC.IssuerURL = throttled.URL
+	throttledService.client = netretry.NewClient(throttled.Client(), service.retry)
+	requireDeadline(func() error {
+		_, err := throttledService.StartOIDCLogin(context.Background(), "", AuditContext{})
+		return err
+	})
+
+	released := make(chan struct{})
+	defer close(released)
+	provider.onToken = func(http.ResponseWriter) bool {
+		<-released
+		return true
+	}
+	requireDeadline(func() error {
+		_, err := service.validateOIDCCode(context.Background(), "code", "verifier", "nonce")
+		return err
+	})
+}
+
+func TestOIDCDiscoveryDocumentIsCached(t *testing.T) {
+	provider := newOIDCTestProvider(t)
+	repo := &oidcFakeRepo{}
+	service := provider.service(t, repo, repo, repo, nil)
+	discover := func(calls int) {
+		t.Helper()
+		results := make(chan error, 10)
+		for range cap(results) {
+			go func() {
+				_, err := service.cachedOIDCDiscovery(context.Background())
+				results <- err
+			}()
+		}
+		for range cap(results) {
+			if err := <-results; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := int(provider.discoveryCalls.Load()); got != calls {
+			t.Fatalf("discovery requests = %d, want %d", got, calls)
+		}
+	}
+	discover(1)
+	if _, err := service.StartOIDCLogin(context.Background(), "", AuditContext{}); err != nil {
+		t.Fatal(err)
+	}
+	discover(1)
+	if left := time.Until(service.discovery.expires); left <= 0 || left > oidcDiscoveryTTL {
+		t.Fatalf("the document stays for %v", left)
+	}
+	service.discovery.expires = time.Now()
+	discover(2)
+
+	// A caller does not wait for the request of another one longer than its
+	// own context allows.
+	service.discovery.lock <- struct{}{}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	if _, err := service.cachedOIDCDiscovery(ctx); !errors.Is(err, ErrOIDCValidationFailed) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestStartOIDCLoginDeletesExpiredLoginsWithPostgres(t *testing.T) {
+	pool := securityTestPool(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	useFastArgon2(t)
+	user := createSecurityTestUser(t, ctx, pool)
+	provider := newOIDCTestProvider(t)
+	repo := NewRepository(pool)
+	service := provider.service(t, repo, users.NewRepository(pool), audit.NewRepository(pool), pool)
+	hash := func() string {
+		t.Helper()
+		value, err := randomBase64URL(tokenSecretBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	// The rows are old, so that a batch takes them before rows of other tests.
+	const expired = "created_at = now() - interval '10 years', expires_at = now() - interval '9 years'"
+	createState := func(consumed, isExpired bool) string {
+		t.Helper()
+		state, err := repo.CreateOIDCState(ctx, CreateOIDCStateParams{
+			StateHash: hash(), Nonce: hash(), CodeVerifierEncrypted: `{"version":"1"}`,
+			ProviderCallbackURL: "https://certhub.example.com/v1/auth/oidc/callback", ExpiresAt: time.Now().Add(time.Minute),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if consumed {
+			if _, err := repo.ConsumeOIDCState(ctx, state.StateHash); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if isExpired {
+			if _, err := pool.Exec(ctx, "update oidc_login_states set "+expired+" where id = $1", state.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return state.ID
+	}
+	createHandoff := func(stateID string, isExpired bool) string {
+		t.Helper()
+		handoff, err := repo.CreateOIDCHandoff(ctx, CreateOIDCHandoffParams{HandoffHash: hash(), UserID: user.ID, OIDCLoginStateID: &stateID, ExpiresAt: time.Now().Add(time.Minute)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if isExpired {
+			if _, err := pool.Exec(ctx, "update oidc_login_handoffs set "+expired+" where id = $1", handoff.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return handoff.ID
+	}
+	var old, kept []string
+	for range 5 {
+		// A login that nobody finished, one that failed, and a complete one.
+		old = append(old, createState(false, true), createState(true, true))
+		state := createState(true, true)
+		old = append(old, state, createHandoff(state, true))
+	}
+	// A login in progress needs its handoff, although the state has expired.
+	inProgress := createState(true, true)
+	kept = append(kept, inProgress, createHandoff(inProgress, false))
+	old = append(old, createHandoff(inProgress, true))
+	kept = append(kept, createState(false, false))
+	// The callback of a state that expired just now can still wait for the
+	// provider.
+	waiting := createState(true, false)
+	if _, err := pool.Exec(ctx, "update oidc_login_states set created_at = now() - interval '10 minutes', expires_at = now() - interval '5 seconds' where id = $1", waiting); err != nil {
+		t.Fatal(err)
+	}
+	kept = append(kept, waiting)
+
+	remaining := func(ids []string) int {
+		t.Helper()
+		var count int
+		if err := pool.QueryRow(ctx, `
+select (select count(*) from oidc_login_states where id::text = any($1))
+     + (select count(*) from oidc_login_handoffs where id::text = any($1))`, ids).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	if deleted, err := deleteExpiredOIDCHandoffs(ctx, pool, 2); err != nil || deleted != 2 {
+		t.Fatalf("one batch of 2 deleted %d handoffs: %v", deleted, err)
+	}
+	if deleted, err := deleteExpiredOIDCStates(ctx, pool, 2); err != nil || deleted != 2 {
+		t.Fatalf("one batch of 2 deleted %d states: %v", deleted, err)
+	}
+	// A login start does not wait for a cleanup, and does not start a second one.
+	service.oidcCleanup.Lock()
+	provider.startLogin(t, ctx, service)
+	if remaining(old) == 0 {
+		t.Fatal("a second cleanup ran")
+	}
+	service.oidcCleanup.Unlock()
+	for range 100 {
+		provider.startLogin(t, ctx, service)
+		service.oidcCleanup.Lock() // the cleanup of this login has ended
+		service.oidcCleanup.Unlock()
+		if remaining(old) == 0 {
+			break
+		}
+	}
+	if count := remaining(old); count != 0 {
+		t.Fatalf("%d expired rows are left", count)
+	}
+	if count := remaining(kept); count != len(kept) {
+		t.Fatalf("%d of %d rows of open logins are left", count, len(kept))
+	}
+}
+
+// Two parallel first logins of one identity both succeed. Two provider accounts
+// with the same verified email must not take the link from each other.
+func TestParallelFirstOIDCLoginsWithPostgres(t *testing.T) {
+	useFastArgon2(t)
+	pool := securityTestPool(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	service := securityTestService(pool, passwordResetTestKeys(t))
+	service.tx = pool
+	for name, tc := range map[string]struct {
+		second string
+		want   error
+	}{
+		"same identity":             {second: "first-"},
+		"other identity, one email": {second: "second-", want: ErrOIDCUserNotProvisioned},
+	} {
+		t.Run(name, func(t *testing.T) {
+			user := createSecurityTestUser(t, ctx, pool)
+			claims := func(subject string) oidcClaims {
+				return oidcClaims{Issuer: "https://issuer.example.com", Subject: subject + user.ID, Email: user.Email, EmailVerified: true}
+			}
+			tx, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(context.Background())
+			if _, linked, err := securityTestService(tx, service.keys).resolveOIDCUser(ctx, claims("first-")); err != nil || !linked {
+				t.Fatalf("first login: linked=%v err=%v", linked, err)
+			}
+			second := make(chan error, 1)
+			go func() {
+				second <- service.withWriteTx(ctx, func(txsvc *Service) error {
+					_, linked, err := txsvc.resolveOIDCUser(ctx, claims(tc.second))
+					if linked {
+						return errors.New("the second login wrote the link again")
+					}
+					return err
+				})
+			}()
+			waitForBlockedQuery(t, ctx, pool, tx)
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-second; !errors.Is(err, tc.want) {
+				t.Fatalf("second login: err = %v, want %v", err, tc.want)
+			}
+			linked, err := users.NewRepository(pool).Get(ctx, user.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if linked.OIDCSubject == nil || *linked.OIDCSubject != claims("first-").Subject {
+				t.Fatalf("subject = %v", linked.OIDCSubject)
+			}
+		})
+	}
+}
+
+// The foreign key of a handoff does not wait for a change of the User, so the
+// callback must lock the User itself.
+func TestOIDCCallbackWaitsForChangeOfTheUserWithPostgres(t *testing.T) {
+	useFastArgon2(t)
+	pool := securityTestPool(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	provider := newOIDCTestProvider(t)
+	service := provider.service(t, NewRepository(pool), users.NewRepository(pool), audit.NewRepository(pool), pool)
+	user := createSecurityTestUser(t, ctx, pool)
+	provider.email = user.Email
+	if _, err := service.CompleteOIDCCallback(ctx, "code", provider.startLogin(t, ctx, service), AuditContext{}); err != nil {
+		t.Fatalf("first login: %v", err)
+	}
+	state := provider.startLogin(t, ctx, service)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	if _, err := users.NewRepository(tx).Update(ctx, user.ID, users.UpdateUserParams{Status: storage.SetString(string(users.StatusDisabled))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewRepository(tx).RevokeUserSessions(ctx, user.ID, SessionRevokedDisabledUser); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() {
+		_, err := service.CompleteOIDCCallback(ctx, "code", state, AuditContext{})
+		result <- err
+	}()
+	waitForBlockedQuery(t, ctx, pool, tx)
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; !errors.Is(err, ErrOIDCUserNotProvisioned) {
+		t.Fatalf("callback during the disable: err = %v", err)
+	}
+	var active int
+	if err := pool.QueryRow(ctx, "select count(*) from oidc_login_handoffs where user_id = $1 and status = 'active'", user.ID).Scan(&active); err != nil || active != 0 {
+		t.Fatalf("active handoffs = %d, %v", active, err)
 	}
 }
 

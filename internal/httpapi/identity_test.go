@@ -435,12 +435,24 @@ func (f *identityFakeUserRepo) GetActiveInviteByTokenHash(context.Context, strin
 	return f.invite, nil
 }
 
+func (f *identityFakeUserRepo) GetActiveInviteForUpdate(ctx context.Context, tokenHash string) (userdomain.UserInvite, error) {
+	return f.GetActiveInviteByTokenHash(ctx, tokenHash)
+}
+
 func (f *identityFakeUserRepo) SetInvitePendingSignup(context.Context, userdomain.SetInvitePendingSignupParams) (userdomain.UserInvite, error) {
 	return f.invite, nil
 }
 
 func (f *identityFakeUserRepo) ConsumeInvite(context.Context, string, string) (userdomain.UserInvite, error) {
 	return f.invite, nil
+}
+
+func (f *identityFakeUserRepo) ExpireInvitesCreatedBy(context.Context, string) error {
+	return nil
+}
+
+func (f *identityFakeUserRepo) SupersedePasswordResets(context.Context, string, bool) error {
+	return nil
 }
 
 type identityFakeAudit struct{}

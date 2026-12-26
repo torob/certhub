@@ -383,6 +383,8 @@ func newCertificateHTTPUserHandler(t *testing.T, fixture certificateHTTPFixture,
 		IssuerReader:      fixture.issuerStore,
 		AuditRepository:   auditStore,
 		KeySet:            fixture.keys,
+
+		MaxNewCertificatesPerDay: fixture.maxNewCertificatesPerDay,
 	})
 	return New(testConfig(t, ""), WithIdentityServices(authSvc, nil), WithCertificateService(certSvc)).Handler(), userToken
 }
@@ -417,6 +419,8 @@ func newCertificateHTTPAppHandler(t *testing.T, fixture certificateHTTPFixture, 
 		IssuerReader:      fixture.issuerStore,
 		AuditRepository:   auditStore,
 		KeySet:            fixture.keys,
+
+		MaxNewCertificatesPerDay: fixture.maxNewCertificatesPerDay,
 	})
 	appSvc := appdomain.NewService(appdomain.ServiceConfig{
 		Repository:      appStore,
@@ -769,6 +773,8 @@ type certificateHTTPFixture struct {
 	version     certdomain.CertificateVersion
 	certStore   *certificateHTTPCertStore
 	issuerStore *certificateHTTPIssuerStore
+	// maxNewCertificatesPerDay is the limit of the certificate service.
+	maxNewCertificatesPerDay int
 }
 
 func newCertificateHTTPFixture(t *testing.T) certificateHTTPFixture {
@@ -862,6 +868,11 @@ type certificateHTTPCertStore struct {
 	summary           certdomain.Summary
 	deleteParams      certdomain.DeleteCertificateParams
 	deleteErr         error
+	// inactiveToken makes the second check of the application token fail.
+	inactiveToken   bool
+	tokenActor      certdomain.ApplicationActor
+	newCertificates int
+	noCertificates  bool
 }
 
 func (s *certificateHTTPCertStore) CreateOrReuse(_ context.Context, params certdomain.CreateOrReuseCertificateParams) (certdomain.Certificate, error) {
@@ -884,6 +895,9 @@ func (s *certificateHTTPCertStore) UpdateEnabled(_ context.Context, params certd
 
 func (s *certificateHTTPCertStore) List(_ context.Context, params certdomain.ListCertificatesParams) ([]certdomain.Certificate, error) {
 	s.listParams = params
+	if s.noCertificates {
+		return nil, nil
+	}
 	return []certdomain.Certificate{s.cert}, nil
 }
 
@@ -923,6 +937,27 @@ func (s *certificateHTTPCertStore) GetVersion(context.Context, string) (certdoma
 
 func (s *certificateHTTPCertStore) GetLatestValidMaterial(context.Context, string) (certdomain.CertificateVersion, error) {
 	return s.version, nil
+}
+
+func (s *certificateHTTPCertStore) GetLatestValidMaterialForToken(_ context.Context, _ string, actor certdomain.ApplicationActor) (certdomain.CertificateVersion, error) {
+	s.tokenActor = actor
+	if s.inactiveToken {
+		return certdomain.CertificateVersion{}, storage.ErrNoRows
+	}
+	return s.version, nil
+}
+
+func (s *certificateHTTPCertStore) ApplicationTokenActive(_ context.Context, actor certdomain.ApplicationActor) (bool, error) {
+	s.tokenActor = actor
+	return !s.inactiveToken, nil
+}
+
+func (s *certificateHTTPCertStore) LockApplication(context.Context, string) error {
+	return nil
+}
+
+func (s *certificateHTTPCertStore) CountNewCertificates(_ context.Context, _ string, limit int) (int, error) {
+	return min(s.newCertificates, limit), nil
 }
 
 func (s *certificateHTTPCertStore) CreateIssuingVersion(context.Context, certdomain.CreateIssuingVersionParams) (certdomain.CertificateVersion, error) {

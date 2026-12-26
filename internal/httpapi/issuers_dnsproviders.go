@@ -674,11 +674,11 @@ func singleResourcePathPart(p, prefix string) (string, bool) {
 }
 
 func issuerActor(current auth.AuthenticatedUser) issuerdomain.Actor {
-	return issuerdomain.Actor{ID: current.User.ID, GlobalRole: current.User.GlobalRole}
+	return issuerdomain.Actor{ID: current.User.ID, GlobalRole: current.User.GlobalRole, SessionID: current.Session.ID}
 }
 
 func dnsActor(current auth.AuthenticatedUser) dnsdomain.Actor {
-	return dnsdomain.Actor{ID: current.User.ID, GlobalRole: current.User.GlobalRole}
+	return dnsdomain.Actor{ID: current.User.ID, GlobalRole: current.User.GlobalRole, SessionID: current.Session.ID}
 }
 
 func issuerAuditContext(reqctx RequestContext) issuerdomain.AuditContext {

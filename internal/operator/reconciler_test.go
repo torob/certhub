@@ -3,6 +3,7 @@ package operator
 import (
 	"context"
 	stderrors "errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/torob/certhub/pkg/certcriteria"
 	"github.com/torob/certhub/pkg/certhubclient"
 	certerrors "github.com/torob/certhub/pkg/errors"
 	"github.com/torob/certhub/pkg/material"
@@ -32,6 +34,7 @@ func TestValidateCertificateSpec(t *testing.T) {
 		{name: "bad issuer", spec: CerthubCertificateSpec{Domains: []string{"example.com"}, SecretName: "tls", Issuer: "LE"}},
 		{name: "bad policy", spec: CerthubCertificateSpec{Domains: []string{"example.com"}, SecretName: "tls", SecretDeletionPolicy: "Destroy"}},
 		{name: "trimmed string", spec: CerthubCertificateSpec{Domains: []string{" example.com"}, SecretName: "tls"}},
+		{name: "too many domains", spec: CerthubCertificateSpec{Domains: numberedDomains(certcriteria.MaxDomains + 1), SecretName: "tls"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -51,6 +54,34 @@ func TestValidateCertificateSpec(t *testing.T) {
 	}
 	if !reflect.DeepEqual(normalized.Domains, []string{"*.example.com", "www.example.com"}) {
 		t.Fatalf("domains not normalized: %#v", normalized.Domains)
+	}
+}
+
+func numberedDomains(count int) []string {
+	domains := make([]string, count)
+	for i := range domains {
+		domains[i] = fmt.Sprintf("host-%d.example.com", i)
+	}
+	return domains
+}
+
+// The server refuses more names, so the operator does not ask it.
+func TestTooManyDomainsAreReportedWithoutBackendCall(t *testing.T) {
+	kube := newFakeKube()
+	backend := &fakeBackend{}
+	cert := testCertificate()
+	cert.Spec.Domains = numberedDomains(certcriteria.MaxDomains + 1)
+
+	result, err := testReconciler(kube, backend).Reconcile(context.Background(), cert)
+	if err != nil || result.Result != "invalid" {
+		t.Fatalf("result = %#v, %v", result, err)
+	}
+	if len(backend.calls) != 0 {
+		t.Fatalf("backend calls = %v", backend.calls)
+	}
+	accepted, _ := findCondition(cert.Status, ConditionAccepted)
+	if cert.Status.Phase != PhaseFailed || accepted.Status != ConditionFalse || accepted.Message != "domains must contain at most 100 names" {
+		t.Fatalf("status = %#v", cert.Status)
 	}
 }
 
@@ -738,7 +769,7 @@ func TestReadyWithoutPriorFailureKeepsConditionList(t *testing.T) {
 			}
 			for _, line := range metricLines(reconciler.Metrics) {
 				for _, failure := range []string{ConditionAuthorizationFailed, ConditionIssuanceFailed, ConditionCertificateRevoked} {
-					if strings.Contains(line, `condition="`+failure+`"`) {
+					if strings.HasPrefix(line, "certhub_operator_condition{") && strings.Contains(line, `condition="`+failure+`"`) {
 						t.Fatalf("never-failed Certificate exports %s metric: %q", failure, line)
 					}
 				}
@@ -1268,7 +1299,7 @@ func TestRuntimeFiltersStatusOnlyWatchChanges(t *testing.T) {
 	// moves it back to a later due time for the next check.
 	dueAfter := func(eventType string, cert *CerthubCertificate) bool {
 		t.Helper()
-		sched.handleWatchEvent(context.Background(), namespacedCertificateWatchEvent{namespace: "ns", event: CertificateWatchEvent{Type: eventType, Certificate: cert}})
+		sched.handleWatchEvent(namespacedCertificateWatchEvent{namespace: "ns", event: CertificateWatchEvent{Type: eventType, Certificate: cert}})
 		entry := sched.entries["ns/gateway"]
 		if entry == nil {
 			return false
@@ -1325,8 +1356,8 @@ func TestRuntimeFiltersStatusOnlyWatchChanges(t *testing.T) {
 	if !dueAfter("ADDED", base) {
 		t.Fatal("re-created certificate was ignored after deletion")
 	}
-	if len(sched.entries) != 1 || len(sched.queue) != 1 {
-		t.Fatalf("queue size = %d/%d; want one entry", len(sched.entries), len(sched.queue))
+	if len(sched.entries) != 1 || sched.queued() != 1 {
+		t.Fatalf("queue size = %d/%d; want one entry", len(sched.entries), sched.queued())
 	}
 }
 
@@ -1363,8 +1394,8 @@ func TestRuntimeDeletedCertificatesLeaveQueueAndMetrics(t *testing.T) {
 	}
 	check := func(t *testing.T, sched *scheduler, metrics *Metrics) {
 		t.Helper()
-		if len(sched.entries) != 0 || len(sched.queue) != 0 {
-			t.Fatalf("queue size = %d/%d; want deleted Certificate removed", len(sched.entries), len(sched.queue))
+		if len(sched.entries) != 0 || sched.queued() != 0 {
+			t.Fatalf("queue size = %d/%d; want deleted Certificate removed", len(sched.entries), sched.queued())
 		}
 		if hasGatewayMetric(metrics) {
 			t.Fatalf("deleted Certificate condition metric remained: %#v", metricLines(metrics))
@@ -1373,7 +1404,7 @@ func TestRuntimeDeletedCertificatesLeaveQueueAndMetrics(t *testing.T) {
 
 	t.Run("DELETED event", func(t *testing.T) {
 		sched, _, metrics := newScheduler(t)
-		sched.handleWatchEvent(context.Background(), namespacedCertificateWatchEvent{namespace: "ns", event: CertificateWatchEvent{Type: "DELETED", Certificate: testCertificate()}})
+		sched.handleWatchEvent(namespacedCertificateWatchEvent{namespace: "ns", event: CertificateWatchEvent{Type: "DELETED", Certificate: testCertificate()}})
 		check(t, sched, metrics)
 	})
 	t.Run("periodic list", func(t *testing.T) {
@@ -1387,7 +1418,32 @@ func TestRuntimeDeletedCertificatesLeaveQueueAndMetrics(t *testing.T) {
 	t.Run("relist after expired watch", func(t *testing.T) {
 		sched, kube, metrics := newScheduler(t)
 		kube.certificates = nil
-		sched.handleWatchEvent(context.Background(), namespacedCertificateWatchEvent{namespace: "ns", event: CertificateWatchEvent{Type: WatchEventRelist}})
+		sched.handleWatchEvent(namespacedCertificateWatchEvent{namespace: "ns", event: CertificateWatchEvent{Type: WatchEventRelist}})
+		sched.resyncExpired(context.Background())
+		check(t, sched, metrics)
+	})
+	t.Run("the watch event starts the list", func(t *testing.T) {
+		sched, kube, metrics := newScheduler(t)
+		listed := make(chan struct{}, 2)
+		kube.afterListItems = func() { listed <- struct{}{} }
+		ctx, cancel := context.WithCancel(context.Background())
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			sched.runLists(ctx)
+		}()
+		<-listed // the first list, which still has the Certificate
+		kube.mu.Lock()
+		kube.certificates = nil
+		kube.mu.Unlock()
+		sched.handleWatchEvent(namespacedCertificateWatchEvent{namespace: "ns", event: CertificateWatchEvent{Type: WatchEventRelist}})
+		select {
+		case <-listed:
+		case <-time.After(5 * time.Second):
+			t.Error("the expired watch did not start a list")
+		}
+		cancel()
+		<-stopped
 		check(t, sched, metrics)
 	})
 	t.Run("not found when due", func(t *testing.T) {
@@ -1397,6 +1453,21 @@ func TestRuntimeDeletedCertificatesLeaveQueueAndMetrics(t *testing.T) {
 		sched.reconcileDue(context.Background())
 		check(t, sched, metrics)
 	})
+}
+
+// reconcileDue runs every due reconcile to its end.
+func (s *scheduler) reconcileDue(ctx context.Context) {
+	for s.dispatch(ctx) {
+		s.background.Wait()
+	}
+}
+
+func (s *scheduler) queued() int {
+	waiting := 0
+	for _, queue := range s.namespaces {
+		waiting += len(queue.waiting)
+	}
+	return waiting
 }
 
 func testScheduler(t *testing.T, runtime *Runtime, reconciler *Reconciler) (*scheduler, *time.Time) {
@@ -1589,6 +1660,7 @@ func (b *domainBackend) count(domain string) int {
 
 func TestMetricsConditionIsPerResource(t *testing.T) {
 	metrics := NewMetrics()
+	metrics.PerCertificate = true
 	a := testCertificate()
 	a.Status.Conditions = []Condition{{Type: ConditionReady, Status: ConditionTrue}}
 	b := testCertificate()
@@ -1608,6 +1680,7 @@ func TestMetricsConditionIsPerResource(t *testing.T) {
 
 func TestDeletedCertificateClearsConditionMetrics(t *testing.T) {
 	metrics := NewMetrics()
+	metrics.PerCertificate = true
 	cert := testCertificate()
 	cert.Status.Conditions = []Condition{{Type: ConditionReady, Status: ConditionTrue}}
 	metrics.SetCertificateConditions(cert)
@@ -1683,6 +1756,26 @@ func TestConfigAndBackendConstruction(t *testing.T) {
 	}
 	if backend, err := NewHTTPBackendFromConfig(cfg); err != nil || backend == nil {
 		t.Fatalf("backend construction failed: %v", err)
+	}
+}
+
+func TestPerCertificateMetricsAreOptIn(t *testing.T) {
+	load := func(value string) (Config, error) {
+		return LoadConfig(func(key string) string {
+			return map[string]string{
+				"CERTHUB_URL":                     "https://certhub.example",
+				"CERTHUB_TOKEN":                   validOperatorToken,
+				"CERTHUB_METRICS_PER_CERTIFICATE": value,
+			}[key]
+		})
+	}
+	for value, want := range map[string]bool{"": false, "false": false, "true": true} {
+		if cfg, err := load(value); err != nil || cfg.MetricsPerCertificate != want {
+			t.Fatalf("%q = %v, %v; want %v", value, cfg.MetricsPerCertificate, err, want)
+		}
+	}
+	if _, err := load("some"); err == nil {
+		t.Fatal("invalid value accepted")
 	}
 }
 
@@ -1836,6 +1929,7 @@ func TestOperatorExampleRetryConfigurationLoads(t *testing.T) {
 
 func testReconciler(kube *fakeKube, backend *fakeBackend) *Reconciler {
 	r := NewReconciler(kube, backend)
+	r.Metrics.PerCertificate = true
 	r.ResyncInterval = time.Hour
 	r.Backoff = 5 * time.Second
 	now := time.Date(2026, 6, 26, 12, 0, 0, 0, time.UTC)
@@ -1981,11 +2075,7 @@ func eventMessages(events []Event) []string {
 }
 
 func metricLines(metrics *Metrics) []string {
-	var b strings.Builder
-	req, _ := http.NewRequest(http.MethodGet, "/metrics", nil)
-	rec := &responseRecorder{header: http.Header{}, body: &b}
-	metrics.Handler().ServeHTTP(rec, req)
-	return strings.Split(strings.TrimSpace(b.String()), "\n")
+	return strings.Split(strings.TrimSpace(string(metrics.render())), "\n")
 }
 
 type responseRecorder struct {
@@ -2019,6 +2109,7 @@ type ensureResponse struct {
 }
 
 type fakeBackend struct {
+	mu          sync.Mutex
 	calls       []string
 	materials   []materialResponse
 	ensures     []ensureResponse
@@ -2026,6 +2117,8 @@ type fakeBackend struct {
 }
 
 func (f *fakeBackend) GetTLSMaterial(_ context.Context, _ certhubclient.CertificateCriteria, opts certhubclient.RequestOptions) (*material.TLSMaterial, certhubclient.ResponseMeta, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls = append(f.calls, "GetTLSMaterial")
 	f.ifNoneMatch = opts.IfNoneMatch
 	if len(f.materials) == 0 {
@@ -2037,6 +2130,8 @@ func (f *fakeBackend) GetTLSMaterial(_ context.Context, _ certhubclient.Certific
 }
 
 func (f *fakeBackend) EnsureCertificate(_ context.Context, _ certhubclient.CertificateCriteria, _ certhubclient.RequestOptions) (*certhubclient.CertificateResponse, certhubclient.ResponseMeta, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls = append(f.calls, "EnsureCertificate")
 	if len(f.ensures) == 0 {
 		return nil, certhubclient.ResponseMeta{}, stderrors.New("unexpected ensure call")
@@ -2047,6 +2142,7 @@ func (f *fakeBackend) EnsureCertificate(_ context.Context, _ certhubclient.Certi
 }
 
 type fakeKube struct {
+	mu                        sync.Mutex
 	secrets                   map[string]*Secret
 	certificates              []*CerthubCertificate
 	certificatesByNamespace   map[string][]*CerthubCertificate
@@ -2067,6 +2163,11 @@ type fakeKube struct {
 	writeErr                  error
 	deleteErr                 error
 	operations                []string
+	// secretErrs and certificateErrs fail the next reads.
+	secretErrs      []error
+	certificateErrs []error
+	// afterListItems runs before a list ends.
+	afterListItems func()
 }
 
 func newFakeKube() *fakeKube {
@@ -2074,6 +2175,13 @@ func newFakeKube() *fakeKube {
 }
 
 func (f *fakeKube) GetSecret(_ context.Context, namespace, name string) (*Secret, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.secretErrs) > 0 {
+		err := f.secretErrs[0]
+		f.secretErrs = f.secretErrs[1:]
+		return nil, err
+	}
 	secret := f.secrets[namespace+"/"+name]
 	if secret == nil {
 		return nil, ErrNotFound
@@ -2082,6 +2190,8 @@ func (f *fakeKube) GetSecret(_ context.Context, namespace, name string) (*Secret
 }
 
 func (f *fakeKube) CreateOrUpdateSecret(_ context.Context, secret *Secret) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.writeErr != nil {
 		return f.writeErr
 	}
@@ -2092,6 +2202,8 @@ func (f *fakeKube) CreateOrUpdateSecret(_ context.Context, secret *Secret) error
 }
 
 func (f *fakeKube) SetSecretOwnerReferences(_ context.Context, secret *Secret, ownerReferences []OwnerReference) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.clearOwnerReferencesErr != nil {
 		return f.clearOwnerReferencesErr
 	}
@@ -2106,6 +2218,8 @@ func (f *fakeKube) SetSecretOwnerReferences(_ context.Context, secret *Secret, o
 }
 
 func (f *fakeKube) DeleteSecret(_ context.Context, namespace, name string, expected *Secret) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if _, ok := f.secrets[namespace+"/"+name]; !ok {
 		return ErrNotFound
 	}
@@ -2124,16 +2238,32 @@ func (f *fakeKube) DeleteSecret(_ context.Context, namespace, name string, expec
 	return nil
 }
 
-func (f *fakeKube) UpdateStatus(_ context.Context, _ *CerthubCertificate) error {
+func (f *fakeKube) UpdateStatus(ctx context.Context, cert *CerthubCertificate) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	f.statusUpdates++
-	return f.statusErr
+	if f.statusErr != nil {
+		return f.statusErr
+	}
+	if stored := f.stored(cert.Metadata.Namespace, cert.Metadata.Name); stored != nil {
+		stored.Status = cloneCertificateStatus(cert.Status)
+	}
+	return nil
 }
 
 func (f *fakeKube) UpdateFinalizers(_ context.Context, cert *CerthubCertificate, finalizers []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.finalizerErr != nil {
 		return f.finalizerErr
 	}
 	cert.Metadata.Finalizers = append([]string(nil), finalizers...)
+	if stored := f.stored(cert.Metadata.Namespace, cert.Metadata.Name); stored != nil {
+		stored.Metadata.Finalizers = append([]string(nil), finalizers...)
+	}
 	if slices.Contains(finalizers, Finalizer) {
 		f.operations = append(f.operations, "finalizer:add")
 	} else {
@@ -2143,36 +2273,82 @@ func (f *fakeKube) UpdateFinalizers(_ context.Context, cert *CerthubCertificate,
 }
 
 func (f *fakeKube) EmitEvent(_ context.Context, event Event) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.events = append(f.events, event)
 	return nil
 }
 
-func (f *fakeKube) ListCertificates(_ context.Context, namespace string) ([]*CerthubCertificate, error) {
+func (f *fakeKube) ListCertificates(_ context.Context, namespace string, handle func(*CerthubCertificate)) error {
+	f.mu.Lock()
 	f.listedNamespaces = append(f.listedNamespaces, namespace)
-	if err := f.listErrors[namespace]; err != nil {
-		return nil, err
+	err := f.listErrors[namespace]
+	var items []*CerthubCertificate
+	for _, cert := range f.items(namespace) {
+		items = append(items, cloneTestCertificate(cert))
 	}
-	if f.certificatesByNamespace != nil {
-		return f.certificatesByNamespace[namespace], nil
+	f.mu.Unlock()
+	for _, cert := range items {
+		handle(cert)
 	}
-	return f.certificates, nil
+	if f.afterListItems != nil {
+		f.afterListItems()
+	}
+	return err
 }
 
 func (f *fakeKube) GetCertificate(_ context.Context, namespace, name string) (*CerthubCertificate, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.gotCertificates = append(f.gotCertificates, namespace+"/"+name)
-	items := f.certificates
-	if f.certificatesByNamespace != nil {
-		items = f.certificatesByNamespace[namespace]
+	if len(f.certificateErrs) > 0 {
+		err := f.certificateErrs[0]
+		f.certificateErrs = f.certificateErrs[1:]
+		return nil, err
 	}
-	for _, cert := range items {
-		if cert.Metadata.Namespace == namespace && cert.Metadata.Name == name {
-			return cert, nil
-		}
+	if cert := f.stored(namespace, name); cert != nil {
+		return cloneTestCertificate(cert), nil
 	}
 	return nil, ErrNotFound
 }
 
+// items and stored need f.mu.
+func (f *fakeKube) items(namespace string) []*CerthubCertificate {
+	if f.certificatesByNamespace != nil {
+		return f.certificatesByNamespace[namespace]
+	}
+	return f.certificates
+}
+
+func (f *fakeKube) stored(namespace, name string) *CerthubCertificate {
+	for _, cert := range f.items(namespace) {
+		if cert.Metadata.Namespace == namespace && cert.Metadata.Name == name {
+			return cert
+		}
+	}
+	return nil
+}
+
+// put stores the Certificate as a user would write it and returns the watch
+// event for it.
+func (f *fakeKube) put(eventType string, cert *CerthubCertificate) namespacedCertificateWatchEvent {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	namespace := cert.Metadata.Namespace
+	if f.certificatesByNamespace == nil {
+		f.certificatesByNamespace = map[string][]*CerthubCertificate{}
+	}
+	items := slices.DeleteFunc(f.certificatesByNamespace[namespace], func(other *CerthubCertificate) bool { return other.Metadata.Name == cert.Metadata.Name })
+	if eventType != "DELETED" {
+		items = append(items, cloneTestCertificate(cert))
+	}
+	f.certificatesByNamespace[namespace] = items
+	return namespacedCertificateWatchEvent{namespace: namespace, event: CertificateWatchEvent{Type: eventType, Certificate: cloneTestCertificate(cert)}}
+}
+
 func (f *fakeKube) WatchCertificateChanges(ctx context.Context, namespace string) (<-chan CertificateWatchEvent, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.watchedNamespaces = append(f.watchedNamespaces, namespace)
 	if ch := f.watchChannels[namespace]; ch != nil {
 		return ch, nil

@@ -16,7 +16,10 @@ const operatorConfigHelp = `Configuration:
   CERTHUB_URL                         required absolute https URL
   CERTHUB_TOKEN                       required Certhub Application token
   WATCH_NAMESPACES                    optional comma-separated namespace scope, empty means all namespaces
+  CERTHUB_MAX_NEW_CERTIFICATES_PER_NAMESPACE_PER_DAY
+                                      optional number of certificates that one namespace may create in 24 hours, 0 means no limit, default 500, or no limit with only one namespace
   CERTHUB_METRICS_BIND_ADDR           optional metrics/probe bind address, default :8080
+  CERTHUB_METRICS_PER_CERTIFICATE     optional boolean, export condition metrics with the namespace and name of each CerthubCertificate, default false
   CERTHUB_RESYNC_INTERVAL             optional duration, minimum 30s, default 6h
   CERTHUB_RECONCILE_BACKOFF           optional duration, default 1m
   CERTHUB_HTTP_TIMEOUT                optional backend request timeout, default 30s

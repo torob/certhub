@@ -6,7 +6,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/torob/certhub/internal/certificates"
@@ -170,9 +169,9 @@ func (s *CertificateIssuanceService) completeVaultRevocation(ctx context.Context
 	}
 	defer s.revokeVaultToken(ctx, issuer.Vault.Address, token)
 
-	// Collect failures into one message without newlines, so the job failure
-	// message stays a single line.
-	var failures []string
+	// The stored messages leave out network details. The joined error keeps
+	// them for the worker log.
+	var failures []error
 	failureCode := ""
 	for _, version := range pending {
 		certDER, err := firstCertificateDER(*version.CertPEM)
@@ -184,7 +183,7 @@ func (s *CertificateIssuanceService) completeVaultRevocation(ctx context.Context
 			code := "issuer_revocation_certificate_invalid"
 			message := failureMessage(err)
 			_, _ = s.Certificates.MarkIssuerRevocationFailed(ctx, certificates.MarkIssuerRevocationParams{CertificateVersionID: version.ID, FailureCode: code, FailureMessage: &message})
-			failures = append(failures, fmt.Sprintf("version %d: %s", version.Version, message))
+			failures = append(failures, fmt.Errorf("version %d: %w", version.Version, err))
 			failureCode = firstNonEmpty(failureCode, code)
 			continue
 		}
@@ -195,7 +194,7 @@ func (s *CertificateIssuanceService) completeVaultRevocation(ctx context.Context
 			}
 			message := failureMessage(err)
 			_, _ = s.Certificates.MarkIssuerRevocationFailed(ctx, certificates.MarkIssuerRevocationParams{CertificateVersionID: version.ID, FailureCode: code, FailureMessage: &message})
-			failures = append(failures, fmt.Sprintf("version %d: %s", version.Version, message))
+			failures = append(failures, fmt.Errorf("version %d: %w", version.Version, err))
 			// A retryable failure makes the whole job retryable.
 			if code == "vault_revocation_failed" {
 				failureCode = code
@@ -205,14 +204,14 @@ func (s *CertificateIssuanceService) completeVaultRevocation(ctx context.Context
 			continue
 		}
 		if _, err := s.Certificates.MarkIssuerRevocationSucceeded(ctx, certificates.MarkIssuerRevocationParams{CertificateVersionID: version.ID}); err != nil {
-			failures = append(failures, fmt.Sprintf("version %d: %s", version.Version, failureMessage(err)))
+			failures = append(failures, fmt.Errorf("version %d: %w", version.Version, err))
 			failureCode = "issuer_revocation_record_failed"
 		}
 	}
 	if len(failures) == 0 {
 		return nil
 	}
-	return issuanceFailure{code: failureCode, err: errors.New(strings.Join(failures, "; "))}
+	return issuanceFailure{code: failureCode, err: errors.Join(failures...)}
 }
 
 // vaultCredentials opens the sealed AppRole credentials of a vault issuer.
@@ -247,9 +246,9 @@ func vaultFailure(prefix string, err error) error {
 	return issuanceFailure{code: code, err: err}
 }
 
-// failureMessage is a redacted, single-line, bounded error message.
+// failureMessage is a public, redacted, single-line, bounded error message.
 func failureMessage(err error) string {
-	return singleLineMessage(security.RedactString(err.Error()), maxFailureMessageBytes)
+	return singleLineMessage(security.RedactString(cutErrorText(publicErrorText(err))), maxFailureMessageBytes)
 }
 
 func firstNonEmpty(values ...string) string {

@@ -22,6 +22,9 @@
 //   session (the user must log in again in this tab only).
 // - localStorage never holds a token or the channel ID.
 // - Logout is not shared: it works as before.
+// - The result of a refresh is only for the login session that started it. When
+//   the user signs out, or signs in again, while the request runs, the tab
+//   revokes the new token and does not store it.
 
 export type SyncedSession = {
   accessToken: string;
@@ -85,7 +88,9 @@ export type RefreshOutcome<S extends SyncedSession> =
   // The server rejected the refresh, or the session is not usable.
   | { status: "failed" }
   // Another tab rotated the token of this tab, and no tab sent the new token.
-  | { status: "lost" };
+  | { status: "lost" }
+  // This tab does not have the login session of the refresh any more.
+  | { status: "ended" };
 
 export type RefreshSteps<S extends SyncedSession> = {
   // The session has an access token and it and the session are not expired.
@@ -93,6 +98,8 @@ export type RefreshSteps<S extends SyncedSession> = {
   // POST /v1/auth/refresh. Returns the session with the new access token, or
   // undefined when the server rejects the refresh.
   rotate(session: S): Promise<S | undefined>;
+  // POST /v1/auth/logout with the access token of session.
+  revoke(session: S): Promise<void>;
 };
 
 export type SessionSync<S extends SyncedSession> = {
@@ -114,6 +121,12 @@ const leaseKey = "certhub.session.refresh-lease";
 
 export function newSessionLineage(randomID: () => string): Required<Pick<SyncedSession, "syncId" | "channelId" | "generation">> {
   return { syncId: randomID(), channelId: randomID(), generation: 0 };
+}
+
+// True when the stored session of a tab is still the login session of session:
+// the user did not sign out or sign in again.
+export function isSameLogin<S extends SyncedSession>(stored: S | undefined, session: Pick<SyncedSession, "syncId">): stored is S {
+  return Boolean(stored?.accessToken) && stored?.syncId === session.syncId;
 }
 
 export function createSessionSync<S extends SyncedSession>(store: SessionStore<S>, env: SessionSyncEnv): SessionSync<S> {
@@ -303,24 +316,30 @@ export function createSessionSync<S extends SyncedSession>(store: SessionStore<S
       waiters.clear();
     },
     refresh(session, steps) {
-      // The token to replace. Keep a copy: while this tab waits for the lock,
-      // the caller can copy an adopted token into the session object
-      // (lib/session.ts copyLatestSession), and then that token would be rotated again.
+      // The token to replace and its login session. Keep copies: while this tab
+      // waits for the lock, the caller can copy an adopted token into the session
+      // object (lib/session.ts copyLatestSession), and then that token would be
+      // rotated again.
       const tokenToReplace = session.accessToken;
+      const login = { syncId: session.syncId };
       return exclusive(async (): Promise<RefreshOutcome<S>> => {
         // The stored session of this tab has the newest token and generation.
-        const latest = store.load();
-        const current = latest?.accessToken ? latest : session;
+        const current = store.load();
+        if (!isSameLogin(current, login)) return { status: "ended" };
         // An earlier refresh of this tab, or another tab, replaced the token.
         if (current.accessToken !== tokenToReplace && steps.usable(current)) return { status: "adopted", session: current };
-        if (!current.accessToken || !steps.usable(current)) return { status: "failed" };
+        if (!steps.usable(current)) return { status: "failed" };
         if (current.syncId && await newestGeneration(current) > generationOf(current)) {
           // Another tab rotated this token. Sending it again revokes the session.
           const newer = await requestNewer(current);
-          if (!newer) return { status: "lost" };
+          if (!newer) return { status: isSameLogin(store.load(), login) ? "lost" : "ended" };
           return steps.usable(newer) ? { status: "adopted", session: newer } : { status: "failed" };
         }
         const rotated = await steps.rotate(current);
+        if (!isSameLogin(store.load(), login)) {
+          if (rotated) await steps.revoke(rotated).catch(() => undefined);
+          return { status: "ended" };
+        }
         if (!rotated) return { status: "failed" };
         const next = { ...rotated, generation: generationOf(current) + 1 };
         store.save(next);

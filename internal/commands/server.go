@@ -166,6 +166,9 @@ func (r ServerRunner) run(ctx context.Context, configPath string, applyMigration
 		fmt.Fprintf(r.Stderr, "tls validation failed: %s\n", security.RedactString(err.Error()))
 		return 1
 	}
+	if err := tlsLoader.ReadinessError(); err != nil {
+		fmt.Fprintf(r.Stderr, "tls certificate pending: %s\n", security.RedactString(err.Error()))
+	}
 	migrationMode := runtimeMigrationsCheckOnly
 	if applyMigrations {
 		migrationMode = runtimeMigrationsApply
@@ -177,7 +180,6 @@ func (r ServerRunner) run(ctx context.Context, configPath string, applyMigration
 	}
 	defer resources.Close()
 
-	authRepo := auth.NewRepository(resources.Storage)
 	userRepo := users.NewRepository(resources.Storage)
 	appRepo := applications.NewRepository(resources.Storage)
 	auditRepo := audit.NewRepository(resources.Storage)
@@ -211,6 +213,9 @@ func (r ServerRunner) run(ctx context.Context, configPath string, applyMigration
 		return 1
 	}
 	vaultClient := vaultpki.NewClient(vaultHTTP)
+	vaultClient.HTTP = workers.RecordRetryAfter(vaultClient.HTTP)
+	orderClient := acmedomain.NewOrderClient(acmeHTTP, cfg.OutboundHTTP.Retry)
+	orderClient.HTTPClient = workers.RecordRetryAfter(orderClient.HTTPClient)
 	appService := applications.NewService(applications.ServiceConfig{
 		Repository:      appRepo,
 		UserRepository:  userRepo,
@@ -219,24 +224,7 @@ func (r ServerRunner) run(ctx context.Context, configPath string, applyMigration
 		Config:          cfg.ApplicationToken,
 		Storage:         resources.Storage,
 	})
-	authService := auth.NewService(auth.ServiceConfig{
-		AuthRepository:  authRepo,
-		UserRepository:  userRepo,
-		AuditRepository: auditRepo,
-		KeySet:          resources.KeySet,
-		Config:          cfg.Auth,
-		Storage:         resources.Storage,
-		HTTPClient:      oidcHTTP,
-		RetryPolicy:     cfg.OutboundHTTP.Retry,
-	})
-	userService := users.NewService(users.ServiceConfig{
-		Repository:      userRepo,
-		AuditRepository: auditRepo,
-		GrantReader:     appService,
-		KeySet:          resources.KeySet,
-		Config:          cfg.Auth,
-		Storage:         resources.Storage,
-	})
+	authService, userService := newIdentityServices(cfg, resources, appService, oidcHTTP)
 	auditService := audit.NewService(audit.ServiceConfig{
 		Repository:        auditRepo,
 		ApplicationReader: appService,
@@ -249,8 +237,8 @@ func (r ServerRunner) run(ctx context.Context, configPath string, applyMigration
 		KeySet:             resources.KeySet,
 		Storage:            resources.Storage,
 	})
-	cloudflareClient := dnsproviders.NewCloudflareClient(cloudflareHTTP, cfg.OutboundHTTP.Retry)
-	arvanCloudClient := dnsproviders.NewArvanCloudClient(arvanHTTP, cfg.OutboundHTTP.Retry)
+	cloudflareClient := dnsproviders.NewCloudflareClient(workers.RecordRetryAfter(cloudflareHTTP), cfg.OutboundHTTP.Retry)
+	arvanCloudClient := dnsproviders.NewArvanCloudClient(workers.RecordRetryAfter(arvanHTTP), cfg.OutboundHTTP.Retry)
 	propagationResolvers, err := buildPropagationResolvers(cfg, outboundLogger)
 	if err != nil {
 		fmt.Fprintf(r.Stderr, "dns propagation resolver validation failed: %s\n", security.RedactString(err.Error()))
@@ -266,14 +254,7 @@ func (r ServerRunner) run(ctx context.Context, configPath string, applyMigration
 		},
 		Storage: resources.Storage,
 	})
-	certService := certificates.NewService(certificates.ServiceConfig{
-		Repository:        certRepo,
-		ApplicationReader: appRepo,
-		IssuerReader:      issuerRepo,
-		AuditRepository:   auditRepo,
-		KeySet:            resources.KeySet,
-		Storage:           resources.Storage,
-	})
+	certService := certificates.NewService(certificateServiceConfig(cfg, resources))
 	api := httpapi.New(cfg,
 		httpapi.WithReadinessChecker(resources),
 		httpapi.WithLogWriter(r.Stderr),
@@ -283,10 +264,7 @@ func (r ServerRunner) run(ctx context.Context, configPath string, applyMigration
 		httpapi.WithDNSProviderService(dnsService),
 		httpapi.WithCertificateService(certService),
 	)
-	server := &http.Server{Addr: cfg.HTTP.BindAddr, Handler: api.Handler(), ReadHeaderTimeout: 10 * time.Second}
-	if tlsLoader != nil {
-		server.TLSConfig = tlsLoader.TLSConfig()
-	}
+	server := newPublicServer(cfg, api.Handler(), tlsLoader)
 	metricsServer := newMetricsServer(cfg, api.MetricsHandler())
 
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
@@ -335,9 +313,10 @@ func (r ServerRunner) run(ctx context.Context, configPath string, applyMigration
 	issuanceWorkers, err := workers.StartCertificateIssuanceWorkers(ctx, workers.CertificateIssuanceConfig{
 		Service: &workers.CertificateIssuanceService{
 			Certificates:         certRepo,
+			Applications:         appRepo,
 			Issuers:              issuerRepo,
 			DNSProviders:         dnsRepo,
-			OrderManager:         acmedomain.NewOrderClient(acmeHTTP, cfg.OutboundHTTP.Retry),
+			OrderManager:         orderClient,
 			Vault:                vaultClient,
 			Cloudflare:           cloudflareClient,
 			ArvanCloud:           arvanCloudClient,
@@ -435,14 +414,36 @@ func (r ServerRunner) run(ctx context.Context, configPath string, applyMigration
 	}
 }
 
-// newMetricsServer returns the plain-HTTP server of the separate metrics
-// listener, or nil when http.metrics_bind_addr is not set. It never uses TLS:
-// bind it to an internal address only.
-func newMetricsServer(cfg *config.Config, handler http.Handler) *http.Server {
-	if cfg.HTTP.MetricsBindAddr == "" {
-		return nil
-	}
-	return &http.Server{Addr: cfg.HTTP.MetricsBindAddr, Handler: handler, ReadHeaderTimeout: 10 * time.Second}
+// newIdentityServices returns the auth and the users service of the server.
+// They share one limiter: a signup hashes its password in the Argon2id slots of
+// the logins, so both together stay within the memory and CPU of these slots.
+func newIdentityServices(cfg *config.Config, resources *runtimeResources, grants users.GrantLookupReader, oidcHTTP *http.Client) (*auth.Service, *users.Service) {
+	userRepo := users.NewRepository(resources.Storage)
+	auditRepo := audit.NewRepository(resources.Storage)
+	limiter := auth.NewLoginRateLimiter(auth.LoginRateLimitConfig{})
+	authService := auth.NewService(auth.ServiceConfig{
+		AuthRepository:  auth.NewRepository(resources.Storage),
+		UserRepository:  userRepo,
+		AuditRepository: auditRepo,
+		KeySet:          resources.KeySet,
+		Config:          cfg.Auth,
+		Storage:         resources.Storage,
+		HTTPClient:      oidcHTTP,
+		RetryPolicy:     cfg.OutboundHTTP.Retry,
+	}, auth.WithLoginRateLimiter(limiter))
+	userService := users.NewService(users.ServiceConfig{
+		Repository:      userRepo,
+		AuditRepository: auditRepo,
+		GrantReader:     grants,
+		KeySet:          resources.KeySet,
+		Config:          cfg.Auth,
+		Storage:         resources.Storage,
+		PasswordHasher:  limiter,
+		NewSessionRevoker: func(db storage.DBTX) users.SessionRevoker {
+			return disabledUserSessions{auth.NewRepository(db)}
+		},
+	})
+	return authService, userService
 }
 
 func buildPropagationResolvers(cfg *config.Config, outboundLogger *config.OutboundHTTPLogger) (map[dnsproviders.ProviderType]workers.TXTVisibilityChecker, error) {
@@ -584,8 +585,7 @@ type bootstrapCreateAdminOptions struct {
 	emailSet           bool
 	displayName        string
 	displayNameSet     bool
-	passwordValue      string
-	passwordFlagSet    bool
+	password           secretFlags
 	allowExistingAdmin bool
 	allowExistingSet   bool
 	interactive        bool
@@ -601,14 +601,14 @@ func (r ServerRunner) bootstrapCreateAdminCommand(exitCode *int, configPath *str
 		Run: func(cmd *cobra.Command, args []string) {
 			opts.emailSet = cmd.Flags().Changed("email")
 			opts.displayNameSet = cmd.Flags().Changed("display-name")
-			opts.passwordFlagSet = cmd.Flags().Changed("password")
+			opts.password.parsed(cmd)
 			opts.allowExistingSet = cmd.Flags().Changed("allow-existing-admin")
 			*exitCode = r.bootstrapCreateAdmin(opts)
 		},
 	}
 	cmd.Flags().StringVar(&opts.email, "email", "", "admin email")
 	cmd.Flags().StringVar(&opts.displayName, "display-name", "", "admin display name")
-	cmd.Flags().StringVar(&opts.passwordValue, "password", "", "admin password")
+	opts.password.register(cmd, "password", "admin password")
 	cmd.Flags().BoolVar(&opts.allowExistingAdmin, "allow-existing-admin", false, "allow creation when an active admin already exists")
 	cmd.Flags().BoolVar(&opts.interactive, "interactive", false, "run guided admin creation")
 	cmd.Flags().BoolVar(&opts.jsonOut, "json", false, "print JSON output")
@@ -626,7 +626,7 @@ func (r ServerRunner) bootstrapCreateAdmin(opts bootstrapCreateAdminOptions) int
 	if configErr != nil {
 		return r.reportBootstrapFailure(opts.jsonOut, "bootstrap failed", "invalid_request", configErr)
 	}
-	password, err := r.readBootstrapAdminPassword(opts.passwordFlagSet, opts.passwordValue, opts.jsonOut)
+	password, err := r.readBootstrapAdminPassword(opts.password, opts.jsonOut)
 	if err != nil {
 		return r.reportBootstrapFailure(opts.jsonOut, "bootstrap failed", "invalid_request", err)
 	}
@@ -656,9 +656,9 @@ func (r ServerRunner) bootstrapCreateAdmin(opts bootstrapCreateAdminOptions) int
 	})
 }
 
-func (r ServerRunner) readBootstrapAdminPassword(flagSet bool, flagValue string, jsonOut bool) (*string, error) {
-	if flagSet {
-		return &flagValue, nil
+func (r ServerRunner) readBootstrapAdminPassword(flags secretFlags, jsonOut bool) (*string, error) {
+	if selected, err := flags.read(r); err != nil || selected != nil {
+		return selected, err
 	}
 	if jsonOut || !r.canPromptSecret() {
 		return nil, nil
@@ -684,6 +684,9 @@ func (r ServerRunner) bootstrapCreateAdminInteractive(opts bootstrapCreateAdminO
 	if opts.jsonOut {
 		return r.reportBootstrapFailure(true, "bootstrap failed", "invalid_request", errors.New("interactive bootstrap does not support json output"))
 	}
+	if err := opts.password.rejectInteractive(); err != nil {
+		return r.reportBootstrapFailure(false, "bootstrap failed", "invalid_request", err)
+	}
 	if err := r.requireInteractiveTerminal(); err != nil {
 		return r.reportBootstrapFailure(false, "bootstrap failed", "interactive_tty_required", err)
 	}
@@ -699,7 +702,7 @@ func (r ServerRunner) bootstrapCreateAdminInteractive(opts bootstrapCreateAdminO
 	if err != nil {
 		return r.reportBootstrapFailure(false, "bootstrap failed", "interactive_input_failed", err)
 	}
-	passwordPtr, err := r.readBootstrapAdminPassword(opts.passwordFlagSet, opts.passwordValue, false)
+	passwordPtr, err := r.readBootstrapAdminPassword(opts.password, false)
 	if err != nil {
 		return r.reportBootstrapFailure(false, "bootstrap failed", "invalid_request", err)
 	}
@@ -856,8 +859,7 @@ type bootstrapCreateDNSProviderOptions struct {
 	typeSet      bool
 	zoneMode     string
 	zoneModeSet  bool
-	token        string
-	tokenSet     bool
+	token        secretFlags
 	interactive  bool
 	jsonOut      bool
 }
@@ -872,14 +874,14 @@ func (r ServerRunner) bootstrapCreateDNSProviderCommand(exitCode *int, configPat
 			opts.nameSet = cmd.Flags().Changed("name")
 			opts.typeSet = cmd.Flags().Changed("type")
 			opts.zoneModeSet = cmd.Flags().Changed("zone-mode")
-			opts.tokenSet = cmd.Flags().Changed("token")
+			opts.token.parsed(cmd)
 			*exitCode = r.bootstrapCreateDNSProvider(opts)
 		},
 	}
 	cmd.Flags().StringVar(&opts.name, "name", "", "DNS provider machine name")
 	cmd.Flags().StringVar(&opts.providerType, "type", "", "provider type")
 	cmd.Flags().StringVar(&opts.zoneMode, "zone-mode", "", "zone mode")
-	cmd.Flags().StringVar(&opts.token, "token", "", "DNS provider API token")
+	opts.token.register(cmd, "token", "DNS provider API token")
 	cmd.Flags().BoolVar(&opts.interactive, "interactive", false, "run guided DNS provider creation")
 	cmd.Flags().BoolVar(&opts.jsonOut, "json", false, "print JSON output")
 	return cmd
@@ -889,14 +891,22 @@ func (r ServerRunner) bootstrapCreateDNSProvider(opts bootstrapCreateDNSProvider
 	if opts.interactive {
 		return r.bootstrapCreateDNSProviderInteractive(opts)
 	}
-	if opts.name == "" || opts.providerType == "" || opts.zoneMode == "" || !opts.tokenSet {
+	if opts.name == "" || opts.providerType == "" || opts.zoneMode == "" || opts.token.selected() == 0 {
 		return r.reportBootstrapFailure(opts.jsonOut, "bootstrap failed", "invalid_request", errors.New("name, type, zone-mode, and token are required"))
 	}
+	token, err := opts.token.read(r)
+	if err != nil {
+		return r.reportBootstrapFailure(opts.jsonOut, "bootstrap failed", "invalid_request", err)
+	}
+	return r.createBootstrapDNSProvider(opts, *token)
+}
+
+func (r ServerRunner) createBootstrapDNSProvider(opts bootstrapCreateDNSProviderOptions, token string) int {
 	resolvedConfigPath, err := resolveServerConfigPath(*opts.configPath)
 	if err != nil {
 		return r.reportBootstrapFailure(opts.jsonOut, "bootstrap failed", "invalid_request", err)
 	}
-	credentials, err := dnsProviderTokenCredentials(opts.providerType, opts.token)
+	credentials, err := dnsProviderTokenCredentials(opts.providerType, token)
 	if err != nil {
 		return r.reportBootstrapFailure(opts.jsonOut, "bootstrap failed", "invalid_request", err)
 	}
@@ -925,6 +935,9 @@ func (r ServerRunner) bootstrapCreateDNSProviderInteractive(opts bootstrapCreate
 	if opts.jsonOut {
 		return r.reportBootstrapFailure(true, "bootstrap failed", "invalid_request", errors.New("interactive bootstrap does not support json output"))
 	}
+	if err := opts.token.rejectInteractive(); err != nil {
+		return r.reportBootstrapFailure(false, "bootstrap failed", "invalid_request", err)
+	}
 	if err := r.requireInteractiveTerminal(); err != nil {
 		return r.reportBootstrapFailure(false, "bootstrap failed", "interactive_tty_required", err)
 	}
@@ -949,8 +962,11 @@ func (r ServerRunner) bootstrapCreateDNSProviderInteractive(opts bootstrapCreate
 	if err != nil {
 		return r.reportBootstrapFailure(false, "bootstrap failed", "interactive_input_failed", err)
 	}
-	token := opts.token
-	if !opts.tokenSet {
+	token, err := opts.token.read(r)
+	if err != nil {
+		return r.reportBootstrapFailure(false, "bootstrap failed", "invalid_request", err)
+	}
+	if token == nil {
 		prompt := "DNS provider API token: "
 		switch dnsproviders.ProviderType(providerType) {
 		case dnsproviders.ProviderTypeCloudflare:
@@ -958,18 +974,16 @@ func (r ServerRunner) bootstrapCreateDNSProviderInteractive(opts bootstrapCreate
 		case dnsproviders.ProviderTypeArvanCloud:
 			prompt = "ArvanCloud API key: "
 		}
-		token, err = r.promptSecret(prompt)
+		prompted, err := r.promptSecret(prompt)
 		if err != nil {
 			return r.reportBootstrapFailure(false, "bootstrap failed", "interactive_input_failed", err)
 		}
+		token = &prompted
 	}
 	opts.name = name
 	opts.providerType = providerType
 	opts.zoneMode = zoneMode
-	opts.token = token
-	opts.tokenSet = true
-	opts.interactive = false
-	return r.bootstrapCreateDNSProvider(opts)
+	return r.createBootstrapDNSProvider(opts, *token)
 }
 
 type bootstrapAddDNSProviderZoneOptions struct {
@@ -1406,6 +1420,17 @@ func (r ServerRunner) reportBootstrapFailure(jsonOut bool, prefix, code string, 
 	return 1
 }
 
+// disabledUserSessions lets the users service end sessions, because the users
+// package cannot import auth.
+type disabledUserSessions struct {
+	repo auth.Repository
+}
+
+func (s disabledUserSessions) RevokeDisabledUserSessions(ctx context.Context, userID string) error {
+	_, err := s.repo.RevokeUserSessions(ctx, userID, auth.SessionRevokedDisabledUser)
+	return err
+}
+
 type bootstrapServices struct {
 	resources *runtimeResources
 	users     *users.Service
@@ -1501,6 +1526,18 @@ type migrationPendingError struct {
 
 func (e migrationPendingError) Error() string {
 	return fmt.Sprintf("database migrations are pending: current_version=%d latest_version=%d pending=%d; run certhub-server migrate or start with certhub-server run --migrate", e.Status.CurrentVersion, e.Status.LatestVersion, e.Status.Pending)
+}
+
+func certificateServiceConfig(cfg *config.Config, resources *runtimeResources) certificates.ServiceConfig {
+	return certificates.ServiceConfig{
+		Repository:               certificates.NewRepository(resources.Storage),
+		ApplicationReader:        applications.NewRepository(resources.Storage),
+		IssuerReader:             issuers.NewRepository(resources.Storage),
+		AuditRepository:          audit.NewRepository(resources.Storage),
+		KeySet:                   resources.KeySet,
+		Storage:                  resources.Storage,
+		MaxNewCertificatesPerDay: cfg.Workers.MaxNewCertificatesPerApplicationPerDay,
+	}
 }
 
 func selfCertificateServiceConfig(cfg *config.Config, resources *runtimeResources, tlsLoader *config.TLSCertificateLoader, logWriter io.Writer) selfcert.ServiceConfig {

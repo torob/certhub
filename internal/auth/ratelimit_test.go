@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -298,6 +299,180 @@ func TestLoginRateLimiterVerificationSlotsRespectCancellation(t *testing.T) {
 	release()
 }
 
+func TestLoginRateLimiterBoundsWaitingVerifications(t *testing.T) {
+	limiter := NewLoginRateLimiter(LoginRateLimitConfig{MaxConcurrentVerifications: 1, MaxWaitingVerifications: 1})
+	release, err := limiter.acquireVerification(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	waiting := make(chan error, 1)
+	go func() {
+		release, err := limiter.acquireVerification(context.Background())
+		if err == nil {
+			release()
+		}
+		waiting <- err
+	}()
+	waitForLimiter(t, func() bool { return limiter.verify.waiting.Load() == 1 })
+
+	_, err = limiter.acquireVerification(context.Background())
+	var limited *RateLimitError
+	if !errors.As(err, &limited) || limited.RetryAfterSeconds() != 1 {
+		t.Fatalf("verification above the queue limit: err = %v", err)
+	}
+	release()
+	if err := <-waiting; err != nil {
+		t.Fatalf("waiting verification: %v", err)
+	}
+	if limiter.verify.waiting.Load() != 0 {
+		t.Fatalf("waiting verifications = %d", limiter.verify.waiting.Load())
+	}
+}
+
+func TestHashPasswordUsesVerificationSlotsOneAtATime(t *testing.T) {
+	limiter := NewLoginRateLimiter(LoginRateLimitConfig{MaxConcurrentVerifications: 1, MaxWaitingVerifications: 2})
+	release, err := limiter.acquireVerification(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	results := make(chan error, maxWaitingHashes+1)
+	for range maxWaitingHashes + 1 {
+		go func() {
+			_, err := limiter.HashPassword(ctx, "correct horse battery staple")
+			results <- err
+		}()
+	}
+	// One call waits for the slot that the login holds. All others wait
+	// behind it, so the logins keep their queue.
+	waitForLimiter(t, func() bool {
+		return limiter.verify.waiting.Load() == 1 && limiter.hash.waiting.Load() == maxWaitingHashes
+	})
+	if _, err := limiter.HashPassword(ctx, "correct horse battery staple"); !errors.Is(err, ErrIdentityServiceUnavailable) || errors.Is(err, ErrRateLimited) {
+		t.Fatalf("hash above the queue limit: err = %v", err)
+	}
+	cancel()
+	for range maxWaitingHashes + 1 {
+		if err := <-results; !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled hash: err = %v", err)
+		}
+	}
+	release()
+	hash, err := limiter.HashPassword(context.Background(), "correct horse battery staple")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if match, _, err := security.VerifyPassword("correct horse battery staple", hash); err != nil || !match {
+		t.Fatalf("hash does not match: %v", err)
+	}
+	if len(limiter.verify.slots) != 0 || len(limiter.hash.slots) != 0 {
+		t.Fatal("HashPassword kept a slot")
+	}
+}
+
+func waitForLimiter(t *testing.T, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !condition() {
+		if time.Now().After(deadline) {
+			t.Fatal("limiter did not reach the expected state")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestSourceKeyGroupsAddresses(t *testing.T) {
+	for _, tc := range []struct{ address, want string }{
+		{"203.0.113.7", "203.0.113.7"},
+		{"::ffff:203.0.113.7", "203.0.113.7"},
+		{"2001:db8:1:2::1", "2001:db8:1:2::/64"},
+		{"2001:db8:1:2:ffff:ffff:ffff:ffff", "2001:db8:1:2::/64"},
+		{"2001:db8:1:3::1", "2001:db8:1:3::/64"},
+		{"fe80::1%eth0", "fe80::/64"},
+		{"", ""},
+	} {
+		if got := sourceKey(tc.address); got != tc.want {
+			t.Errorf("sourceKey(%q) = %q, want %q", tc.address, got, tc.want)
+		}
+	}
+}
+
+// useFastArgon2 makes password hashes cheap for tests that need many of them.
+func useFastArgon2(t *testing.T) {
+	t.Helper()
+	current := security.CurrentPasswordParams
+	security.CurrentPasswordParams.MemoryKiB = 64
+	security.CurrentPasswordParams.Iterations = 1
+	t.Cleanup(func() { security.CurrentPasswordParams = current })
+}
+
+// slowLoginRepo holds a login after the password check until resume is closed.
+// It refuses writes of an ended request, as PostgreSQL does.
+type slowLoginRepo struct {
+	*passwordFlowRepo
+	resume chan struct{}
+}
+
+func (r *slowLoginRepo) GetForUpdate(ctx context.Context, userID string) (users.User, error) {
+	<-r.resume
+	return r.passwordFlowRepo.GetForUpdate(ctx, userID)
+}
+
+func (r *slowLoginRepo) CreateSession(ctx context.Context, params CreateSessionParams) (Session, error) {
+	if err := ctx.Err(); err != nil {
+		return Session{}, err
+	}
+	return r.passwordFlowRepo.CreateSession(ctx, params)
+}
+
+func TestPasswordLoginIsRefusedWhenTooManyLoginsWait(t *testing.T) {
+	keys := passwordResetTestKeys(t)
+	repo := newPasswordFlowRepo()
+	svc := NewService(newPasswordFlowService(keys, repo, false).serviceConfigForTest(), WithLoginRateLimiter(NewLoginRateLimiter(LoginRateLimitConfig{EmailIPFailureLimit: 1, MaxConcurrentVerifications: 1, MaxWaitingVerifications: 1})))
+	release, err := svc.loginLimiter.acquireVerification(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.loginLimiter.verify.waiting.Add(1)
+	params := PasswordLoginParams{Email: "nobody@example.com", Password: "wrong horse battery staple", Audit: AuditContext{SourceIP: "203.0.113.7"}}
+	if _, err := svc.PasswordLogin(context.Background(), params); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("login above the queue limit: err = %v", err)
+	}
+	if len(repo.audits) != 1 || repo.audits[0].TargetID != nil || !strings.Contains(string(repo.audits[0].Metadata), `"rate_limited"`) {
+		t.Fatalf("audit events = %+v", repo.audits)
+	}
+	svc.loginLimiter.verify.waiting.Add(-1)
+	release()
+	// The refused login checked no password, so it is not a failure.
+	if _, err := svc.PasswordLogin(context.Background(), params); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("login after the queue drained: err = %v", err)
+	}
+}
+
+func TestPasswordLoginReplacesWeakHash(t *testing.T) {
+	const password = "correct horse battery staple"
+	current := security.CurrentPasswordParams
+	security.CurrentPasswordParams.Iterations--
+	weak, err := security.HashPassword(password)
+	security.CurrentPasswordParams = current
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := users.User{ID: "12345678-1234-4234-9234-123456789abc", Email: "admin@example.com", GlobalRole: users.GlobalRoleAdmin, Status: users.StatusActive, PasswordHash: &weak}
+	for _, twoFARequired := range []bool{false, true} {
+		repo := newPasswordFlowRepo(user)
+		svc := newPasswordFlowService(passwordResetTestKeys(t), repo, twoFARequired)
+		if _, err := svc.PasswordLogin(context.Background(), PasswordLoginParams{Email: user.Email, Password: password}); err != nil {
+			t.Fatal(err)
+		}
+		match, needsRehash, err := security.VerifyPassword(password, *repo.users[user.ID].PasswordHash)
+		if err != nil || !match || needsRehash {
+			t.Fatalf("2fa_required=%v: stored hash match=%v weak=%v err=%v", twoFARequired, match, needsRehash, err)
+		}
+	}
+}
+
 func TestNewLoginRateLimiterDefaults(t *testing.T) {
 	limiter := NewLoginRateLimiter(LoginRateLimitConfig{})
 	if limiter.cfg.EmailIPFailureLimit != 5 || limiter.cfg.IPFailureLimit != 50 || limiter.cfg.Window != 5*time.Minute || limiter.cfg.MaxKeys != 100_000 {
@@ -305,6 +480,9 @@ func TestNewLoginRateLimiterDefaults(t *testing.T) {
 	}
 	if limiter.cfg.MaxConcurrentVerifications < 1 || limiter.cfg.MaxConcurrentVerifications > maxDefaultPasswordVerifications {
 		t.Fatalf("verification slots = %d", limiter.cfg.MaxConcurrentVerifications)
+	}
+	if limiter.cfg.MaxWaitingVerifications != 16*limiter.cfg.MaxConcurrentVerifications {
+		t.Fatalf("waiting verifications = %d", limiter.cfg.MaxWaitingVerifications)
 	}
 	if NewService(ServiceConfig{}).loginLimiter == nil {
 		t.Fatal("NewService did not install a login rate limiter")

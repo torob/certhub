@@ -574,6 +574,40 @@ if ! grep -F 'image: "ghcr.io/torob/certhub-operator@sha256:aaaaaaaaaaaaaaaaaaaa
   exit 1
 fi
 
+expect_block "$default_rendered" '            - name: CERTHUB_METRICS_PER_CERTIFICATE
+              value: "false"'
+per_certificate_metrics="$tmp_dir/per-certificate-metrics.yaml"
+"$helm_bin" template test-operator "$chart" \
+  --namespace certhub \
+  --values "$valid_values" \
+  --set metrics.perCertificate=true \
+  --show-only templates/deployment.yaml >"$per_certificate_metrics"
+expect_block "$per_certificate_metrics" '            - name: CERTHUB_METRICS_PER_CERTIFICATE
+              value: "true"'
+expect_template_failure non-boolean-per-certificate-metrics \
+  --set metrics.perCertificate=some
+expect_template_failure extra-env-redefines-per-certificate-metrics \
+  --set-json 'extraEnv=[{"name":"CERTHUB_METRICS_PER_CERTIFICATE","value":"true"}]'
+
+if grep -F CERTHUB_MAX_NEW_CERTIFICATES_PER_NAMESPACE_PER_DAY "$default_rendered" >/dev/null; then
+  echo "the chart must leave the default limit of new certificates to the operator" >&2
+  exit 1
+fi
+for limit in 0 2000000; do
+  creation_limit="$tmp_dir/creation-limit-$limit.yaml"
+  "$helm_bin" template test-operator "$chart" \
+    --namespace certhub \
+    --values "$valid_values" \
+    --set certhub.maxNewCertificatesPerNamespacePerDay=$limit \
+    --show-only templates/deployment.yaml >"$creation_limit"
+  expect_block "$creation_limit" "            - name: CERTHUB_MAX_NEW_CERTIFICATES_PER_NAMESPACE_PER_DAY
+              value: \"$limit\""
+done
+expect_template_failure negative-creation-limit \
+  --set certhub.maxNewCertificatesPerNamespacePerDay=-1
+expect_template_failure extra-env-redefines-creation-limit \
+  --set-json 'extraEnv=[{"name":"CERTHUB_MAX_NEW_CERTIFICATES_PER_NAMESPACE_PER_DAY","value":"1"}]'
+
 monitor_rendered="$tmp_dir/monitor.yaml"
 "$helm_bin" template test-operator "$chart" \
   --namespace certhub \

@@ -62,7 +62,6 @@ type Store interface {
 	Count(context.Context, ListApplicationsParams) (int64, error)
 	ListVisible(context.Context, string, ListApplicationsParams) ([]Application, error)
 	CountVisible(context.Context, string, ListApplicationsParams) (int64, error)
-	ListAccessibleApplicationIDs(context.Context, string) ([]string, error)
 	Update(context.Context, string, UpdateApplicationParams) (Application, error)
 	CreateToken(context.Context, CreateTokenParams) (ApplicationToken, error)
 	LookupTokenByHash(context.Context, string) (TokenIdentity, error)
@@ -103,6 +102,8 @@ type Service struct {
 	keys      *security.KeySet
 	cfg       config.ApplicationTokenConfig
 	tx        storage.Beginner
+	// writeTx is the open write transaction. It is nil outside withWriteTx.
+	writeTx storage.DBTX
 }
 
 type ServiceConfig struct {
@@ -117,6 +118,9 @@ type ServiceConfig struct {
 type Actor struct {
 	ID         string
 	GlobalRole users.GlobalRole
+	// SessionID is the login session of the request. When it is set, a write
+	// also needs that session to be still active.
+	SessionID string
 }
 
 type AuditContext struct {
@@ -271,7 +275,7 @@ func (s *Service) ListApplications(ctx context.Context, actor Actor, params List
 
 func (s *Service) CreateApplication(ctx context.Context, actor Actor, params CreateApplicationParams, auditCtx AuditContext) (ApplicationWithRole, error) {
 	var result ApplicationWithRole
-	err := s.withWriteTx(ctx, func(txsvc *Service) error {
+	err := s.withWriteTx(ctx, actor, func(txsvc *Service, actor Actor) error {
 		var err error
 		result, err = txsvc.createApplication(ctx, actor, params, auditCtx)
 		return err
@@ -340,7 +344,7 @@ func (s *Service) attachAttentionCounts(ctx context.Context, apps []Application)
 
 func (s *Service) UpdateApplication(ctx context.Context, actor Actor, applicationID string, params UpdateApplicationParams, auditCtx AuditContext) (ApplicationWithRole, error) {
 	var result ApplicationWithRole
-	err := s.withWriteTx(ctx, func(txsvc *Service) error {
+	err := s.withWriteTx(ctx, actor, func(txsvc *Service, actor Actor) error {
 		var err error
 		result, err = txsvc.updateApplication(ctx, actor, applicationID, params, auditCtx)
 		return err
@@ -349,12 +353,12 @@ func (s *Service) UpdateApplication(ctx context.Context, actor Actor, applicatio
 }
 
 func (s *Service) DeleteApplication(ctx context.Context, actor Actor, applicationID string, auditCtx AuditContext) error {
-	return s.withWriteTx(ctx, func(txsvc *Service) error {
+	return s.withWriteTx(ctx, actor, func(txsvc *Service, actor Actor) error {
 		if err := txsvc.ready(); err != nil {
 			return err
 		}
-		if !actor.admin() {
-			return ErrForbidden
+		if err := txsvc.requireAdmin(ctx, actor, applicationID); err != nil {
+			return err
 		}
 		deleted, err := txsvc.repo.DeleteApplication(ctx, applicationID)
 		if err != nil {
@@ -378,8 +382,8 @@ func (s *Service) updateApplication(ctx context.Context, actor Actor, applicatio
 	if err := s.ready(); err != nil {
 		return ApplicationWithRole{}, err
 	}
-	if !actor.admin() {
-		return ApplicationWithRole{}, ErrForbidden
+	if err := s.requireAdmin(ctx, actor, applicationID); err != nil {
+		return ApplicationWithRole{}, err
 	}
 	app, err := s.repo.Get(ctx, applicationID)
 	if err != nil {
@@ -409,7 +413,7 @@ func (s *Service) ListTokens(ctx context.Context, actor Actor, applicationID str
 	if err := s.ready(); err != nil {
 		return ListTokensResult{}, err
 	}
-	if err := s.requireManager(ctx, actor, applicationID); err != nil {
+	if _, err := s.requireManager(ctx, actor, applicationID); err != nil {
 		return ListTokensResult{}, err
 	}
 	opts, err := storage.NormalizeListOptions(params.ListOptions)
@@ -430,7 +434,7 @@ func (s *Service) ListTokens(ctx context.Context, actor Actor, applicationID str
 
 func (s *Service) CreateToken(ctx context.Context, actor Actor, applicationID string, params CreateTokenServiceParams, auditCtx AuditContext) (CreateTokenResult, error) {
 	var result CreateTokenResult
-	err := s.withWriteTx(ctx, func(txsvc *Service) error {
+	err := s.withWriteTx(ctx, actor, func(txsvc *Service, actor Actor) error {
 		var err error
 		result, err = txsvc.createToken(ctx, actor, applicationID, params, auditCtx)
 		return err
@@ -474,14 +478,14 @@ func (s *Service) createToken(ctx context.Context, actor Actor, applicationID st
 }
 
 func (s *Service) RevokeToken(ctx context.Context, actor Actor, applicationID, tokenID string, auditCtx AuditContext) error {
-	return s.withWriteTx(ctx, func(txsvc *Service) error {
+	return s.withWriteTx(ctx, actor, func(txsvc *Service, actor Actor) error {
 		return txsvc.revokeToken(ctx, actor, applicationID, tokenID, auditCtx)
 	})
 }
 
 func (s *Service) RotateToken(ctx context.Context, actor Actor, applicationID, tokenID string, params CreateTokenServiceParams, auditCtx AuditContext) (RotateTokenResult, error) {
 	var result RotateTokenResult
-	err := s.withWriteTx(ctx, func(txsvc *Service) error {
+	err := s.withWriteTx(ctx, actor, func(txsvc *Service, actor Actor) error {
 		var err error
 		result, err = txsvc.rotateToken(ctx, actor, applicationID, tokenID, params, auditCtx)
 		return err
@@ -548,7 +552,7 @@ func (s *Service) ListDomainScopes(ctx context.Context, actor Actor, application
 	if err := s.ready(); err != nil {
 		return ListDomainScopesResult{}, err
 	}
-	if err := s.requireManager(ctx, actor, applicationID); err != nil {
+	if _, err := s.requireManager(ctx, actor, applicationID); err != nil {
 		return ListDomainScopesResult{}, err
 	}
 	normalized, err := storage.NormalizeListOptions(opts)
@@ -568,7 +572,7 @@ func (s *Service) ListDomainScopes(ctx context.Context, actor Actor, application
 
 func (s *Service) CreateDomainScope(ctx context.Context, actor Actor, applicationID, value string, auditCtx AuditContext) (DomainScope, error) {
 	var result DomainScope
-	err := s.withWriteTx(ctx, func(txsvc *Service) error {
+	err := s.withWriteTx(ctx, actor, func(txsvc *Service, actor Actor) error {
 		var err error
 		result, err = txsvc.createDomainScope(ctx, actor, applicationID, value, auditCtx)
 		return err
@@ -582,8 +586,8 @@ func (s *Service) createDomainScope(ctx context.Context, actor Actor, applicatio
 	}
 	// Domain scopes authorize use of the server's shared DNS credentials.
 	// Application managers must not be able to expand that authorization.
-	if !actor.admin() {
-		return DomainScope{}, ErrForbidden
+	if err := s.requireAdmin(ctx, actor, applicationID); err != nil {
+		return DomainScope{}, err
 	}
 	app, err := s.requireMutableManager(ctx, actor, applicationID)
 	if err != nil {
@@ -608,7 +612,7 @@ func (s *Service) createDomainScope(ctx context.Context, actor Actor, applicatio
 }
 
 func (s *Service) DeleteDomainScope(ctx context.Context, actor Actor, applicationID, scopeID string, auditCtx AuditContext) error {
-	return s.withWriteTx(ctx, func(txsvc *Service) error {
+	return s.withWriteTx(ctx, actor, func(txsvc *Service, actor Actor) error {
 		return txsvc.deleteDomainScope(ctx, actor, applicationID, scopeID, auditCtx)
 	})
 }
@@ -617,8 +621,8 @@ func (s *Service) deleteDomainScope(ctx context.Context, actor Actor, applicatio
 	if err := s.ready(); err != nil {
 		return err
 	}
-	if !actor.admin() {
-		return ErrForbidden
+	if err := s.requireAdmin(ctx, actor, applicationID); err != nil {
+		return err
 	}
 	app, err := s.requireMutableManager(ctx, actor, applicationID)
 	if err != nil {
@@ -640,7 +644,7 @@ func (s *Service) ListGrants(ctx context.Context, actor Actor, applicationID str
 	if err := s.ready(); err != nil {
 		return ListGrantsResult{}, err
 	}
-	if err := s.requireManager(ctx, actor, applicationID); err != nil {
+	if _, err := s.requireManager(ctx, actor, applicationID); err != nil {
 		return ListGrantsResult{}, err
 	}
 	normalized, err := storage.NormalizeListOptions(opts)
@@ -664,7 +668,7 @@ func (s *Service) ListGrants(ctx context.Context, actor Actor, applicationID str
 
 func (s *Service) UpsertGrant(ctx context.Context, actor Actor, applicationID, userID string, role GrantRole, auditCtx AuditContext) (UpsertGrantResult, error) {
 	var result UpsertGrantResult
-	err := s.withWriteTx(ctx, func(txsvc *Service) error {
+	err := s.withWriteTx(ctx, actor, func(txsvc *Service, actor Actor) error {
 		var err error
 		result, err = txsvc.upsertGrant(ctx, actor, applicationID, userID, role, auditCtx)
 		return err
@@ -674,6 +678,9 @@ func (s *Service) UpsertGrant(ctx context.Context, actor Actor, applicationID, u
 
 func (s *Service) upsertGrant(ctx context.Context, actor Actor, applicationID, userID string, role GrantRole, auditCtx AuditContext) (UpsertGrantResult, error) {
 	if err := s.ready(); err != nil {
+		return UpsertGrantResult{}, err
+	}
+	if err := s.lockGrants(ctx, actor, applicationID, userID); err != nil {
 		return UpsertGrantResult{}, err
 	}
 	app, err := s.requireMutableManager(ctx, actor, applicationID)
@@ -714,13 +721,16 @@ func (s *Service) upsertGrant(ctx context.Context, actor Actor, applicationID, u
 }
 
 func (s *Service) DeleteGrant(ctx context.Context, actor Actor, applicationID, userID string, auditCtx AuditContext) error {
-	return s.withWriteTx(ctx, func(txsvc *Service) error {
+	return s.withWriteTx(ctx, actor, func(txsvc *Service, actor Actor) error {
 		return txsvc.deleteGrant(ctx, actor, applicationID, userID, auditCtx)
 	})
 }
 
 func (s *Service) deleteGrant(ctx context.Context, actor Actor, applicationID, userID string, auditCtx AuditContext) error {
 	if err := s.ready(); err != nil {
+		return err
+	}
+	if err := s.lockGrants(ctx, actor, applicationID, userID); err != nil {
 		return err
 	}
 	app, err := s.requireMutableManager(ctx, actor, applicationID)
@@ -749,17 +759,29 @@ func (s *Service) deleteGrant(ctx context.Context, actor Actor, applicationID, u
 	})
 }
 
-func (s *Service) withWriteTx(ctx context.Context, fn func(*Service) error) error {
+// withWriteTx runs fn in one transaction. fn gets the actor with its current
+// global role: the role in the request is from the authentication, and an admin
+// can demote or disable the User before the write.
+func (s *Service) withWriteTx(ctx context.Context, actor Actor, fn func(*Service, Actor) error) error {
 	if s.tx == nil {
-		return fn(s)
+		return fn(s, actor)
 	}
 	return storage.WithTx(ctx, s.tx, func(ctx context.Context, tx storage.Tx) error {
+		role, err := users.ReloadActor(ctx, tx, actor.ID, actor.SessionID)
+		if errors.Is(err, users.ErrActorRevoked) {
+			return ErrForbidden
+		}
+		if err != nil {
+			return err
+		}
+		actor.GlobalRole = role
 		txsvc := *s
 		txsvc.repo = NewRepository(tx)
 		txsvc.userRepo = users.NewRepository(tx)
 		txsvc.auditRepo = audit.NewRepository(tx)
 		txsvc.tx = nil
-		return fn(&txsvc)
+		txsvc.writeTx = tx
+		return fn(&txsvc, actor)
 	})
 }
 
@@ -789,11 +811,20 @@ func (s *Service) LookupUserGrant(ctx context.Context, applicationID, userID str
 	return users.LookupGrant{AlreadyGranted: true, Role: &role}, nil
 }
 
-func (s *Service) ListAccessibleApplicationIDs(ctx context.Context, userID string) ([]string, error) {
+// ApplicationGrantRole returns the role of the User's grant on the Application.
+// It is empty when the User has no grant.
+func (s *Service) ApplicationGrantRole(ctx context.Context, applicationID, userID string) (string, error) {
 	if err := s.ready(); err != nil {
-		return nil, err
+		return "", err
 	}
-	return s.repo.ListAccessibleApplicationIDs(ctx, userID)
+	grant, err := s.repo.GetGrant(ctx, applicationID, userID)
+	if errors.Is(err, storage.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return string(grant.Role), nil
 }
 
 func (s *Service) ready() error {
@@ -803,51 +834,85 @@ func (s *Service) ready() error {
 	return nil
 }
 
+// lockGrants locks the caller's grant and the grant that a grant change writes,
+// before the change reads either of them. The upsert alone does not queue for
+// the row, so without this lock a manager who repeats writes can overtake it.
+func (s *Service) lockGrants(ctx context.Context, actor Actor, applicationID, userID string) error {
+	if s.writeTx == nil {
+		return nil
+	}
+	if storage.ValidateUUID(applicationID, "application_id") != nil || storage.ValidateUUID(userID, "user_id") != nil {
+		// No row has such an ID. The later checks refuse the request.
+		return nil
+	}
+	if !actor.admin() {
+		// A caller who may not change grants locks nothing, and so cannot
+		// delay the writes of others.
+		role, err := s.ApplicationGrantRole(ctx, applicationID, actor.ID)
+		if err != nil || role != string(GrantRoleManager) {
+			return err
+		}
+	}
+	return NewRepository(s.writeTx).LockGrantsForUpdate(ctx, applicationID, actor.ID, userID)
+}
+
+// requireAdmin allows an action on one Application only to a global admin.
+func (s *Service) requireAdmin(ctx context.Context, actor Actor, applicationID string) error {
+	if actor.admin() {
+		return nil
+	}
+	if _, err := s.roleForApplication(ctx, actor, applicationID); err != nil {
+		return err
+	}
+	return ErrForbidden
+}
+
 func (s *Service) requireMutableManager(ctx context.Context, actor Actor, applicationID string) (Application, error) {
-	app, err := s.repo.Get(ctx, applicationID)
+	app, err := s.requireManager(ctx, actor, applicationID)
 	if err != nil {
-		return Application{}, ErrNotFound
+		return Application{}, err
 	}
 	if app.systemManaged() {
 		return Application{}, ErrSystemManagedResource
 	}
-	if actor.admin() {
-		return app, nil
-	}
-	grant, err := s.repo.GetGrant(ctx, applicationID, actor.ID)
+	return app, nil
+}
+
+func (s *Service) requireManager(ctx context.Context, actor Actor, applicationID string) (Application, error) {
+	role, err := s.roleForApplication(ctx, actor, applicationID)
 	if err != nil {
+		return Application{}, err
+	}
+	if !actor.admin() && role != string(GrantRoleManager) {
 		return Application{}, ErrForbidden
 	}
-	if grant.Role != GrantRoleManager {
-		return Application{}, ErrForbidden
+	app, err := s.repo.Get(ctx, applicationID)
+	if err != nil {
+		return Application{}, ErrNotFound
 	}
 	return app, nil
 }
 
-func (s *Service) requireManager(ctx context.Context, actor Actor, applicationID string) error {
-	if _, err := s.repo.Get(ctx, applicationID); err != nil {
-		return ErrNotFound
-	}
-	if actor.admin() {
-		return nil
-	}
-	grant, err := s.repo.GetGrant(ctx, applicationID, actor.ID)
-	if err != nil {
-		return ErrForbidden
-	}
-	if grant.Role != GrantRoleManager {
-		return ErrForbidden
-	}
-	return nil
-}
-
+// roleForApplication returns the role of the actor on the Application. An actor
+// without a grant gets ErrNotFound. Check the role before the state of the
+// Application: such an actor must not learn that the Application exists.
 func (s *Service) roleForApplication(ctx context.Context, actor Actor, applicationID string) (string, error) {
 	if actor.admin() {
 		return string(users.GlobalRoleAdmin), nil
 	}
-	grant, err := s.repo.GetGrant(ctx, applicationID, actor.ID)
+	if err := storage.ValidateUUID(applicationID, "application_id"); err != nil {
+		return "", ErrNotFound
+	}
+	getGrant := s.repo.GetGrant
+	if s.writeTx != nil {
+		getGrant = NewRepository(s.writeTx).GetGrantForUpdate
+	}
+	grant, err := getGrant(ctx, applicationID, actor.ID)
+	if errors.Is(err, storage.ErrNoRows) {
+		return "", ErrNotFound
+	}
 	if err != nil {
-		return "", ErrForbidden
+		return "", err
 	}
 	return string(grant.Role), nil
 }
@@ -941,6 +1006,11 @@ func trustedSourceAllowed(cidrs []string, sourceIP netip.Addr) bool {
 	}
 	for _, value := range cidrs {
 		prefix, err := netip.ParsePrefix(value)
+		// The source IP always has the IPv4 form, so a stored CIDR in the
+		// IPv4-mapped form needs it too.
+		if err == nil && prefix.Addr().Is4In6() && prefix.Bits() >= 96 {
+			prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+		}
 		if err == nil && prefix.Contains(sourceIP) {
 			return true
 		}

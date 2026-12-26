@@ -9,6 +9,12 @@ import (
 
 const DefaultKeyType = "ecdsa-p256"
 
+// MaxDomains is the highest number of names in one certificate. The server
+// stores no certificate with more names. Normalize does not check it: the CLI
+// normalizes all its entries at once, and one entry that the server refuses must
+// not stop the others.
+const MaxDomains = 100
+
 type Criteria struct {
 	Domains []string
 	KeyType string

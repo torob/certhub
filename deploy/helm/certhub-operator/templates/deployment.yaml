@@ -8,7 +8,7 @@
 {{- end -}}
 {{- $caBundleEnabled := or $caBundle.configMapName $caBundle.secretName -}}
 {{- $caBundleDir := "/etc/certhub/ca-bundle" -}}
-{{- $managedEnvNames := list "CERTHUB_URL" "CERTHUB_TOKEN" "WATCH_NAMESPACES" "CERTHUB_METRICS_BIND_ADDR" "CERTHUB_RESYNC_INTERVAL" "CERTHUB_RECONCILE_BACKOFF" "CERTHUB_HTTP_TIMEOUT" "CERTHUB_HTTP_RETRY_MAX_ATTEMPTS" "CERTHUB_HTTP_RETRY_INITIAL_BACKOFF" "CERTHUB_HTTP_RETRY_MAX_BACKOFF" -}}
+{{- $managedEnvNames := list "CERTHUB_URL" "CERTHUB_TOKEN" "WATCH_NAMESPACES" "CERTHUB_METRICS_BIND_ADDR" "CERTHUB_METRICS_PER_CERTIFICATE" "CERTHUB_MAX_NEW_CERTIFICATES_PER_NAMESPACE_PER_DAY" "CERTHUB_RESYNC_INTERVAL" "CERTHUB_RECONCILE_BACKOFF" "CERTHUB_HTTP_TIMEOUT" "CERTHUB_HTTP_RETRY_MAX_ATTEMPTS" "CERTHUB_HTTP_RETRY_INITIAL_BACKOFF" "CERTHUB_HTTP_RETRY_MAX_BACKOFF" -}}
 {{- if $caBundleEnabled -}}
 {{- $managedEnvNames = append $managedEnvNames "SSL_CERT_DIR" -}}
 {{- end -}}
@@ -73,6 +73,12 @@ spec:
               value: {{ join "," $watchNamespaces | quote }}
             - name: CERTHUB_METRICS_BIND_ADDR
               value: {{ printf ":%v" .Values.metrics.service.port | quote }}
+            - name: CERTHUB_METRICS_PER_CERTIFICATE
+              value: {{ default false .Values.metrics.perCertificate | quote }}
+            {{- if not (kindIs "invalid" .Values.certhub.maxNewCertificatesPerNamespacePerDay) }}
+            - name: CERTHUB_MAX_NEW_CERTIFICATES_PER_NAMESPACE_PER_DAY
+              value: {{ .Values.certhub.maxNewCertificatesPerNamespacePerDay | int64 | quote }}
+            {{- end }}
             - name: CERTHUB_RESYNC_INTERVAL
               value: {{ .Values.certhub.resyncInterval | quote }}
             - name: CERTHUB_RECONCILE_BACKOFF

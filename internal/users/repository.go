@@ -186,19 +186,41 @@ returning `+inviteColumnsSQL(), params.ID, params.Email, string(params.GlobalRol
 	return invite, nil
 }
 
+// usableInviteSQL matches the invites that can still create a User. An invite
+// carries the rights of the admin who made it, so the creator must still be an
+// active admin.
+const usableInviteSQL = `status = 'active'
+  and expires_at > now()
+  and exists (
+      select 1
+      from users creator
+      where creator.id = user_invites.created_by_user_id
+        and creator.status = 'active'
+        and creator.global_role = 'admin'
+  )`
+
 func (r Repository) LookupActiveInviteByEmail(ctx context.Context, email string) (UserInvite, error) {
 	normalized, err := storage.NormalizeEmail(email)
 	if err != nil {
 		return UserInvite{}, err
 	}
-	return r.getInviteWhere(ctx, "email = $1 and status = 'active' and expires_at > now()", normalized)
+	return r.getInviteWhere(ctx, "email = $1 and "+usableInviteSQL, normalized)
 }
 
 func (r Repository) GetActiveInviteByTokenHash(ctx context.Context, tokenHash string) (UserInvite, error) {
 	if err := storage.ValidateTokenHash(tokenHash, "token_hash"); err != nil {
 		return UserInvite{}, err
 	}
-	return r.getInviteWhere(ctx, "token_hash = $1 and status = 'active' and expires_at > now()", tokenHash)
+	return r.getInviteWhere(ctx, "token_hash = $1 and "+usableInviteSQL, tokenHash)
+}
+
+// GetActiveInviteForUpdate also locks the invite. Parallel signups, and a
+// change that ends the invites of its creator, then wait for the transaction.
+func (r Repository) GetActiveInviteForUpdate(ctx context.Context, tokenHash string) (UserInvite, error) {
+	if err := storage.ValidateTokenHash(tokenHash, "token_hash"); err != nil {
+		return UserInvite{}, err
+	}
+	return r.getInviteWhere(ctx, "token_hash = $1 and "+usableInviteSQL+" for update", tokenHash)
 }
 
 func (r Repository) SetInvitePendingSignup(ctx context.Context, params SetInvitePendingSignupParams) (UserInvite, error) {
@@ -225,8 +247,7 @@ set pending_user_id = $2,
     pending_totp_secret_encrypted = $5,
     pending_started_at = now()
 where token_hash = $1
-  and status = 'active'
-  and expires_at > now()
+  and `+usableInviteSQL+`
 returning `+inviteColumnsSQL(), params.TokenHash, params.PendingUserID, params.PendingDisplayName, params.PendingPasswordHash, params.PendingTOTPSecretEncrypted)
 	invite, err := scanInvite(row)
 	if err != nil {
@@ -253,14 +274,51 @@ set status = 'consumed',
     pending_totp_secret_encrypted = null,
     pending_started_at = null
 where token_hash = $1
-  and status = 'active'
-  and expires_at > now()
+  and `+usableInviteSQL+`
 returning `+inviteColumnsSQL(), tokenHash, createdUserID)
 	invite, err := scanInvite(row)
 	if err != nil {
 		return UserInvite{}, fmt.Errorf("consume user invite: %w", err)
 	}
 	return invite, nil
+}
+
+// ExpireInvitesCreatedBy ends the open invites that the User created. It also
+// removes the credentials of signups that wait for the 2FA confirmation.
+func (r Repository) ExpireInvitesCreatedBy(ctx context.Context, userID string) error {
+	if err := storage.ValidateUUID(userID, "created_by_user_id"); err != nil {
+		return err
+	}
+	if _, err := r.db.Exec(ctx, `
+update user_invites
+set status = 'expired',
+    pending_user_id = null,
+    pending_display_name = null,
+    pending_password_hash = null,
+    pending_totp_secret_encrypted = null,
+    pending_started_at = null
+where created_by_user_id = $1
+  and status = 'active'`, userID); err != nil {
+		return fmt.Errorf("expire user invites: %w", err)
+	}
+	return nil
+}
+
+// SupersedePasswordResets ends the active password reset links that the User
+// created. With ownPassword it also ends the links that reset the password of
+// the User.
+func (r Repository) SupersedePasswordResets(ctx context.Context, userID string, ownPassword bool) error {
+	if err := storage.ValidateUUID(userID, "user_id"); err != nil {
+		return err
+	}
+	if _, err := r.db.Exec(ctx, `
+update user_password_reset_tokens
+set status = 'superseded'
+where status = 'active'
+  and (created_by_user_id = $1 or ($2 and user_id = $1))`, userID, ownPassword); err != nil {
+		return fmt.Errorf("supersede password reset tokens: %w", err)
+	}
+	return nil
 }
 
 func (r Repository) Get(ctx context.Context, id string) (User, error) {
@@ -270,8 +328,14 @@ func (r Repository) Get(ctx context.Context, id string) (User, error) {
 	return r.getWhere(ctx, "u.id = $1", id)
 }
 
-// GetForUpdate serializes authentication changes with session and login setup
-// creation. Callers must hold a transaction until those operations complete.
+// GetForUpdate serializes authentication changes with the creation of sessions,
+// login setups, and OIDC handoffs. Callers must hold a transaction until those
+// operations complete.
+//
+// The lock does not stop a transaction that only inserts a row with a foreign
+// key to the User, such as an Application grant: a stronger lock deadlocks with
+// it. A transaction that must wait for an authentication change therefore has to
+// call GetForUpdate itself.
 func (r Repository) GetForUpdate(ctx context.Context, id string) (User, error) {
 	if err := storage.ValidateUUID(id, "user_id"); err != nil {
 		return User{}, err
@@ -284,7 +348,7 @@ select u.id, u.email, u.display_name, u.password_hash, u.password_2fa_enabled,
     (select count(*) from application_user_grants where user_id = u.id)::bigint
 from users u
 where u.id = $1
-for update of u`, id))
+for no key update of u`, id))
 	if err != nil {
 		return User{}, fmt.Errorf("lock user: %w", err)
 	}

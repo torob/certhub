@@ -6,7 +6,8 @@ dist_dir="$repo_root/dist"
 helm_bin="${HELM_BIN:-helm}"
 node_bin="${NODE_BIN:-${NODE:-node}}"
 tmp_dir="$(mktemp -d)"
-trap 'rm -rf "$tmp_dir"' EXIT
+config_dir=""
+trap 'rm -rf "$tmp_dir" ${config_dir:+"$config_dir"}' EXIT
 
 for name in certhub-server certhub-cli certhub-operator; do
   bin="$dist_dir/bin/$name"
@@ -139,13 +140,63 @@ for (const valuesPath of process.argv.slice(2)) {
   const text = fs.readFileSync(valuesPath, "utf8");
   const match = text.match(/^\s*tag:\s*(.*?)\s*(?:#.*)?$/m);
   const tag = match?.[1]?.replace(/^["']|["']$/g, "").trim();
-  const isOperator = valuesPath.includes("certhub-operator");
-  if (tag === "latest" || (!isOperator && !tag)) {
-    console.error(`${valuesPath} must use an appVersion-derived or explicit non-latest image tag`);
+  if (tag !== "") {
+    console.error(`${valuesPath} must leave image.tag empty, so that a released chart deploys the image of its appVersion`);
     process.exit(1);
   }
 }
 NODE
+
+# The strict config reader of the server must accept the configs that the
+# release ships. No database listens on this address, so a good config stops at
+# the database connection. The server refuses a config file below a
+# world-writable directory (/tmp), so the files are in dist.
+config_dir="$(mktemp -d "$dist_dir/server-config.XXXXXX")"
+sed -n '/^  config.yaml: |$/,/^---$/p' "$server_rendered" | sed -e '1d' -e '/^---$/d' -e 's/^    //' >"$config_dir/helm.yaml"
+cp "$tmp_dir/certhub/deploy/docker/compose/server.yaml" "$config_dir/compose.yaml"
+for name in helm compose; do
+  chmod 0600 "$config_dir/$name.yaml"
+  output="$(CERTHUB_DATABASE_URL="postgres://certhub:certhub@127.0.0.1:1/certhub" \
+    CERTHUB_ENCRYPTION_KEY="$("$dist_dir/bin/certhub-server" generate-encryption-key)" \
+    "$dist_dir/bin/certhub-server" run --config "$config_dir/$name.yaml" 2>&1)" || true
+  if ! grep -F "server readiness failed:" <<<"$output" >/dev/null; then
+    echo "certhub-server does not accept the $name server config: $output" >&2
+    exit 1
+  fi
+done
+
+compose_dir="$tmp_dir/certhub/deploy/docker/compose"
+compose_port="      - \"\${CERTHUB_SERVER_ADDRESS:-127.0.0.1}:\${CERTHUB_SERVER_PORT:-8080}:8080\""
+if grep -E '^ +require_https: false$' "$compose_dir/server.yaml" >/dev/null; then
+  if ! grep -Fx -- "$compose_port" "$compose_dir/compose.yaml" >/dev/null ||
+    ! grep -Fx "CERTHUB_SERVER_ADDRESS=127.0.0.1" "$compose_dir/example.env" >/dev/null; then
+    echo "the Compose example accepts plain HTTP, so its default must publish the server port on 127.0.0.1 only" >&2
+    exit 1
+  fi
+fi
+compose_tags="$(grep -rhoE '(certhub-server:|CERTHUB_IMAGE_TAG(=|:-))[0-9]+\.[0-9]+\.[0-9]+' "$compose_dir" | grep -oE '[0-9.]+$' | sort -u)"
+chart_app_version="$(awk '$1 == "appVersion:" { print $2 }' "$tmp_dir/certhub/deploy/helm/certhub-server/Chart.yaml" | tr -d '"')"
+if [ "$compose_tags" != "$chart_app_version" ]; then
+  echo "the Compose example uses server release ${compose_tags//$'\n'/, }, but the Helm chart uses $chart_app_version" >&2
+  exit 1
+fi
+# The documented steps must not make secrets that other local users can read, or
+# empty a file that has secrets. A umask for the whole shell would also change
+# the mode of files such as server.yaml, which the container must read.
+expect_step() {
+  if ! grep -Fx "$2" "$tmp_dir/certhub/deploy/$1" >/dev/null; then
+    echo "deploy/$1 is missing the step: $2" >&2
+    exit 1
+  fi
+}
+expect_step docker/compose/README.md "test -e .env || install -m 0600 example.env .env"
+expect_step docker/compose/README.md "(umask 077 && docker compose --env-file .env exec -T postgres pg_dump -U certhub -d certhub -Fc > certhub.dump)"
+expect_step docker/compose/README.md "rm certhub.dump"
+expect_step systemd/README.md "chmod 0600 /etc/certhub/server.env"
+if grep -E '^umask|/dev/null' "$compose_dir/README.md" "$tmp_dir/certhub/deploy/systemd/README.md" >&2; then
+  echo "a documented step changes the umask of the shell or empties a file" >&2
+  exit 1
+fi
 for expected in \
   'name: CERTHUB_TOKEN' \
   'secretKeyRef:' \

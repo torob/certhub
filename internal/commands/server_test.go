@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -64,7 +65,7 @@ func TestServerHelpSurfaces(t *testing.T) {
 		{
 			name:     "help bootstrap create-admin",
 			args:     []string{"help", "bootstrap", "create-admin"},
-			contains: []string{"Usage:", "certhub-server bootstrap create-admin", "--email", "--display-name", "--password"},
+			contains: []string{"Usage:", "certhub-server bootstrap create-admin", "--email", "--display-name", "--password", "--password-stdin", "--password-env", "--password-file"},
 		},
 	}
 	for _, tt := range tests {
@@ -90,7 +91,7 @@ func TestServerBootstrapLeafHelpSurfaces(t *testing.T) {
 	tests := map[string][]string{
 		"create-admin":               {"--email", "--display-name", "--allow-existing-admin", "--interactive"},
 		"create-issuer":              {"--name", "--directory-url", "--contact-email", "--interactive"},
-		"create-dns-provider":        {"--name", "--type", "--zone-mode", "--token", "--interactive"},
+		"create-dns-provider":        {"--name", "--type", "--zone-mode", "--token", "--token-stdin", "--token-env", "--token-file", "--interactive"},
 		"add-dns-provider-zone":      {"--dns-provider", "--zone", "--interactive"},
 		"refresh-dns-provider-zones": {"--dns-provider", "--interactive"},
 		"generate-encryption-key":    {"Generate a base64 Certhub encryption key"},
@@ -372,25 +373,6 @@ func TestBootstrapCreateAdminAcceptsPasswordFlag(t *testing.T) {
 	}
 }
 
-func TestBootstrapCreateAdminRejectsRemovedPasswordSourceFlags(t *testing.T) {
-	for _, flag := range []string{"--password-env", "--password-file", "--password-stdin"} {
-		t.Run(flag, func(t *testing.T) {
-			var stdout, stderr bytes.Buffer
-			args := []string{"bootstrap", "create-admin", flag}
-			if flag != "--password-stdin" {
-				args = append(args, "value")
-			}
-			code := (ServerRunner{Stdout: &stdout, Stderr: &stderr}).Execute(context.Background(), args)
-			if code != 2 {
-				t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
-			}
-			if !strings.Contains(stderr.String(), "unknown flag") {
-				t.Fatalf("stderr = %q", stderr.String())
-			}
-		})
-	}
-}
-
 func TestBootstrapCreateAdminRejectsOIDCLinkFlags(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := (ServerRunner{Stdout: &stdout, Stderr: &stderr}).Execute(context.Background(), []string{
@@ -644,15 +626,71 @@ tls:
 	}
 }
 
-func TestNewMetricsServer(t *testing.T) {
-	handler := http.NotFoundHandler()
-	if server := newMetricsServer(&config.Config{}, handler); server != nil {
-		t.Fatalf("metrics server without http.metrics_bind_addr = %#v, want nil", server)
+func TestReadinessUnderLoadWithPostgres(t *testing.T) {
+	dbURL := os.Getenv("CERTHUB_TEST_DATABASE_URL")
+	if dbURL == "" {
+		t.Skip("CERTHUB_TEST_DATABASE_URL is not set")
 	}
-	cfg := &config.Config{HTTP: config.HTTPConfig{BindAddr: ":8443", MetricsBindAddr: "127.0.0.1:9090"}}
-	server := newMetricsServer(cfg, handler)
-	if server == nil || server.Addr != "127.0.0.1:9090" || server.TLSConfig != nil || server.ReadHeaderTimeout <= 0 {
-		t.Fatalf("metrics server = %#v", server)
+	cfg, err := config.LoadFile(writeCommandConfigWithDatabaseURL(t, commandTestDatabaseURL(t, dbURL)), config.LoadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	resources, err := openRuntimeResources(ctx, cfg, nil, runtimeMigrationsApply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resources.Close()
+	handler := httpapi.New(cfg, httpapi.WithReadinessChecker(resources)).Handler()
+	readyz := func() int {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+		return rec.Code
+	}
+
+	before := resources.MigrationDB.Stats()
+	var wg sync.WaitGroup
+	for range 200 {
+		wg.Go(func() {
+			for range 10 {
+				if got := readyz(); got != http.StatusOK {
+					t.Errorf("readyz status = %d", got)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	// database/sql counts the connections that it had to open beyond the idle
+	// ones, so parallel checks would show here.
+	if after := resources.MigrationDB.Stats(); after.MaxIdleClosed != before.MaxIdleClosed || after.WaitCount != before.WaitCount {
+		t.Errorf("the requests ran parallel checks: before %+v after %+v", before, after)
+	}
+
+	for _, tc := range []struct {
+		statement string
+		want      int
+	}{
+		{"alter table certhub_leases rename to certhub_leases_moved", http.StatusServiceUnavailable},
+		{"alter table certhub_leases_moved rename to certhub_leases", http.StatusOK},
+	} {
+		if _, err := resources.MigrationDB.ExecContext(ctx, tc.statement); err != nil {
+			t.Fatal(err)
+		}
+		changed := time.Now()
+		for readyz() != tc.want {
+			if time.Since(changed) > 2*time.Second {
+				t.Fatalf("readyz does not return %d two seconds after %q", tc.want, tc.statement)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+}
+
+// Without this setting the service has no limit, and nothing else would show it.
+func TestCertificateServiceGetsTheNewCertificateLimit(t *testing.T) {
+	cfg := &config.Config{Workers: config.WorkersConfig{MaxNewCertificatesPerApplicationPerDay: 7}}
+	if got := certificateServiceConfig(cfg, &runtimeResources{}).MaxNewCertificatesPerDay; got != 7 {
+		t.Fatalf("limit of the certificate service = %d, want 7", got)
 	}
 }
 

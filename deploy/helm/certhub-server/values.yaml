@@ -3,7 +3,9 @@ revisionHistoryLimit: 3
 
 image:
   repository: ghcr.io/torob/certhub-server
-  tag: "0.1.0"
+  # Empty uses the appVersion of the chart: the server release that the chart
+  # belongs to.
+  tag: ""
   pullPolicy: IfNotPresent
 
 service:
@@ -29,10 +31,21 @@ config:
       key_env: "CERTHUB_ENCRYPTION_KEY"
     http:
       bind_addr: ":8080"
-      require_https: false
+      # The server refuses requests that did not arrive over HTTPS, except the
+      # probes. Set false only for a local test.
+      require_https: true
+      # Behind an ingress, set the CIDRs from which the ingress controller (or
+      # another proxy that ends TLS) connects to the Pod, for example the Pod
+      # network: ["10.42.0.0/16"]. The server reads X-Forwarded-For and
+      # X-Forwarded-Proto only from these addresses. While the list is empty, it
+      # refuses all requests of the proxy as plain HTTP. A client in these CIDRs
+      # can send a false address, so let only the proxy reach the Pod.
       trusted_proxy_cidrs: []
     server:
+      # The DNS name of the ingress. The server refuses other Host values.
       public_hostname: ""
+    # The chart does not mount certificate files. Keep these values empty and end
+    # TLS at the ingress.
     tls:
       cert_file: ""
       key_file: ""
@@ -41,7 +54,7 @@ config:
     auth:
       password:
         enabled: true
-        2fa_required: false
+        2fa_required: true
       user_access_token_ttl_seconds: 300
       user_session_ttl_seconds: 28800
       password_reset_ttl_seconds: 3600

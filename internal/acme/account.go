@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/torob/certhub/pkg/netretry"
 	xacme "golang.org/x/crypto/acme"
@@ -63,19 +62,7 @@ func (c *AccountClient) RegisterOrReuseAccount(ctx context.Context, params Accou
 	if err != nil {
 		return AccountRegistration{}, err
 	}
-	client := &xacme.Client{
-		Key:          key,
-		HTTPClient:   c.HTTPClient,
-		DirectoryURL: params.DirectoryURL,
-		UserAgent:    "certhub",
-		RetryBackoff: func(n int, _ *http.Request, resp *http.Response) time.Duration {
-			retryAfter := time.Duration(0)
-			if resp != nil {
-				retryAfter = netretry.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now().UTC())
-			}
-			return netretry.Backoff(c.Retry, n, retryAfter)
-		},
-	}
+	client := newACMEClient(c.HTTPClient, c.Retry, params.DirectoryURL, key)
 	account, err := client.Register(ctx, &xacme.Account{Contact: []string{"mailto:" + strings.TrimSpace(params.Email)}}, xacme.AcceptTOS)
 	if err != nil {
 		if !errors.Is(err, xacme.ErrAccountAlreadyExists) {

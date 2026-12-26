@@ -376,11 +376,11 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request, reqctx Re
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request, reqctx RequestContext) (int, string) {
-	current, status, code, ok := s.authenticateUser(w, r)
-	if !ok {
-		return status, code
+	token, err := requiredBearerToken(r)
+	if err != nil {
+		return writeIdentityError(w, err)
 	}
-	if err := s.auth.Logout(r.Context(), current, s.authAuditContext(r, reqctx)); err != nil {
+	if err := s.auth.LogoutWithAccessToken(r.Context(), token, s.authAuditContext(r, reqctx)); err != nil {
 		return writeIdentityError(w, err)
 	}
 	noStoreHeaders(w.Header())
@@ -754,7 +754,7 @@ func decodeJSONBody(r *http.Request, dst any) error {
 		return io.EOF
 	}
 	defer r.Body.Close()
-	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	dec := json.NewDecoder(io.LimitReader(r.Body, maxRequestBodyBytes))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		return err
@@ -897,7 +897,7 @@ func safeUserAgent(value string) string {
 }
 
 func userActor(current auth.AuthenticatedUser) userdomain.Actor {
-	return userdomain.Actor{ID: current.User.ID, GlobalRole: current.User.GlobalRole}
+	return userdomain.Actor{ID: current.User.ID, GlobalRole: current.User.GlobalRole, SessionID: current.Session.ID}
 }
 
 func userIDFromPath(p string) (string, bool) {

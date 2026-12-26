@@ -111,6 +111,115 @@ func TestTLSCertificateLoaderRejectsExpiredCurrentCertificate(t *testing.T) {
 	}
 }
 
+// invalidTLSPairs writes one kind of unusable pair to the two given files.
+var invalidTLSPairs = map[string]struct {
+	write func(t *testing.T, certFile, keyFile string)
+	want  error
+}{
+	"expired": {want: errTLSCertInvalid, write: func(t *testing.T, certFile, keyFile string) {
+		writeTLSMaterialAt(t, certFile, keyFile, []string{"certhub.example.com"}, time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour))
+	}},
+	"not valid yet": {want: errTLSCertInvalid, write: func(t *testing.T, certFile, keyFile string) {
+		writeTLSMaterialAt(t, certFile, keyFile, []string{"certhub.example.com"}, time.Now().Add(time.Hour), time.Now().Add(2*time.Hour))
+	}},
+	"wrong hostname": {want: errTLSCertInvalid, write: func(t *testing.T, certFile, keyFile string) {
+		writeTLSMaterialAt(t, certFile, keyFile, []string{"old.example.com"}, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+	}},
+	"mismatched key": {want: errTLSFileMismatched, write: func(t *testing.T, certFile, keyFile string) {
+		writeTLSMaterialAt(t, filepath.Join(t.TempDir(), "other.pem"), keyFile, []string{"certhub.example.com"}, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+		writeTLSMaterialAt(t, certFile, filepath.Join(t.TempDir(), "other.pem"), []string{"certhub.example.com"}, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+	}},
+	"malformed": {want: errTLSFileMalformed, write: func(t *testing.T, certFile, keyFile string) {
+		writeTestFile(t, certFile, "not a certificate\n")
+		writeTestFile(t, keyFile, "not a private key\n")
+	}},
+	"malformed certificate without a key": {want: errTLSFileMalformed, write: func(t *testing.T, certFile, _ string) {
+		writeTestFile(t, certFile, "not a certificate\n")
+	}},
+}
+
+// newSyncedTLSConfig returns a config whose TLS files are the `current` files
+// of the self-certificate sync, in the layout that the sync publishes.
+func newSyncedTLSConfig(t *testing.T) *Config {
+	t.Helper()
+	outputDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(outputDir, "releases", "release-v1"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("releases", "release-v1"), filepath.Join(outputDir, "current")); err != nil {
+		t.Fatal(err)
+	}
+	return &Config{
+		Server:          ServerConfig{PublicHostname: "certhub.example.com"},
+		TLS:             TLSConfig{CertFile: filepath.Join(outputDir, "current", "fullchain.pem"), KeyFile: filepath.Join(outputDir, "current", "privkey.pem")},
+		SelfCertificate: SelfCertificateConfig{SyncEnabled: true, OutputDir: outputDir},
+	}
+}
+
+func TestTLSCertificateLoaderStartsPendingWithAnInvalidPairOfTheSync(t *testing.T) {
+	for name, pair := range invalidTLSPairs {
+		t.Run(name, func(t *testing.T) {
+			cfg := newSyncedTLSConfig(t)
+			pair.write(t, cfg.TLS.CertFile, cfg.TLS.KeyFile)
+			loader, err := NewTLSCertificateLoader(cfg)
+			if err != nil {
+				t.Fatalf("NewTLSCertificateLoader() error = %v; want a pending loader", err)
+			}
+			if !loader.Pending() {
+				t.Fatal("loader must be pending")
+			}
+			if cert, err := loader.GetCertificate(nil); err == nil || cert != nil {
+				t.Fatalf("GetCertificate() = %v, %v; an invalid pair must not be served", cert, err)
+			}
+			if err := loader.ReadinessError(); !errors.Is(err, pair.want) {
+				t.Fatalf("ReadinessError() = %v; want %v", err, pair.want)
+			}
+
+			writeTLSMaterialAt(t, cfg.TLS.CertFile, cfg.TLS.KeyFile, []string{"certhub.example.com"}, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+			if err := loader.ReadinessError(); err != nil || loader.Pending() {
+				t.Fatalf("after a valid pair: readiness = %v, pending = %v", err, loader.Pending())
+			}
+		})
+	}
+}
+
+func TestTLSCertificateLoaderRefusesAnInvalidPairThatTheSyncCannotReplace(t *testing.T) {
+	for name, pair := range invalidTLSPairs {
+		for setup, configure := range map[string]func(t *testing.T, cfg *Config){
+			"other files": func(t *testing.T, cfg *Config) {
+				dir := t.TempDir()
+				cfg.TLS = TLSConfig{CertFile: filepath.Join(dir, "fullchain.pem"), KeyFile: filepath.Join(dir, "privkey.pem")}
+			},
+			"sync disabled": func(_ *testing.T, cfg *Config) { cfg.SelfCertificate.SyncEnabled = false },
+			"current made by hand": func(t *testing.T, cfg *Config) {
+				current := filepath.Join(cfg.SelfCertificate.OutputDir, "current")
+				if err := os.Remove(current); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(current, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			},
+		} {
+			t.Run(name+"/"+setup, func(t *testing.T) {
+				cfg := newSyncedTLSConfig(t)
+				configure(t, cfg)
+				pair.write(t, cfg.TLS.CertFile, cfg.TLS.KeyFile)
+				if loader, err := NewTLSCertificateLoader(cfg); err == nil {
+					t.Fatalf("NewTLSCertificateLoader() = %#v; want an error", loader)
+				}
+			})
+		}
+	}
+}
+
+func writeTestFile(t *testing.T, name, data string) {
+	t.Helper()
+	if err := os.WriteFile(name, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func writeTLSMaterial(t *testing.T, dnsNames []string, notBefore, notAfter time.Time) (string, string) {
 	t.Helper()
 	dir := t.TempDir()

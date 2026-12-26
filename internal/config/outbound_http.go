@@ -15,6 +15,8 @@ import (
 	"github.com/torob/certhub/pkg/netretry"
 )
 
+var errNoOutboundRedirect = errors.New("redirect refused: this upstream must answer without a redirect")
+
 type OutboundHTTPLogger struct {
 	mu  sync.Mutex
 	out io.Writer
@@ -55,11 +57,42 @@ func NewOutboundHTTPClient(cfg OutboundHTTPConfig, proxyName string, logger *Out
 	if err != nil {
 		return nil, err
 	}
-	var roundTripper http.RoundTripper = transport
-	if logger != nil {
-		roundTripper = &outboundHTTPLoggingTransport{base: transport, logger: logger, proxyName: proxyName}
+	return &http.Client{
+		Transport: &outboundHTTPLoggingTransport{base: transport, logger: logger, proxyName: proxyName},
+		Timeout:   30 * time.Second,
+	}, nil
+}
+
+// RefuseRedirects returns a copy of client that never follows a redirect. The
+// caller gets the 3xx response.
+func RefuseRedirects(client *http.Client) *http.Client {
+	next := *client
+	next.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if outbound, ok := client.Transport.(*outboundHTTPLoggingTransport); ok {
+			outbound.logger.writeFailure(via[len(via)-1], req.Response, errNoOutboundRedirect, outbound.proxyName, 0)
+		}
+		return http.ErrUseLastResponse
 	}
-	return &http.Client{Transport: roundTripper, Timeout: 30 * time.Second}, nil
+	return &next
+}
+
+// WrapOutboundTransport returns a copy of client with wrap around its transport.
+// In a client from NewOutboundHTTPClient the wrapper goes below the logging
+// layer, so the log also has the requests that the wrapper refuses.
+func WrapOutboundTransport(client *http.Client, wrap func(http.RoundTripper) http.RoundTripper) *http.Client {
+	next := *client
+	if outbound, ok := client.Transport.(*outboundHTTPLoggingTransport); ok {
+		transport := *outbound
+		transport.base = wrap(outbound.base)
+		next.Transport = &transport
+		return &next
+	}
+	base := client.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	next.Transport = wrap(base)
+	return &next
 }
 
 func (t *outboundHTTPLoggingTransport) RoundTrip(req *http.Request) (*http.Response, error) {

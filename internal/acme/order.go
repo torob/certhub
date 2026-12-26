@@ -10,7 +10,6 @@ import (
 	"errors"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/torob/certhub/pkg/netretry"
 	xacme "golang.org/x/crypto/acme"
@@ -275,19 +274,7 @@ func (c *OrderClient) acmeClient(params OrderClientParams) (*xacme.Client, error
 	if err != nil {
 		return nil, ErrOrderOperation
 	}
-	client := &xacme.Client{
-		Key:          key,
-		HTTPClient:   c.HTTPClient,
-		DirectoryURL: params.DirectoryURL,
-		UserAgent:    "certhub",
-		RetryBackoff: func(n int, _ *http.Request, resp *http.Response) time.Duration {
-			retryAfter := time.Duration(0)
-			if resp != nil {
-				retryAfter = netretry.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now().UTC())
-			}
-			return netretry.Backoff(c.Retry, n, retryAfter)
-		},
-	}
+	client := newACMEClient(c.HTTPClient, c.Retry, params.DirectoryURL, key)
 	if params.AccountURL != "" {
 		client.KID = xacme.KeyID(params.AccountURL)
 	}

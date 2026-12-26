@@ -356,7 +356,12 @@ type lifecycleStore struct {
 	createVersionCalls  int
 	createVersionReason IssuanceReason
 	ensureJobCalls      []EnsureIssuanceJobParams
+	listParams          []ListCertificatesParams
 	summaryParams       []ListCertificatesParams
+	// inactiveToken makes the second check of the application token fail.
+	inactiveToken   bool
+	newCertificates int
+	countNewCalls   int
 }
 
 func (s *lifecycleStore) CreateOrReuse(_ context.Context, params CreateOrReuseCertificateParams) (Certificate, error) {
@@ -383,7 +388,11 @@ func (s *lifecycleStore) UpdateEnabled(_ context.Context, params UpdateCertifica
 	return s.cert, changed, nil
 }
 
-func (s *lifecycleStore) List(context.Context, ListCertificatesParams) ([]Certificate, error) {
+func (s *lifecycleStore) List(_ context.Context, params ListCertificatesParams) ([]Certificate, error) {
+	s.listParams = append(s.listParams, params)
+	if s.newCertificate {
+		return nil, nil
+	}
 	return []Certificate{s.cert}, nil
 }
 
@@ -425,6 +434,26 @@ func (s *lifecycleStore) GetVersion(context.Context, string) (CertificateVersion
 
 func (s *lifecycleStore) GetLatestValidMaterial(context.Context, string) (CertificateVersion, error) {
 	return s.material, s.materialErr
+}
+
+func (s *lifecycleStore) GetLatestValidMaterialForToken(context.Context, string, ApplicationActor) (CertificateVersion, error) {
+	if s.inactiveToken {
+		return CertificateVersion{}, storage.ErrNoRows
+	}
+	return s.material, s.materialErr
+}
+
+func (s *lifecycleStore) ApplicationTokenActive(context.Context, ApplicationActor) (bool, error) {
+	return !s.inactiveToken, nil
+}
+
+func (s *lifecycleStore) LockApplication(context.Context, string) error {
+	return nil
+}
+
+func (s *lifecycleStore) CountNewCertificates(_ context.Context, _ string, limit int) (int, error) {
+	s.countNewCalls++
+	return min(s.newCertificates, limit), nil
 }
 
 func (s *lifecycleStore) CreateIssuingVersion(_ context.Context, params CreateIssuingVersionParams) (CertificateVersion, error) {
@@ -486,6 +515,10 @@ func (a lifecycleApps) GetGrant(context.Context, string, string) (appdomain.User
 
 func (a lifecycleApps) ListAccessibleApplicationIDs(context.Context, string) ([]string, error) {
 	return []string{a.app.ID}, nil
+}
+
+func (a lifecycleApps) ListVisible(context.Context, string, appdomain.ListApplicationsParams) ([]appdomain.Application, error) {
+	return []appdomain.Application{a.app}, nil
 }
 
 func (a lifecycleApps) ListDomainScopes(context.Context, string, storage.ListOptions) ([]appdomain.DomainScope, error) {

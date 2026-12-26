@@ -1,7 +1,6 @@
 package workers
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -35,19 +34,19 @@ func TestDNSRefreshWorkersDrainJobsAndStop(t *testing.T) {
 }
 
 func TestDNSRefreshWorkerLogsSanitizedErrors(t *testing.T) {
-	var log bytes.Buffer
+	log := &workerLogBuffer{}
 	service := &fakeDNSRefreshService{err: errors.New("provider token=DNS-CREDENTIAL-CANARY failed")}
 	runner, err := StartDNSRefreshWorkers(context.Background(), DNSRefreshConfig{
 		Service:      service,
 		Concurrency:  1,
 		PollInterval: time.Hour,
-		LogWriter:    &log,
+		LogWriter:    log,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, time.Second, func() bool {
-		return log.Len() > 0
+		return log.String() != ""
 	})
 	stopCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
@@ -57,6 +56,25 @@ func TestDNSRefreshWorkerLogsSanitizedErrors(t *testing.T) {
 	if strings.Contains(log.String(), "DNS-CREDENTIAL-CANARY") {
 		t.Fatalf("worker log leaked secret: %s", log.String())
 	}
+}
+
+// The service claims a refresh job for 5 minutes. A provider that does not
+// answer must not hold the worker longer than that.
+func TestDNSRefreshJobEndsBeforeItsLease(t *testing.T) {
+	calls := deadlineRecorder{}
+	if _, err := completeOneDNSRefreshJob(context.Background(), deadlineDNSRefreshService{calls}, "worker-1"); err != nil {
+		t.Fatal(err)
+	}
+	if left := calls["refresh"]; left <= 0 || left >= 5*time.Minute {
+		t.Fatalf("time for the refresh job = %s", left)
+	}
+}
+
+type deadlineDNSRefreshService struct{ calls deadlineRecorder }
+
+func (s deadlineDNSRefreshService) CompleteNextRefreshJob(ctx context.Context, _ string) (dnsproviders.RefreshJob, bool, error) {
+	s.calls.record(ctx, "refresh")
+	return dnsproviders.RefreshJob{}, true, nil
 }
 
 type fakeDNSRefreshService struct {

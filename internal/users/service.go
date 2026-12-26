@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/torob/certhub/internal/audit"
@@ -30,6 +31,9 @@ const (
 	userTOTPPeriodSecond  = 30
 	userInviteTokenPrefix = "cth_inv_v1_"
 	userInviteTokenBytes  = 32
+	// disableTimeout is long, because a disable revokes all sessions of the
+	// User and there can be many.
+	disableTimeout = 2 * time.Minute
 )
 
 var (
@@ -58,8 +62,11 @@ type Store interface {
 	CreateInvite(context.Context, CreateUserInviteParams) (UserInvite, error)
 	LookupActiveInviteByEmail(context.Context, string) (UserInvite, error)
 	GetActiveInviteByTokenHash(context.Context, string) (UserInvite, error)
+	GetActiveInviteForUpdate(context.Context, string) (UserInvite, error)
 	SetInvitePendingSignup(context.Context, SetInvitePendingSignupParams) (UserInvite, error)
 	ConsumeInvite(context.Context, string, string) (UserInvite, error)
+	ExpireInvitesCreatedBy(context.Context, string) error
+	SupersedePasswordResets(ctx context.Context, userID string, ownPassword bool) error
 }
 
 type GrantLookupReader interface {
@@ -72,13 +79,33 @@ type LookupGrant struct {
 	Role           *string
 }
 
+// PasswordHasher hashes a new password. An implementation can limit the number
+// of parallel Argon2id hashes. It returns the context error when the context
+// ends before the hash starts.
+type PasswordHasher interface {
+	HashPassword(ctx context.Context, password string) (string, error)
+}
+
+// SessionRevoker ends the sessions and the unfinished logins of a User that an
+// admin disables.
+type SessionRevoker interface {
+	RevokeDisabledUserSessions(ctx context.Context, userID string) error
+}
+
 type Service struct {
-	repo        Store
-	auditRepo   AuditRepository
-	grantReader GrantLookupReader
-	keys        *security.KeySet
-	cfg         config.AuthConfig
-	tx          storage.Beginner
+	repo              Store
+	auditRepo         AuditRepository
+	grantReader       GrantLookupReader
+	keys              *security.KeySet
+	cfg               config.AuthConfig
+	hasher            PasswordHasher
+	newSessionRevoker func(storage.DBTX) SessionRevoker
+	tx                storage.Beginner
+	// db is the transaction of a transaction-scoped copy of the Service.
+	db storage.DBTX
+	// signups holds the IDs of the invites that have a signup in progress. The
+	// transaction-scoped copies of the Service share it.
+	signups *sync.Map
 }
 
 type ServiceConfig struct {
@@ -88,11 +115,19 @@ type ServiceConfig struct {
 	KeySet          *security.KeySet
 	Config          config.AuthConfig
 	Storage         storage.Beginner
+	// PasswordHasher is optional. The default hashes without a limit.
+	PasswordHasher PasswordHasher
+	// NewSessionRevoker returns the SessionRevoker that writes in the given
+	// transaction. Without it, UpdateUser refuses to disable a User.
+	NewSessionRevoker func(storage.DBTX) SessionRevoker
 }
 
 type Actor struct {
 	ID         string
 	GlobalRole GlobalRole
+	// SessionID is the login session of the request. A write checks that it is
+	// still active.
+	SessionID string
 }
 
 type AuditContext struct {
@@ -181,24 +216,68 @@ type LookupUserResult struct {
 }
 
 func NewService(cfg ServiceConfig) *Service {
-	return &Service{
-		repo:        cfg.Repository,
-		auditRepo:   cfg.AuditRepository,
-		grantReader: cfg.GrantReader,
-		keys:        cfg.KeySet,
-		cfg:         cfg.Config,
-		tx:          cfg.Storage,
+	s := &Service{
+		repo:              cfg.Repository,
+		auditRepo:         cfg.AuditRepository,
+		grantReader:       cfg.GrantReader,
+		keys:              cfg.KeySet,
+		cfg:               cfg.Config,
+		hasher:            cfg.PasswordHasher,
+		newSessionRevoker: cfg.NewSessionRevoker,
+		tx:                cfg.Storage,
+		signups:           &sync.Map{},
 	}
+	if s.hasher == nil {
+		s.hasher = argon2idHasher{}
+	}
+	return s
+}
+
+type argon2idHasher struct{}
+
+func (argon2idHasher) HashPassword(_ context.Context, password string) (string, error) {
+	return security.HashPassword(password)
 }
 
 func (s *Service) CreateUser(ctx context.Context, actor Actor, params CreateUserServiceParams, auditCtx AuditContext) (CreateUserResult, error) {
+	if err := s.ready(); err != nil {
+		return CreateUserResult{}, err
+	}
+	if !actor.admin() {
+		return CreateUserResult{}, ErrForbidden
+	}
+	passwordHash, err := s.hashNewPassword(ctx, params.Password, params.Email)
+	if err != nil {
+		return CreateUserResult{}, err
+	}
 	var result CreateUserResult
-	err := s.withWriteTx(ctx, func(txsvc *Service) error {
+	err = s.withWriteTx(ctx, func(txsvc *Service) error {
 		var err error
-		result, err = txsvc.createUser(ctx, actor, params, auditCtx)
+		result, err = txsvc.createUser(ctx, actor, params, passwordHash, auditCtx)
 		return err
 	})
 	return result, err
+}
+
+// hashNewPassword checks and hashes an optional password. Call it before the
+// write transaction: the Argon2id hash is slow, and it must not hold a
+// database connection.
+func (s *Service) hashNewPassword(ctx context.Context, password *string, email string) (*string, error) {
+	if password == nil {
+		return nil, nil
+	}
+	normalizedEmail, err := storage.NormalizeEmail(email)
+	if err != nil {
+		return nil, ErrInvalidRequest
+	}
+	if err := security.ValidatePasswordPolicy(*password, normalizedEmail); err != nil {
+		return nil, ErrInvalidRequest
+	}
+	hash, err := s.hasher.HashPassword(ctx, *password)
+	if err != nil {
+		return nil, err
+	}
+	return &hash, nil
 }
 
 func (s *Service) CreateUserInvite(ctx context.Context, actor Actor, params CreateUserInviteServiceParams, auditCtx AuditContext) (CreateUserInviteResult, error) {
@@ -215,8 +294,8 @@ func (s *Service) createUserInvite(ctx context.Context, actor Actor, params Crea
 	if err := s.ready(); err != nil {
 		return CreateUserInviteResult{}, err
 	}
-	if !actor.admin() {
-		return CreateUserInviteResult{}, ErrForbidden
+	if err := s.requireAdmin(ctx, actor); err != nil {
+		return CreateUserInviteResult{}, err
 	}
 	normalizedEmail, err := storage.NormalizeEmail(params.Email)
 	if err != nil {
@@ -270,17 +349,9 @@ func (s *Service) PreviewUserInvite(ctx context.Context, token string) (UserInvi
 	return UserInvitePreviewResult{Invite: invite, Password2FARequired: s.cfg.Password.TwoFARequired}, nil
 }
 
+// SignupUserInvite hashes the password before the write transaction, because
+// the endpoint is public and a hash must not hold a database connection.
 func (s *Service) SignupUserInvite(ctx context.Context, token string, params SignupUserInviteParams, auditCtx AuditContext) (SignupUserInviteResult, error) {
-	var result SignupUserInviteResult
-	err := s.withWriteTx(ctx, func(txsvc *Service) error {
-		var err error
-		result, err = txsvc.signupUserInvite(ctx, token, params, auditCtx)
-		return err
-	})
-	return result, err
-}
-
-func (s *Service) signupUserInvite(ctx context.Context, token string, params SignupUserInviteParams, auditCtx AuditContext) (SignupUserInviteResult, error) {
 	if err := s.ready(); err != nil {
 		return SignupUserInviteResult{}, err
 	}
@@ -301,9 +372,28 @@ func (s *Service) signupUserInvite(ctx context.Context, token string, params Sig
 	if err := security.ValidatePasswordPolicy(params.Password, invite.Email); err != nil {
 		return SignupUserInviteResult{}, ErrInvalidRequest
 	}
-	passwordHash, err := security.HashPassword(params.Password)
+	// The holder of one link must not start many Argon2id hashes in parallel.
+	if _, busy := s.signups.LoadOrStore(invite.ID, struct{}{}); busy {
+		return SignupUserInviteResult{}, ErrConflict
+	}
+	defer s.signups.Delete(invite.ID)
+	passwordHash, err := s.hasher.HashPassword(ctx, params.Password)
 	if err != nil {
 		return SignupUserInviteResult{}, err
+	}
+	var result SignupUserInviteResult
+	err = s.withWriteTx(ctx, func(txsvc *Service) error {
+		var err error
+		result, err = txsvc.signupUserInvite(ctx, tokenHash, params.DisplayName, passwordHash, auditCtx)
+		return err
+	})
+	return result, err
+}
+
+func (s *Service) signupUserInvite(ctx context.Context, tokenHash, displayName, passwordHash string, auditCtx AuditContext) (SignupUserInviteResult, error) {
+	invite, err := s.repo.GetActiveInviteForUpdate(ctx, tokenHash)
+	if err != nil {
+		return SignupUserInviteResult{}, ErrInvalidInvite
 	}
 	if s.cfg.Password.TwoFARequired {
 		pendingUserID, err := storage.NewUUID()
@@ -317,7 +407,7 @@ func (s *Service) signupUserInvite(ctx context.Context, token string, params Sig
 		if _, err := s.repo.SetInvitePendingSignup(ctx, SetInvitePendingSignupParams{
 			TokenHash:                  tokenHash,
 			PendingUserID:              pendingUserID,
-			PendingDisplayName:         params.DisplayName,
+			PendingDisplayName:         displayName,
 			PendingPasswordHash:        passwordHash,
 			PendingTOTPSecretEncrypted: encrypted,
 		}); err != nil {
@@ -330,7 +420,7 @@ func (s *Service) signupUserInvite(ctx context.Context, token string, params Sig
 	}
 	user, err := s.createInvitedUser(ctx, invite, CreateUserParams{
 		Email:        invite.Email,
-		DisplayName:  params.DisplayName,
+		DisplayName:  displayName,
 		GlobalRole:   invite.GlobalRole,
 		Status:       StatusActive,
 		PasswordHash: &passwordHash,
@@ -359,7 +449,7 @@ func (s *Service) confirmUserInvite2FA(ctx context.Context, token, code string, 
 		return SignupUserInviteResult{}, ErrInvalidInvite
 	}
 	tokenHash := s.keys.HashToken(token)
-	invite, err := s.repo.GetActiveInviteByTokenHash(ctx, tokenHash)
+	invite, err := s.repo.GetActiveInviteForUpdate(ctx, tokenHash)
 	if err != nil {
 		return SignupUserInviteResult{}, ErrInvalidInvite
 	}
@@ -411,12 +501,9 @@ func (s *Service) createInvitedUser(ctx context.Context, invite UserInvite, crea
 	return user, nil
 }
 
-func (s *Service) createUser(ctx context.Context, actor Actor, params CreateUserServiceParams, auditCtx AuditContext) (CreateUserResult, error) {
-	if err := s.ready(); err != nil {
+func (s *Service) createUser(ctx context.Context, actor Actor, params CreateUserServiceParams, passwordHash *string, auditCtx AuditContext) (CreateUserResult, error) {
+	if err := s.requireAdmin(ctx, actor); err != nil {
 		return CreateUserResult{}, err
-	}
-	if !actor.admin() {
-		return CreateUserResult{}, ErrForbidden
 	}
 	normalizedEmail, err := storage.NormalizeEmail(params.Email)
 	if err != nil {
@@ -435,24 +522,17 @@ func (s *Service) createUser(ctx context.Context, actor Actor, params CreateUser
 		return CreateUserResult{}, ErrInvalidRequest
 	}
 	create := CreateUserParams{
-		Email:       params.Email,
-		DisplayName: params.DisplayName,
-		GlobalRole:  params.GlobalRole,
-		Status:      params.Status,
+		Email:        params.Email,
+		DisplayName:  params.DisplayName,
+		PasswordHash: passwordHash,
+		GlobalRole:   params.GlobalRole,
+		Status:       params.Status,
 	}
 	var provisioning *TOTPProvisioning
 	if params.Password != nil {
-		if err := security.ValidatePasswordPolicy(*params.Password, normalizedEmail); err != nil {
-			return CreateUserResult{}, ErrInvalidRequest
-		}
 		if s.cfg.Password.TwoFARequired && !params.ProvisionPassword2FA {
 			return CreateUserResult{}, ErrPassword2FARequired
 		}
-		hash, err := security.HashPassword(*params.Password)
-		if err != nil {
-			return CreateUserResult{}, err
-		}
-		create.PasswordHash = &hash
 		if params.ProvisionPassword2FA {
 			id, err := storage.NewUUID()
 			if err != nil {
@@ -484,19 +564,23 @@ func (s *Service) createUser(ctx context.Context, actor Actor, params CreateUser
 }
 
 func (s *Service) BootstrapCreateAdmin(ctx context.Context, params BootstrapCreateAdminParams, auditCtx AuditContext) (CreateUserResult, error) {
+	if err := s.ready(); err != nil {
+		return CreateUserResult{}, err
+	}
+	passwordHash, err := s.hashNewPassword(ctx, params.Password, params.Email)
+	if err != nil {
+		return CreateUserResult{}, err
+	}
 	var result CreateUserResult
-	err := s.withWriteTx(ctx, func(txsvc *Service) error {
+	err = s.withWriteTx(ctx, func(txsvc *Service) error {
 		var err error
-		result, err = txsvc.bootstrapCreateAdmin(ctx, params, auditCtx)
+		result, err = txsvc.bootstrapCreateAdmin(ctx, params, passwordHash, auditCtx)
 		return err
 	})
 	return result, err
 }
 
-func (s *Service) bootstrapCreateAdmin(ctx context.Context, params BootstrapCreateAdminParams, auditCtx AuditContext) (CreateUserResult, error) {
-	if err := s.ready(); err != nil {
-		return CreateUserResult{}, err
-	}
+func (s *Service) bootstrapCreateAdmin(ctx context.Context, params BootstrapCreateAdminParams, passwordHash *string, auditCtx AuditContext) (CreateUserResult, error) {
 	if params.Password == nil && !s.cfg.OIDC.Enabled {
 		return CreateUserResult{}, ErrInvalidRequest
 	}
@@ -519,21 +603,14 @@ func (s *Service) bootstrapCreateAdmin(ctx context.Context, params BootstrapCrea
 		return CreateUserResult{}, ErrInvalidRequest
 	}
 	create := CreateUserParams{
-		Email:       params.Email,
-		DisplayName: params.DisplayName,
-		GlobalRole:  GlobalRoleAdmin,
-		Status:      StatusActive,
+		Email:        params.Email,
+		DisplayName:  params.DisplayName,
+		PasswordHash: passwordHash,
+		GlobalRole:   GlobalRoleAdmin,
+		Status:       StatusActive,
 	}
 	var provisioning *TOTPProvisioning
 	if params.Password != nil {
-		if err := security.ValidatePasswordPolicy(*params.Password, normalizedEmail); err != nil {
-			return CreateUserResult{}, ErrInvalidRequest
-		}
-		hash, err := security.HashPassword(*params.Password)
-		if err != nil {
-			return CreateUserResult{}, err
-		}
-		create.PasswordHash = &hash
 		if s.cfg.Password.TwoFARequired {
 			id, err := storage.NewUUID()
 			if err != nil {
@@ -628,6 +705,13 @@ func (s *Service) GetUser(ctx context.Context, actor Actor, id string) (User, er
 }
 
 func (s *Service) UpdateUser(ctx context.Context, actor Actor, id string, params UpdateUserServiceParams, auditCtx AuditContext) (UpdateUserResult, error) {
+	if params.Status != nil && *params.Status == StatusDisabled {
+		// A User can have many sessions. The disable must not fail because the
+		// client or a proxy does not wait until all of them are revoked.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), disableTimeout)
+		defer cancel()
+	}
 	var result UpdateUserResult
 	err := s.withWriteTx(ctx, func(txsvc *Service) error {
 		var err error
@@ -641,11 +725,8 @@ func (s *Service) updateUser(ctx context.Context, actor Actor, id string, params
 	if err := s.ready(); err != nil {
 		return UpdateUserResult{}, err
 	}
-	if !actor.admin() {
-		return UpdateUserResult{}, ErrForbidden
-	}
-	if _, err := s.repo.Get(ctx, id); err != nil {
-		return UpdateUserResult{}, ErrNotFound
+	if err := s.requireAdminAndLockUser(ctx, actor, id); err != nil {
+		return UpdateUserResult{}, err
 	}
 	update := UpdateUserParams{}
 	if params.DisplayName != nil {
@@ -661,10 +742,85 @@ func (s *Service) updateUser(ctx context.Context, actor Actor, id string, params
 	if err != nil {
 		return UpdateUserResult{}, classifyWriteError(err)
 	}
+	if err := s.endLostAccess(ctx, user); err != nil {
+		return UpdateUserResult{}, err
+	}
 	if err := s.auditUserEvent(ctx, actor.ID, "user_updated", &user.ID, auditCtx, map[string]any{"status": string(user.Status), "global_role": string(user.GlobalRole)}); err != nil {
 		return UpdateUserResult{}, err
 	}
 	return UpdateUserResult{User: user}, nil
+}
+
+// requireAdmin checks in the write transaction that the actor is still an
+// active admin. The role from the authenticated request can be out of date.
+func (s *Service) requireAdmin(ctx context.Context, actor Actor) error {
+	if !actor.admin() {
+		return ErrForbidden
+	}
+	if s.db == nil {
+		return nil
+	}
+	role, err := ReloadActor(ctx, s.db, actor.ID, actor.SessionID)
+	return adminReloadError(role, err)
+}
+
+// requireAdminAndLockUser is requireAdmin for a write that changes the User id.
+// It also locks this User.
+func (s *Service) requireAdminAndLockUser(ctx context.Context, actor Actor, id string) error {
+	if !actor.admin() {
+		return ErrForbidden
+	}
+	if s.db == nil {
+		if _, err := s.repo.Get(ctx, id); err != nil {
+			return ErrNotFound
+		}
+		return nil
+	}
+	if err := storage.ValidateUUID(id, "user_id"); err != nil {
+		return ErrNotFound
+	}
+	role, _, err := ReloadActorAndLockUser(ctx, s.db, actor.ID, actor.SessionID, id)
+	if errors.Is(err, storage.ErrNoRows) {
+		return ErrNotFound
+	}
+	return adminReloadError(role, err)
+}
+
+func adminReloadError(role GlobalRole, err error) error {
+	if errors.Is(err, ErrActorRevoked) {
+		return ErrForbidden
+	}
+	if err != nil {
+		return err
+	}
+	if role != GlobalRoleAdmin {
+		return ErrForbidden
+	}
+	return nil
+}
+
+// endLostAccess ends what an updated User must not use any more. Invites and
+// password reset links carry the rights of the admin who made them, so they
+// end with the admin role. A disabled User also loses all sessions, because
+// they would work again when an admin enables the User.
+func (s *Service) endLostAccess(ctx context.Context, user User) error {
+	disabled := user.Status != StatusActive
+	if !disabled && user.GlobalRole == GlobalRoleAdmin {
+		return nil
+	}
+	if err := s.repo.ExpireInvitesCreatedBy(ctx, user.ID); err != nil {
+		return err
+	}
+	if err := s.repo.SupersedePasswordResets(ctx, user.ID, disabled); err != nil {
+		return err
+	}
+	if !disabled {
+		return nil
+	}
+	if s.newSessionRevoker == nil {
+		return ErrUserServiceUnavailable
+	}
+	return s.newSessionRevoker(s.db).RevokeDisabledUserSessions(ctx, user.ID)
 }
 
 func (s *Service) LookupUser(ctx context.Context, actor Actor, email string, applicationID *string) (LookupUserResult, error) {
@@ -704,6 +860,7 @@ func (s *Service) withWriteTx(ctx context.Context, fn func(*Service) error) erro
 		txsvc.repo = NewRepository(tx)
 		txsvc.auditRepo = audit.NewRepository(tx)
 		txsvc.tx = nil
+		txsvc.db = tx
 		return fn(&txsvc)
 	})
 }

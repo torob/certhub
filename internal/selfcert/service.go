@@ -167,6 +167,7 @@ func (s *Service) SyncOnce(ctx context.Context) (Result, error) {
 	published, err := Publish(ctx, PublishOptions{
 		OutputDir: s.cfg.Runtime.OutputDir,
 		Material:  material,
+		Hostname:  desired.Hostname,
 		Now:       time.Now,
 	})
 	if err != nil {

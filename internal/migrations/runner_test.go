@@ -65,6 +65,57 @@ func TestIncompatibleErrorMatchesSentinel(t *testing.T) {
 	}
 }
 
+func TestOpenDBLimitsTheConnections(t *testing.T) {
+	db, err := OpenDB("postgres://certhub:secret@127.0.0.1:1/certhub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if got := db.Stats().MaxOpenConnections; got != migrationMaxConns {
+		t.Fatalf("MaxOpenConnections = %d, want %d", got, migrationMaxConns)
+	}
+}
+
+// Up holds the advisory lock on one connection while it works on another, so a
+// too small connection limit would block it.
+func TestParallelRunsShareTheConnectionLimitWithPostgres(t *testing.T) {
+	databaseURL := os.Getenv("CERTHUB_TEST_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("CERTHUB_TEST_DATABASE_URL is not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	db := openMigrationTestDatabase(t, databaseURL)
+	runner := NewRunner(DefaultDir)
+	errs := make(chan error)
+	const parallelUps, parallelChecks = 2, 50
+	for range parallelUps {
+		go func() {
+			_, err := runner.Up(ctx, db)
+			errs <- err
+		}()
+	}
+	for range parallelUps {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range parallelChecks {
+		go func() {
+			status, err := runner.Status(ctx, db)
+			if err == nil && !status.Compatible {
+				err = IncompatibleError{Status: status}
+			}
+			errs <- err
+		}()
+	}
+	for range parallelChecks {
+		if err := <-errs; err != nil {
+			t.Error(err)
+		}
+	}
+}
+
 func TestAcquireMigrationLockUsesPinnedConnection(t *testing.T) {
 	state := &migrationLockTestState{}
 	db := openMigrationLockTestDB(t, state)

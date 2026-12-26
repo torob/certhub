@@ -97,6 +97,30 @@ func TestPasswordHashPHCVerifyPolicyAndRehashSignal(t *testing.T) {
 	}
 }
 
+func TestUnmatchablePasswordHashCostsARealVerification(t *testing.T) {
+	first, err := UnmatchablePasswordHash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := UnmatchablePasswordHash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == second {
+		t.Fatal("two calls returned the same hash")
+	}
+	params, _, _, err := parsePHC(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if params != CurrentPasswordParams {
+		t.Fatalf("params = %+v, want %+v", params, CurrentPasswordParams)
+	}
+	if match, _, err := VerifyPassword("", first); err != nil || match {
+		t.Fatalf("verification: match=%v err=%v", match, err)
+	}
+}
+
 func TestRedactionCanaries(t *testing.T) {
 	input := `Authorization: Bearer cth_uat_v1_SECRETUSER Cookie: session=SECRETCOOKIE password=SECRETPASS otpauth://totp/Certhub:user?secret=SECRETTOTP -----BEGIN PRIVATE KEY-----SECRETKEY-----END PRIVATE KEY----- postgres://user:SECRETPG@db/certhub`
 	output := RedactString(input)

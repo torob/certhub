@@ -1,12 +1,14 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	cryptorand "crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"mime"
 	"net"
@@ -17,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	appdomain "github.com/torob/certhub/internal/applications"
@@ -53,6 +56,15 @@ type Server struct {
 	issuers *issuerdomain.Service
 	dns     *dnsdomain.Service
 	certs   *certdomain.Service
+
+	staticFiles sync.Map // file name to content, see staticFile
+
+	largeBodies chan struct{} // one entry for each request with a large body
+
+	readinessMu sync.Mutex
+	readiness   *readinessResult // the latest run, finished or not
+
+	forwardedWarnedAt atomic.Pointer[time.Time]
 }
 
 type Option func(*Server)
@@ -104,7 +116,7 @@ func WithStaticFS(static fs.FS) Option {
 }
 
 func New(cfg *config.Config, opts ...Option) *Server {
-	s := &Server{cfg: cfg, checker: platformReadiness{}, metrics: newMetrics(), static: webui.FS()}
+	s := &Server{cfg: cfg, checker: platformReadiness{}, metrics: newMetrics(), static: webui.FS(), largeBodies: make(chan struct{}, maxLargeRequestBodies)}
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -123,16 +135,20 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(context.WithValue(r.Context(), requestContextKey{}, reqctx))
 	w = &requestResponseWriter{ResponseWriter: w, ctx: r.Context()}
 
+	method := methodLabel(r.Method)
 	route := routeTemplate(r.URL.Path)
 	status := http.StatusOK
 	errorCode := ""
 	defer func() {
-		s.metrics.observe(r.Method, route, status, errorCode)
-		s.logRequest(r, reqctx, route, status, errorCode, time.Since(start))
+		s.metrics.observe(method, route, status, errorCode)
+		s.logRequest(method, reqctx, route, status, errorCode, time.Since(start))
 	}()
 
+	if !reqctx.TrustedProxyPeer && hasForwardedHeader(r.Header) {
+		s.logIgnoredForwardedHeaders(reqctx)
+	}
 	if reqctx.ForwardedMalformed && !isOperationalEndpoint(r.URL.Path) {
-		s.logForwardedHeaderSecurity(r, reqctx, route)
+		s.logForwardedHeaderSecurity(method, reqctx, route)
 		status, errorCode = writeError(w, http.StatusBadRequest, Error{
 			Code: "invalid_request", Message: "Forwarded headers are malformed or conflicting.", Retryable: false, Details: map[string]any{},
 		})
@@ -150,6 +166,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	endBody := s.readRequestBody(r, start)
+	defer endBody()
 
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == "/healthz":
@@ -178,6 +196,81 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		status = s.serveStatic(w, r)
 	}
+}
+
+const (
+	// maxRequestBodyBytes is the part of a request body that the API reads. A
+	// longer body is cut there, so its JSON is incomplete and the decoder
+	// rejects it.
+	maxRequestBodyBytes = 1 << 20
+
+	// smallRequestBodyBytes is the size up to which a body never waits. Normal
+	// bodies have less than 5 kilobytes. Only a request with very many or very
+	// long names is larger.
+	smallRequestBodyBytes = 16 << 10
+
+	// maxLargeRequestBodies is the number of requests that can have a larger
+	// body in memory at the same time. A client needs no login to send a body,
+	// so parallel large bodies could use up the memory of the process.
+	maxLargeRequestBodies = 16
+)
+
+// readRequestBody reads the complete request body and replaces r.Body with the
+// copy. A handler authenticates the request before it decodes the body. It must
+// not wait for the client between these two steps, because the access of the
+// client can end in the meantime.
+//
+// The caller calls the returned function when the request ends. It makes room
+// for the next large body.
+func (s *Server) readRequestBody(r *http.Request, start time.Time) (end func()) {
+	end = func() {}
+	// Only the API handlers use the body. The other responses can be long, and
+	// a client that does not read them would keep its body in memory.
+	if r.Body == nil || r.Body == http.NoBody || !strings.HasPrefix(r.URL.Path, "/v1/") {
+		return end
+	}
+	first, err := io.ReadAll(io.LimitReader(r.Body, smallRequestBodyBytes+1))
+	var rest []byte
+	if len(first) > smallRequestBodyBytes && err == nil {
+		if err = s.waitForLargeBody(r.Context(), start); err == nil {
+			end = func() { <-s.largeBodies }
+			rest, err = io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes-int64(len(first))))
+		}
+	}
+	r.Body = &requestBodyCopy{Closer: r.Body, data: io.MultiReader(bytes.NewReader(first), bytes.NewReader(rest)), err: err}
+	return end
+}
+
+// waitForLargeBody waits until the request can have a large body in memory. The
+// wait ends with the read timeout of the listener, like the wait for the body.
+func (s *Server) waitForLargeBody(ctx context.Context, start time.Time) error {
+	if server, ok := ctx.Value(http.ServerContextKey).(*http.Server); ok && server.ReadTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, start.Add(server.ReadTimeout))
+		defer cancel()
+	}
+	select {
+	case s.largeBodies <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// requestBodyCopy is a request body in memory. It ends with err when the
+// client did not send the complete body, so that the decoder rejects it.
+type requestBodyCopy struct {
+	io.Closer
+	data io.Reader
+	err  error
+}
+
+func (b *requestBodyCopy) Read(p []byte) (int, error) {
+	n, err := b.data.Read(p)
+	if err == io.EOF && b.err != nil {
+		err = b.err
+	}
+	return n, err
 }
 
 // serveReadyz answers the unauthenticated readiness probe. It returns only
@@ -366,22 +459,6 @@ func (s *Server) deriveRequestContext(r *http.Request, requestID string) Request
 	}
 }
 
-func (s *Server) peerTrusted(remoteAddr string) bool {
-	addr, err := netip.ParseAddr(remoteAddr)
-	if err == nil {
-		return s.peerTrustedAddr(addr)
-	}
-	host, _, err := net.SplitHostPort(remoteAddr)
-	if err != nil {
-		host = remoteAddr
-	}
-	addr, err = netip.ParseAddr(host)
-	if err != nil {
-		return false
-	}
-	return s.peerTrustedAddr(addr)
-}
-
 func (s *Server) peerTrustedAddr(addr netip.Addr) bool {
 	for _, prefix := range s.cfg.HTTP.TrustedProxyCIDRs {
 		if prefix.Contains(addr) {
@@ -398,13 +475,30 @@ type forwardedValues struct {
 	Port  string
 }
 
+// hasForwardedHeader reports a header that only a trusted proxy may set.
+func hasForwardedHeader(h http.Header) bool {
+	for _, name := range []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Host"} {
+		if len(h.Values(name)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// parseIP parses an IP address without a port. A dual-stack proxy can write an
+// IPv4 address as ::ffff:192.0.2.1, which no IPv4 CIDR contains, so the result
+// always has the IPv4 form.
+func parseIP(value string) (netip.Addr, bool) {
+	addr, err := netip.ParseAddr(value)
+	return addr.Unmap(), err == nil
+}
+
 func parseRemoteAddr(remoteAddr string) (netip.Addr, bool) {
 	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
 		host = remoteAddr
 	}
-	addr, err := netip.ParseAddr(strings.Trim(host, "[]"))
-	return addr, err == nil
+	return parseIP(strings.Trim(host, "[]"))
 }
 
 func parseForwardedHeader(values []string) (forwardedValues, bool) {
@@ -522,23 +616,21 @@ func parseForwardedForValue(value string) (netip.Addr, bool) {
 		if err != nil {
 			host = strings.Trim(value, "[]")
 		}
-		addr, err := netip.ParseAddr(host)
-		return addr, err == nil
+		return parseIP(host)
 	}
 	host, _, err := net.SplitHostPort(value)
 	if err == nil {
 		value = host
 	}
-	addr, err := netip.ParseAddr(value)
-	return addr, err == nil
+	return parseIP(value)
 }
 
 func parseXForwardedFor(values []string) ([]netip.Addr, bool) {
 	var out []netip.Addr
 	for _, header := range values {
 		for _, part := range strings.Split(header, ",") {
-			addr, err := netip.ParseAddr(strings.TrimSpace(part))
-			if err != nil {
+			addr, ok := parseIP(strings.TrimSpace(part))
+			if !ok {
 				return nil, false
 			}
 			out = append(out, addr)
@@ -668,8 +760,23 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) int {
 	}
 }
 
+// staticFile returns a file of the web UI. All requests share one copy, because
+// each response keeps its data in memory until the client has read it. The
+// embedded files do not change.
+func (s *Server) staticFile(name string) ([]byte, error) {
+	shared, ok := s.staticFiles.Load(name)
+	if !ok {
+		data, err := fs.ReadFile(s.static, name)
+		if err != nil {
+			return nil, err
+		}
+		shared, _ = s.staticFiles.LoadOrStore(name, data)
+	}
+	return shared.([]byte), nil
+}
+
 func (s *Server) writeStaticFile(w http.ResponseWriter, name string, index bool) int {
-	data, err := fs.ReadFile(s.static, name)
+	data, err := s.staticFile(name)
 	if err != nil {
 		securityHeaders(w.Header())
 		noStoreHeaders(w.Header())
@@ -698,15 +805,17 @@ func (s *Server) writeStaticFile(w http.ResponseWriter, name string, index bool)
 }
 
 func (s *Server) serveRuntimeConfig(w http.ResponseWriter) int {
-	oidcEnabled := "false"
+	authFields := "oidcEnabled:false"
 	if s.cfg != nil && s.cfg.Auth.OIDC.Enabled {
-		oidcEnabled = "true"
+		// The JSON form of a string is also a safe JavaScript literal.
+		returnURL, _ := json.Marshal(consoleReturnURL(s.cfg.Auth.OIDC))
+		authFields = "oidcEnabled:true,oidcReturnURL:" + string(returnURL)
 	}
 	securityHeaders(w.Header())
 	noStoreHeaders(w.Header())
 	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte("window.__CERTHUB_CONFIG__={auth:{oidcEnabled:" + oidcEnabled + "}};\n"))
+	_, _ = w.Write([]byte("window.__CERTHUB_CONFIG__={auth:{" + authFields + "}};\n"))
 	return http.StatusOK
 }
 
@@ -843,6 +952,9 @@ func noStoreHeaders(h http.Header) {
 func securityHeaders(h http.Header) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "no-referrer")
+	// A page of another site that opened the web UI must keep no handle on its
+	// window, so that it cannot navigate the tab during an SSO login.
+	h.Set("Cross-Origin-Opener-Policy", "same-origin")
 	h.Set("Strict-Transport-Security", "max-age=31536000")
 	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 }
@@ -877,6 +989,18 @@ func routeTemplate(p string) string {
 	}
 }
 
+// methodLabel returns the request method for metrics and logs. A client can
+// send any token as the method, and each new metric label stays in memory until
+// the process ends, so an unknown method becomes "OTHER".
+func methodLabel(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions:
+		return method
+	default:
+		return "OTHER"
+	}
+}
+
 var requestIDRE = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 
 func requestID(value string) string {
@@ -901,7 +1025,47 @@ func sanitizedReadinessChecks(checks []ReadinessCheck) []ReadinessCheck {
 	return out
 }
 
+// readinessMaxAge is how long one readiness result answers all callers. The
+// checks query PostgreSQL and /readyz needs no login, so a flood of requests
+// must not start more of them. The age counts from the start of the checks,
+// which end after two seconds, so no answer is older than two seconds.
+const readinessMaxAge = time.Second
+
+// readinessResult is one run of the readiness checks. The other fields are
+// valid after done is closed.
+type readinessResult struct {
+	started time.Time
+	done    chan struct{}
+	checks  []ReadinessCheck
+	ready   bool
+}
+
+// reusable reports that a new caller can use this run: it is still running, or
+// it is recent.
+func (r *readinessResult) reusable() bool {
+	select {
+	case <-r.done:
+		return time.Since(r.started) < readinessMaxAge
+	default:
+		return true
+	}
+}
+
+// readinessSnapshot returns the readiness checks and the ready flag. Parallel
+// callers share one run of the checks. The caller must not change the slice.
 func (s *Server) readinessSnapshot() ([]ReadinessCheck, bool) {
+	s.readinessMu.Lock()
+	result := s.readiness
+	if result != nil && result.reusable() {
+		s.readinessMu.Unlock()
+		<-result.done
+		return result.checks, result.ready
+	}
+	result = &readinessResult{started: time.Now(), done: make(chan struct{})}
+	s.readiness = result
+	s.readinessMu.Unlock()
+	defer close(result.done)
+
 	checks := sanitizedReadinessChecks(s.checker.CheckReadiness())
 	ready := true
 	for _, check := range checks {
@@ -910,6 +1074,7 @@ func (s *Server) readinessSnapshot() ([]ReadinessCheck, bool) {
 			break
 		}
 	}
+	result.checks, result.ready = checks, ready
 	return checks, ready
 }
 

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import test from "node:test";
-import { createSessionSync, type LockManagerLike, type SessionSyncEnv } from "../src/session-sync.ts";
+import { createSessionSync, isSameLogin, type LockManagerLike, type SessionSyncEnv } from "../src/session-sync.ts";
 
 type TestSession = {
   accessToken: string;
@@ -18,6 +18,9 @@ class FakeAuthServer {
   private count = 0;
   revoked = false;
   refreshBodies: string[] = [];
+  logoutTokens: string[] = [];
+  // Runs after the server handled a refresh and before the response arrives.
+  beforeResponse?: () => void;
 
   login(): TestSession {
     return { accessToken: this.issue(), syncId: randomID(), channelId: randomID(), generation: 0 };
@@ -26,6 +29,12 @@ class FakeAuthServer {
   async refresh(token: string): Promise<string | undefined> {
     this.refreshBodies.push(token);
     await new Promise((resolve) => setTimeout(resolve, 5));
+    const next = this.rotate(token);
+    this.beforeResponse?.();
+    return next;
+  }
+
+  private rotate(token: string): string | undefined {
     const status = this.tokens.get(token);
     if (!status || this.revoked) return undefined;
     if (status !== "active") {
@@ -34,6 +43,11 @@ class FakeAuthServer {
     }
     this.tokens.set(token, "rotated");
     return this.issue();
+  }
+
+  logout(token: string) {
+    this.logoutTokens.push(token);
+    if (this.accepts(token)) this.revoked = true;
   }
 
   accepts(token: string | undefined): boolean {
@@ -104,8 +118,14 @@ function openTab(server: FakeAuthServer, env: SessionSyncEnv, copied?: TestSessi
         rotate: async (current) => {
           const token = await server.refresh(current.accessToken);
           return token ? { ...current, accessToken: token } : undefined;
-        }
+        },
+        revoke: async (current) => server.logout(current.accessToken)
       });
+    },
+    // Another login in this tab.
+    login(session: TestSession) {
+      stored = { ...session };
+      sync.track(stored);
     },
     logout() {
       stored = undefined;
@@ -385,4 +405,63 @@ test("without Web Locks, BroadcastChannel and localStorage: a single tab refresh
   } finally {
     tab.close();
   }
+});
+
+test("sign-out while the refresh request runs: the new token is revoked and not stored", async () => {
+  const server = new FakeAuthServer();
+  const tab = openTab(server, browserEnv(), server.login());
+  try {
+    server.beforeResponse = () => tab.logout();
+    assert.equal((await tab.refresh()).status, "ended");
+    assert.equal(tab.stored(), undefined, "the tab has a session after the sign-out");
+    assert.deepEqual(server.logoutTokens, ["cth_uat_v1_1"]);
+    assert.equal(server.revoked, true, "the new token still works");
+  } finally {
+    tab.close();
+  }
+});
+
+test("another login while the refresh request runs: the tab keeps the new session", async () => {
+  const server = new FakeAuthServer();
+  const tab = openTab(server, browserEnv(), server.login());
+  const next = new FakeAuthServer().login();
+  try {
+    server.beforeResponse = () => tab.login(next);
+    assert.equal((await tab.refresh()).status, "ended");
+    assert.deepEqual(tab.stored(), next);
+    assert.equal(server.revoked, true, "the new token of the first login still works");
+    // The server also rejects a refresh of a revoked session. This is not a
+    // failure of the session that the tab has now.
+    tab.login(server.login());
+    assert.equal((await tab.refresh()).status, "ended");
+    assert.deepEqual(tab.stored(), next);
+    assert.equal(server.refreshBodies.length, 2);
+  } finally {
+    tab.close();
+  }
+});
+
+test("a refresh for a session that the tab does not have sends no request", async () => {
+  const server = new FakeAuthServer();
+  const session = server.login();
+  const tab = openTab(server, browserEnv(), session);
+  try {
+    tab.logout();
+    assert.equal((await tab.refresh(session)).status, "ended");
+    const next = new FakeAuthServer().login();
+    tab.login(next);
+    assert.equal((await tab.refresh(session)).status, "ended");
+    assert.deepEqual(tab.stored(), next);
+    assert.deepEqual(server.refreshBodies, []);
+  } finally {
+    tab.close();
+  }
+});
+
+test("isSameLogin: only the stored session of the same login matches, also after a refresh", () => {
+  const session = { accessToken: "cth_uat_v1_0", syncId: "one" };
+  assert.equal(isSameLogin({ accessToken: "cth_uat_v1_1", syncId: "one" }, session), true);
+  assert.equal(isSameLogin(undefined, session), false);
+  assert.equal(isSameLogin({ accessToken: "", syncId: "one" }, session), false);
+  assert.equal(isSameLogin({ accessToken: "cth_uat_v1_2", syncId: "two" }, session), false);
 });

@@ -23,6 +23,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/torob/certhub/internal/config"
 	security "github.com/torob/certhub/internal/crypto"
 )
 
@@ -106,10 +107,11 @@ func (e *Error) Error() string {
 	return b.String()
 }
 
-// Retryable reports whether a later attempt can succeed: a transport error,
-// 429, or a 5xx status (for example, a sealed Vault returns 503).
+// Retryable reports whether a later attempt can succeed: a transport error, a
+// redirect (a standby node that cannot reach the active node), 429, or a 5xx
+// status (for example, a sealed Vault returns 503).
 func (e *Error) Retryable() bool {
-	return e.StatusCode == 0 || e.StatusCode == http.StatusTooManyRequests || e.StatusCode >= 500
+	return e.StatusCode == 0 || isRedirect(e.StatusCode) || e.StatusCode == http.StatusTooManyRequests || e.StatusCode >= 500
 }
 
 // Rejected reports whether Vault refused the request (a 4xx status other
@@ -280,7 +282,10 @@ func (c *Client) post(ctx context.Context, op, address string, token Token, segm
 	if !token.Empty() {
 		req.Header.Set(vaultTokenHeader, token.value)
 	}
-	resp, err := c.HTTP.Do(req)
+	// Never follow a redirect: it would send the AppRole credentials or the
+	// token to a URL that the operator did not configure, and it can turn a
+	// revoke into a GET that succeeds without a revocation.
+	resp, err := config.RefuseRedirects(c.HTTP).Do(req)
 	if err != nil {
 		return &Error{Op: op, transport: transportMessage(err)}
 	}
@@ -291,6 +296,9 @@ func (c *Client) post(ctx context.Context, op, address string, token Token, segm
 	}
 	if len(body) > maxResponseBytes {
 		return &Error{Op: op, StatusCode: resp.StatusCode, transport: "response is too large"}
+	}
+	if isRedirect(resp.StatusCode) {
+		return &Error{Op: op, StatusCode: resp.StatusCode, transport: "redirects are not followed"}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &Error{Op: op, StatusCode: resp.StatusCode, Messages: vaultErrorMessages(body)}
@@ -306,6 +314,8 @@ func (c *Client) post(ctx context.Context, op, address string, token Token, segm
 	}
 	return nil
 }
+
+func isRedirect(status int) bool { return status >= 300 && status < 400 }
 
 func endpointURL(address string, segments []string) (string, error) {
 	base, err := url.Parse(address)

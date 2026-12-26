@@ -23,6 +23,11 @@ const (
 	migrationLockTimeout     = 30 * time.Second
 	migrationUnlockTimeout   = 5 * time.Second
 	migrationLockPoll        = 100 * time.Millisecond
+
+	// migrationMaxConns keeps the handle from using up max_connections of
+	// PostgreSQL. Up needs two connections: one holds the advisory lock, the
+	// other applies the migrations. The others are for parallel callers.
+	migrationMaxConns = 4
 )
 
 var (
@@ -62,7 +67,9 @@ func OpenDB(url string) (*sql.DB, error) {
 		return nil, fmt.Errorf("postgresql migration config: %w", err)
 	}
 	cfg.ConnectTimeout = 5 * time.Second
-	return stdlib.OpenDB(*cfg), nil
+	db := stdlib.OpenDB(*cfg)
+	db.SetMaxOpenConns(migrationMaxConns)
+	return db, nil
 }
 
 func NewRunner(dir string) Runner {

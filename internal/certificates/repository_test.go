@@ -174,7 +174,7 @@ func TestEnsureAndClaimIssuanceJobsUseActiveVersionLease(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(db.query, "for update skip locked") || !strings.Contains(db.query, "locked_until <= now()") {
+	if !strings.Contains(db.query, "for update of j skip locked") || !strings.Contains(db.query, "locked_until <= now()") {
 		t.Fatalf("claim query missing lease locking: %s", db.query)
 	}
 }

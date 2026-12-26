@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	appdomain "github.com/torob/certhub/internal/applications"
 	certdomain "github.com/torob/certhub/internal/certificates"
 	"github.com/torob/certhub/internal/users"
 )
@@ -60,7 +61,7 @@ func TestApplicationIssuerAllowlistRoutes(t *testing.T) {
 
 func TestApplicationIssuerAllowlistRejectsNonAdmins(t *testing.T) {
 	app := httpFakeApplication(time.Now().UTC(), nil)
-	store := &httpAppFakeStore{application: app}
+	store := &httpAppFakeStore{application: app, grantRole: appdomain.GrantRoleManager}
 	handler, token := applicationDeleteTestHandler(t, users.GlobalRoleUser, store, &httpAppFakeAudit{})
 	req := httptest.NewRequest(http.MethodPost, "/v1/applications/"+app.ID+"/issuers", strings.NewReader(`{"issuer_id":"62345678-1234-4234-9234-123456789abc"}`))
 	req.Header.Set("Authorization", "Bearer "+token)

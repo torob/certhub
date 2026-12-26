@@ -3,14 +3,18 @@ package config
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -145,6 +149,43 @@ func TestOutboundProxyURLReturnsNamedProxy(t *testing.T) {
 	if proxy.String() != "http://proxy.example:8080" {
 		t.Fatalf("proxy = %s", proxy)
 	}
+}
+
+func TestRefuseRedirectsReturnsAndLogsTheRedirectResponse(t *testing.T) {
+	var requests atomic.Int32
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		http.Redirect(w, r, "/target?token=redirect-secret", http.StatusTemporaryRedirect)
+	}))
+	defer upstream.Close()
+	var logs bytes.Buffer
+	client, err := NewOutboundHTTPClient(OutboundHTTPConfig{}, "", NewOutboundHTTPLogger(&logs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	trustTestServer(client, upstream)
+	resp, err := RefuseRedirects(client).Post(upstream.URL+"/login", "text/plain", strings.NewReader("payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTemporaryRedirect || requests.Load() != 1 {
+		t.Fatalf("status = %d, requests = %d", resp.StatusCode, requests.Load())
+	}
+	events := decodeOutboundHTTPEvents(t, logs.String())
+	if len(events) != 1 || events[0]["path"] != "/login" || events[0]["status"] != float64(http.StatusTemporaryRedirect) || events[0]["error"] != errNoOutboundRedirect.Error() {
+		t.Fatalf("events = %#v", events)
+	}
+	if strings.Contains(logs.String(), "redirect-secret") {
+		t.Fatalf("log has the query of the redirect target: %s", logs.String())
+	}
+}
+
+// trustTestServer makes an outbound client accept the certificate of server.
+func trustTestServer(client *http.Client, server *httptest.Server) {
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	client.Transport.(*outboundHTTPLoggingTransport).base.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
 }
 
 func TestOutboundHTTPLoggerLogsFailureWithoutSensitiveRequestData(t *testing.T) {

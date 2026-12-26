@@ -71,7 +71,7 @@ func TestListAuditRejectsInvalidActions(t *testing.T) {
 
 func TestListEventsSetsUserLabelsOnlyForAdminsAndDedupesActions(t *testing.T) {
 	appID := "22345678-1234-4234-9234-123456789abc"
-	visibility := serviceFakeVisibility{ids: []string{appID}}
+	visibility := serviceFakeVisibility{appID: "manager"}
 
 	repo := &serviceFakeEventStore{}
 	service := NewService(ServiceConfig{Repository: repo, ApplicationReader: visibility})

@@ -99,7 +99,7 @@ func newVaultIntermediate(t *testing.T, permitted string) (*x509.Certificate, *e
 		t.Fatal(err)
 	}
 	rootTemplate := &x509.Certificate{
-		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Torob App Root CA"},
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Example Root CA"},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
 		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
 	}
@@ -113,7 +113,7 @@ func newVaultIntermediate(t *testing.T, permitted string) (*x509.Certificate, *e
 		t.Fatal(err)
 	}
 	template := &x509.Certificate{
-		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "Torob App Intermediate " + permitted},
+		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "Example Intermediate " + permitted},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
 		IsCA: true, BasicConstraintsValid: true, MaxPathLenZero: true,
 		KeyUsage:                    x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
@@ -142,7 +142,7 @@ func configureVaultIssuance(t *testing.T, fixture *issuanceWorkerFixture, permit
 			ID:     vaultTestIssuerID,
 			Type:   issuerdomain.TypeVault,
 			Status: issuerdomain.StatusActive,
-			Vault:  &issuerdomain.VaultConfig{Address: "https://vault-pki.torob.ir:8443", Mount: "torob-intermediates", Role: "leaf-torob-app-ir", AuthMount: "approle"},
+			Vault:  &issuerdomain.VaultConfig{Address: "https://vault.example.com:8443", Mount: "pki-intermediates", Role: "leaf-app-example-com", AuthMount: "approle"},
 		},
 		vaultAuth: sealed,
 	}
@@ -154,14 +154,14 @@ func configureVaultIssuance(t *testing.T, fixture *issuanceWorkerFixture, permit
 		IssuerID:       vaultTestIssuerID,
 		Status:         certificates.StatusPending,
 		KeyType:        certificates.KeyTypeECDSAP256,
-		NormalizedSANs: []string{"*.torob-app.ir", "api.torob-app.ir"},
+		NormalizedSANs: []string{"*.app.example.com", "api.app.example.com"},
 	}
 	fixture.store.version = fixture.version
 }
 
 func TestVaultIssuanceStoresLeafAndIntermediateWithoutACMEOrDNS(t *testing.T) {
 	fixture := newIssuanceWorkerFixture(t)
-	configureVaultIssuance(t, &fixture, "torob-app.ir")
+	configureVaultIssuance(t, &fixture, "app.example.com")
 	job, processed, err := fixture.service.CompleteNextIssuanceJob(context.Background(), "worker-1")
 	if err != nil || !processed {
 		t.Fatalf("processed=%v err=%v failures=%#v", processed, err, fixture.store.failJobCalls)
@@ -173,12 +173,12 @@ func TestVaultIssuanceStoresLeafAndIntermediateWithoutACMEOrDNS(t *testing.T) {
 		t.Fatalf("logins=%d revoke-self=%d", len(fixture.vault.logins), fixture.vault.revokedSelf)
 	}
 	sign := fixture.vault.signs[0]
-	if sign.Mount != "torob-intermediates" || sign.Role != "leaf-torob-app-ir" || sign.CommonName != "*.torob-app.ir" || strings.Join(sign.AltNames, ",") != "*.torob-app.ir,api.torob-app.ir" {
+	if sign.Mount != "pki-intermediates" || sign.Role != "leaf-app-example-com" || sign.CommonName != "*.app.example.com" || strings.Join(sign.AltNames, ",") != "*.app.example.com,api.app.example.com" {
 		t.Fatalf("sign request = %+v", sign)
 	}
 	stored := fixture.store.storeMaterialCalls[0]
 	chain := parseTestPEMCertificates(t, stored.ChainPEM)
-	if len(chain) != 1 || chain[0].Subject.CommonName != "Torob App Intermediate torob-app.ir" {
+	if len(chain) != 1 || chain[0].Subject.CommonName != "Example Intermediate app.example.com" {
 		t.Fatalf("chain must be the intermediate only: %#v", chain)
 	}
 	if stored.FullchainPEM != stored.CertPEM+stored.ChainPEM {
@@ -205,14 +205,14 @@ func TestVaultIssuanceRefusesBadChainsWithoutRetry(t *testing.T) {
 		mutate    func(*x509.Certificate)
 	}{
 		"intermediate of another domain": {permitted: "trob.ir"},
-		"client auth leaf": {permitted: "torob-app.ir", mutate: func(c *x509.Certificate) {
+		"client auth leaf": {permitted: "app.example.com", mutate: func(c *x509.Certificate) {
 			c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}
 		}},
-		"key encipherment leaf": {permitted: "torob-app.ir", mutate: func(c *x509.Certificate) {
+		"key encipherment leaf": {permitted: "app.example.com", mutate: func(c *x509.Certificate) {
 			c.KeyUsage = x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment
 		}},
-		"extra name": {permitted: "torob-app.ir", mutate: func(c *x509.Certificate) {
-			c.DNSNames = append(c.DNSNames, "extra.torob-app.ir")
+		"extra name": {permitted: "app.example.com", mutate: func(c *x509.Certificate) {
+			c.DNSNames = append(c.DNSNames, "extra.app.example.com")
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -247,7 +247,7 @@ func TestVaultIssuanceClassifiesVaultErrors(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			fixture := newIssuanceWorkerFixture(t)
-			configureVaultIssuance(t, &fixture, "torob-app.ir")
+			configureVaultIssuance(t, &fixture, "app.example.com")
 			fixture.vault.loginErr = tt.loginErr
 			fixture.vault.signErr = tt.signErr
 			_, _, _ = fixture.service.CompleteNextIssuanceJob(context.Background(), "worker-1")
@@ -267,7 +267,7 @@ func TestVaultIssuanceClassifiesVaultErrors(t *testing.T) {
 
 func TestVaultIssuanceWithoutCredentialsFailsWithoutRetry(t *testing.T) {
 	fixture := newIssuanceWorkerFixture(t)
-	configureVaultIssuance(t, &fixture, "torob-app.ir")
+	configureVaultIssuance(t, &fixture, "app.example.com")
 	store := fixture.service.Issuers.(fakeIssuerStore)
 	store.vaultAuth = "{\"version\":\"1\",\"alg\":\"AES-256-GCM\",\"key_id\":\"default\",\"nonce\":\"AAAAAAAAAAAAAAAA\",\"ciphertext\":\"AAAA\",\"aad_context\":\"x\"}"
 	fixture.service.Issuers = store
@@ -282,7 +282,7 @@ func TestVaultIssuanceWithoutCredentialsFailsWithoutRetry(t *testing.T) {
 
 func configureVaultRevocation(t *testing.T, fixture *issuanceWorkerFixture, versions int) {
 	t.Helper()
-	configureVaultIssuance(t, fixture, "torob-app.ir")
+	configureVaultIssuance(t, fixture, "app.example.com")
 	fixture.store.claimJob.Reason = certificates.JobReasonRevocationRetry
 	var list []certificates.CertificateVersion
 	for i := 0; i < versions; i++ {
@@ -291,8 +291,8 @@ func configureVaultRevocation(t *testing.T, fixture *issuanceWorkerFixture, vers
 			t.Fatal(err)
 		}
 		template := &x509.Certificate{
-			SerialNumber: big.NewInt(int64(0x0a0b + i)), Subject: pkix.Name{CommonName: "api.torob-app.ir"},
-			DNSNames: []string{"api.torob-app.ir"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+			SerialNumber: big.NewInt(int64(0x0a0b + i)), Subject: pkix.Name{CommonName: "api.app.example.com"},
+			DNSNames: []string{"api.app.example.com"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
 			KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		}
 		der, err := x509.CreateCertificate(rand.Reader, template, fixture.vault.intermediate, &key.PublicKey, fixture.vault.key)

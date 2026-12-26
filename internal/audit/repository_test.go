@@ -73,6 +73,27 @@ func TestAppendRejectsSystemIdentityID(t *testing.T) {
 	}
 }
 
+func TestListAuditFiltersEventsForARestrictedReader(t *testing.T) {
+	readerID, otherID := "12345678-1234-4234-9234-123456789abc", "22345678-1234-4234-9234-123456789abc"
+	params := ListEventsParams{RestrictedReaderID: &readerID, IdentityID: &otherID}
+	list, count := &fakeDB{rows: fakeRows{}}, &fakeDB{row: fakeRow{values: nil}}
+	if _, err := NewRepository(list).List(context.Background(), params); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = NewRepository(count).Count(context.Background(), params)
+	for name, db := range map[string]*fakeDB{"list": list, "count": count} {
+		// The page and the total must come from the same filter.
+		for _, required := range []string{"identity_id = $1", "target_type = any($2::text[])", "(identity_type <> 'user' or identity_id = $3)"} {
+			if !strings.Contains(db.query, required) {
+				t.Fatalf("%s query is missing %q: %s", name, required, db.query)
+			}
+		}
+		if types := db.args[1].([]string); strings.Join(types, ",") != "application,certificate,certificate_version" || db.args[2] != readerID {
+			t.Fatalf("%s args = %#v", name, db.args)
+		}
+	}
+}
+
 type fakeDB struct {
 	query string
 	args  []any

@@ -23,6 +23,11 @@ var (
 	ErrProviderDiscovery             = errors.New("dns provider zone discovery failed")
 )
 
+// zoneDiscoveryTimeout limits the requests of one zone discovery with all their
+// retries. It is shorter than the time of a refresh job, so the job can still
+// store the failure.
+const zoneDiscoveryTimeout = 3 * time.Minute
+
 type Store interface {
 	Create(context.Context, CreateProviderParams) (Provider, error)
 	Get(context.Context, string) (Provider, error)
@@ -50,6 +55,9 @@ type Actor struct {
 	ID         string
 	GlobalRole users.GlobalRole
 	System     bool
+	// SessionID is the session of an authenticated User. A write checks that
+	// it is still active. System actors have no session.
+	SessionID string
 }
 
 type AuditContext struct {
@@ -151,7 +159,7 @@ func (s *Service) GetProvider(ctx context.Context, actor Actor, id string) (Prov
 
 func (s *Service) CreateProvider(ctx context.Context, actor Actor, params CreateProviderServiceParams, auditCtx AuditContext) (Provider, error) {
 	var result Provider
-	err := s.withWriteTx(ctx, func(txsvc *Service) error {
+	err := s.withWriteTx(ctx, actor, func(txsvc *Service, actor Actor) error {
 		provider, err := txsvc.createProvider(ctx, actor, params, auditCtx)
 		if err == nil {
 			result = provider
@@ -204,7 +212,7 @@ func (s *Service) createProvider(ctx context.Context, actor Actor, params Create
 
 func (s *Service) UpdateProvider(ctx context.Context, actor Actor, id string, params UpdateProviderServiceParams, auditCtx AuditContext) (Provider, error) {
 	var result Provider
-	err := s.withWriteTx(ctx, func(txsvc *Service) error {
+	err := s.withWriteTx(ctx, actor, func(txsvc *Service, actor Actor) error {
 		provider, err := txsvc.updateProvider(ctx, actor, id, params, auditCtx)
 		if err == nil {
 			result = provider
@@ -281,7 +289,7 @@ func (s *Service) ListZones(ctx context.Context, actor Actor, providerID string,
 
 func (s *Service) AddZone(ctx context.Context, actor Actor, providerID, zoneName string, auditCtx AuditContext) (Zone, error) {
 	var result Zone
-	err := s.withWriteTx(ctx, func(txsvc *Service) error {
+	err := s.withWriteTx(ctx, actor, func(txsvc *Service, actor Actor) error {
 		zone, err := txsvc.addZone(ctx, actor, providerID, zoneName, auditCtx)
 		if err == nil {
 			result = zone
@@ -316,7 +324,7 @@ func (s *Service) addZone(ctx context.Context, actor Actor, providerID, zoneName
 }
 
 func (s *Service) DeleteZone(ctx context.Context, actor Actor, providerID, zoneID string, auditCtx AuditContext) error {
-	return s.withWriteTx(ctx, func(txsvc *Service) error {
+	return s.withWriteTx(ctx, actor, func(txsvc *Service, actor Actor) error {
 		return txsvc.deleteZone(ctx, actor, providerID, zoneID, auditCtx)
 	})
 }
@@ -376,7 +384,7 @@ func (s *Service) ListDiscoveredZones(ctx context.Context, actor Actor, provider
 
 func (s *Service) RefreshZones(ctx context.Context, actor Actor, providerID string, auditCtx AuditContext) (RefreshJob, error) {
 	var result RefreshJob
-	err := s.withWriteTx(ctx, func(txsvc *Service) error {
+	err := s.withWriteTx(ctx, actor, func(txsvc *Service, actor Actor) error {
 		job, err := txsvc.refreshZones(ctx, actor, providerID, auditCtx)
 		if err == nil {
 			result = job
@@ -465,7 +473,9 @@ func (s *Service) discoverProviderZones(ctx context.Context, providerID string) 
 	if err != nil {
 		return Provider{}, nil, ErrProviderDiscovery
 	}
-	zones, err := lister.ListZones(ctx, json.RawMessage(plaintext))
+	listCtx, cancel := context.WithTimeout(ctx, zoneDiscoveryTimeout)
+	defer cancel()
+	zones, err := lister.ListZones(listCtx, json.RawMessage(plaintext))
 	if err != nil {
 		return Provider{}, nil, ErrProviderDiscovery
 	}
@@ -489,18 +499,40 @@ func (s *Service) readyWithKeys() error {
 	return nil
 }
 
-func (s *Service) withWriteTx(ctx context.Context, fn func(*Service) error) error {
+// withWriteTx runs fn in a transaction. fn must use the actor that it gets: it
+// has the role that the User has now, not the role at the authentication of
+// the request.
+func (s *Service) withWriteTx(ctx context.Context, actor Actor, fn func(*Service, Actor) error) error {
 	if s.tx == nil {
-		return fn(s)
+		return fn(s, actor)
 	}
 	return storage.WithTx(ctx, s.tx, func(ctx context.Context, tx storage.Tx) error {
+		current, err := reloadActor(ctx, tx, actor)
+		if err != nil {
+			return err
+		}
 		txsvc := *s
 		txsvc.repo = NewRepository(tx)
 		if s.auditRepo != nil {
 			txsvc.auditRepo = audit.NewRepository(tx)
 		}
-		return fn(&txsvc)
+		return fn(&txsvc, current)
 	})
+}
+
+func reloadActor(ctx context.Context, tx storage.Tx, actor Actor) (Actor, error) {
+	if actor.System {
+		return actor, nil
+	}
+	role, err := users.ReloadActor(ctx, tx, actor.ID, actor.SessionID)
+	if errors.Is(err, users.ErrActorRevoked) {
+		return Actor{}, ErrForbidden
+	}
+	if err != nil {
+		return Actor{}, err
+	}
+	actor.GlobalRole = role
+	return actor, nil
 }
 
 func validatedCredentialJSON(providerType ProviderType, raw json.RawMessage) ([]byte, error) {

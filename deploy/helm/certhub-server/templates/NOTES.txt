@@ -1,0 +1,38 @@
+{{- $config := fromYaml .Values.config.yaml -}}
+{{- $http := get $config "http" | default dict -}}
+{{- $server := get $config "server" | default dict -}}
+{{- $tls := get $config "tls" | default dict -}}
+{{- $plainHTTP := eq (toString (get $http "require_https")) "false" -}}
+Certhub server {{ .Values.image.tag | default .Chart.AppVersion }} listens on Service {{ .Release.Name }}-certhub-server:{{ .Values.service.port }}
+in namespace {{ .Release.Namespace }}.
+
+The server reads these Secrets in the release namespace:
+  {{ .Values.env.databaseUrlSecretName }}, key {{ .Values.env.databaseUrlSecretKey }}: PostgreSQL URL
+  {{ .Values.env.encryptionKeySecretName }}, key {{ .Values.env.encryptionKeySecretKey }}: encryption key
+
+The Service has no TLS. Put an ingress that ends TLS in front of it, and set in
+config.yaml:
+  http.trusted_proxy_cidrs: the CIDRs from which the ingress controller connects
+    to the Pod. The ingress must send X-Forwarded-For and X-Forwarded-Proto.
+  server.public_hostname: the DNS name of the ingress.
+{{- if $plainHTTP }}
+
+WARNING: http.require_https is false. The server accepts passwords, tokens and
+private keys over plain HTTP. Use this only for a local test.
+{{- end }}
+{{- if not (or (get $http "trusted_proxy_cidrs") (get $tls "cert_file")) }}
+{{- if $plainHTTP }}
+
+WARNING: http.trusted_proxy_cidrs is empty. Behind an ingress, all clients then
+have the address of the ingress, so one client can block the login of all users.
+{{- else }}
+
+WARNING: http.trusted_proxy_cidrs is empty. The server refuses every request
+except /healthz and /readyz with "HTTPS is required for this endpoint."
+{{- end }}
+{{- end }}
+{{- if not (get $server "public_hostname") }}
+
+WARNING: server.public_hostname is empty. The server accepts every Host value
+and uses it in invite and password reset links.
+{{- end }}

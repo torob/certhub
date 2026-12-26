@@ -96,7 +96,7 @@ Configuration keys:
 | `http.bind_addr` | No | string | `:8080` | HTTP listen address for the backend process. |
 | `http.metrics_bind_addr` | No | string | Empty | Listen address (`host:port`) of a separate plain-HTTP listener that serves only `GET /metrics`. Empty means no metrics listener and no metrics endpoint. Must differ from `http.bind_addr`. The listener never uses TLS, so bind it to an internal address only and allow only the scraper at the firewall. |
 | `http.require_https` | No | boolean | `true` | Requires effective HTTPS for the normal TCP API. Disable only for local development or isolated test environments. |
-| `http.trusted_proxy_cidrs` | No | string array | Empty | CIDRs for reverse proxies whose forwarded headers may be trusted for client IP and scheme derivation. Empty means forwarded headers are ignored. |
+| `http.trusted_proxy_cidrs` | No | string array | Empty | CIDRs for reverse proxies whose forwarded headers may be trusted for client IP and scheme derivation. Empty means forwarded headers are ignored. Behind a reverse proxy this value is required for correct source IPs: without it all clients share the source IP of the proxy and one login rate limit. |
 | `server.public_hostname` | Required when self-certificate sync is enabled | `dns_name` | Empty | Exact public DNS hostname for this Certhub server. Used for Host allowlisting, URL generation, the self-certificate SAN, and future server-hostname features. |
 | `tls.cert_file` | No | filesystem path | Empty | Optional fullchain PEM path for the backend process's direct TLS listener. Must be configured together with `tls.key_file`. |
 | `tls.key_file` | No | filesystem path | Empty | Optional private-key PEM path for the backend process's direct TLS listener. Must be configured together with `tls.cert_file`. |
@@ -107,6 +107,7 @@ Configuration keys:
 | `self_certificate.sync_interval_seconds` | No | integer | `300` | Periodic self-certificate sync interval. Must be positive. |
 | `log.level` | No | enum | `info` | One of `debug`, `info`, `warn`, `error`. |
 | `workers.concurrency` | No | integer | `4` | Maximum concurrent issuer worker jobs. Must be positive. |
+| `workers.max_new_certificates_per_application_per_day` | No | integer | `1000` | Number of Certificates that one Application may create in 24 hours. A deleted Certificate also counts. Above it, the creation of a new Certificate returns `409 conflict` with `Retry-After`. `0` means no limit. Must not be negative. The reserved `certhub_server` Application is exempt. All Applications share the ACME account of an issuer, so set this value below the limits of the CA when one Application must not use them up. |
 | `api.default_retry_after_seconds` | No | integer | `10` | Default retry hint for pending material/archive responses when no more specific retry time is known. Must be positive. |
 | `acme.order_timeout_seconds` | No | integer | `600` | Timeout for one ACME order attempt. Must be positive. |
 | `dns.propagation_timeout_seconds` | No | integer | `120` | Maximum DNS propagation wait before an issuance attempt fails. Must be positive. |
@@ -125,14 +126,14 @@ Configuration keys:
 | `outbound_http.vault.proxy` | No | machine_name or empty string | Empty | Named proxy used for HashiCorp Vault PKI requests of `vault` issuers (AppRole login, sign, revoke, token revoke-self). Empty means direct. |
 | `outbound_http.retry.max_attempts` | No | integer 1-10 | `5` | Total attempts for replay-safe outbound network operations; `1` disables retries. |
 | `outbound_http.retry.initial_backoff_seconds` | No | positive integer | `1` | Initial retry backoff before jitter. |
-| `outbound_http.retry.max_backoff_seconds` | No | positive integer | `8` | Maximum generated retry backoff; must not be lower than the initial backoff. |
+| `outbound_http.retry.max_backoff_seconds` | No | positive integer | `8` | Maximum generated retry backoff; must not be lower than the initial backoff. A value above `60` also raises the longest `Retry-After` that Certhub waits for. |
 | `auth.password.enabled` | No | boolean | `true` | Enables `POST /v1/auth/login` with User email and password. |
 | `auth.password.2fa_required` | No | boolean | `true` | Requires native Certhub 2FA for password login. Applies only to password auth, not OIDC. |
 | `auth.oidc.enabled` | No | boolean | `false` | Enables OIDC browser login endpoints. |
 | `auth.oidc.issuer_url` | Required when OIDC is enabled | `https_url` | None | OIDC issuer URL. |
 | `auth.oidc.client_id` | Required when OIDC is enabled | string | None | OIDC public client ID. |
 | `auth.oidc.redirect_url` | Required when OIDC is enabled | `https_url` | None | Callback URL registered with the OIDC provider. |
-| `auth.oidc.allowed_return_urls` | No | string array | Empty | Optional allowlist for frontend return URLs after OIDC login. Empty means only `auth.oidc.redirect_url` origin is allowed. |
+| `auth.oidc.allowed_return_urls` | No | string array | Empty | Optional allowlist for frontend return URLs after OIDC login. Empty means only `auth.oidc.redirect_url` origin is allowed. The web UI returns to the first listed URL on the origin of `auth.oidc.redirect_url`. When no listed URL is on that origin, it returns to the first one. |
 | `auth.user_access_token_ttl_seconds` | No | integer | `300` | Lifetime for human User access tokens. Default is 5 minutes. Must be positive. |
 | `auth.user_session_ttl_seconds` | No | integer | `28800` | Absolute lifetime for human User login sessions. Default is 8 hours. Must be greater than access token TTL. |
 | `application_tokens.default_ttl_seconds` | No | integer | `7776000` | Default Application token lifetime when the create request omits `expires_at`. Default is 90 days. Must be positive. |
@@ -164,6 +165,7 @@ log:
   level: "info"
 workers:
   concurrency: 4
+  max_new_certificates_per_application_per_day: 1000
 api:
   default_retry_after_seconds: 10
 acme:
@@ -285,7 +287,7 @@ Description and notes:
 - They must use the same service-layer functions as HTTP handlers. Commands must not duplicate business rules, validation, authorization-sensitive invariants, audit construction, encryption, password hashing, ACME/DNS credential handling, or model persistence logic.
 - Commands run with internal system authority and must write audit events with `identity_type=system`, `identity_id=null`, and command metadata that identifies the command name without including secrets.
 - Commands must validate input with the same validators used by API handlers.
-- Secret inputs must not be accepted as positional arguments or ordinary command-line flags because process arguments are commonly visible through process listings and shell history, except that `bootstrap create-admin --password <value>` is supported as an explicitly documented convenience path. Prefer stdin, an environment variable explicitly named by a flag, or a protected file whose safety checks match config-file secret handling.
+- Secret inputs must not be accepted as positional arguments or ordinary command-line flags because process arguments are commonly visible through process listings and shell history, except that `bootstrap create-admin --password <value>` and `bootstrap create-dns-provider --token <value>` are supported as explicitly documented convenience paths. Both print a warning on stderr that other local users can read the value. Prefer stdin, an environment variable explicitly named by a flag, or a protected file: a regular file, not a symlink, that only its owner can access and that has no symlink or world-writable directory in its path.
 - Command output must be machine-readable when `--json` is set and human-readable otherwise. In both modes, output must not include secrets except for one-time bootstrap TOTP provisioning material explicitly documented below.
 
 Common flags:
@@ -303,7 +305,7 @@ certhub-server bootstrap --interactive [--config <path>]
 certhub-server bootstrap create-admin [--config <path>] --email <email> --display-name <name> [--password <value>|--password-stdin|--password-env <env>|--password-file <path>] [--allow-existing-admin]
 certhub-server bootstrap create-admin --interactive [--config <path>] [--allow-existing-admin]
 certhub-server bootstrap create-issuer [--config <path>] --name <machine_name> --directory-url <https_url> --contact-email <email> [--default] [--renewal-window-seconds <seconds>]
-certhub-server bootstrap create-dns-provider [--config <path>] --name <machine_name> --type <cloudflare|arvancloud> --zone-mode <auto|manual> [--credentials-stdin|--credentials-env <env>|--credentials-file <path>]
+certhub-server bootstrap create-dns-provider [--config <path>] --name <machine_name> --type <cloudflare|arvancloud> --zone-mode <auto|manual> [--token <value>|--token-stdin|--token-env <env>|--token-file <path>]
 certhub-server bootstrap add-dns-provider-zone [--config <path>] --dns-provider <name-or-id> --zone <dns_name>
 certhub-server bootstrap refresh-dns-provider-zones [--config <path>] --dns-provider <name-or-id>
 ```
@@ -312,9 +314,9 @@ Command-specific rules:
 
 - `migrate` applies pending PostgreSQL migrations and exits. It is safe to run before other bootstrap commands. Other direct database commands may run migrations automatically before their own service call, but must use the same migration runner and locking.
 - `bootstrap create-admin` creates a global `admin` User. It must fail if any active global admin already exists unless `--allow-existing-admin` is set for explicit emergency recovery. Successful creation must write a `bootstrap_admin_created` audit event with `identity_type=system`.
-- `bootstrap create-admin` must support password auth or passwordless OIDC provisioning by verified email when OIDC is enabled. It must not accept OIDC issuer or subject from a human. It accepts at most one explicit password source from `--password`, `--password-stdin`, `--password-env`, or `--password-file`; when no explicit source is provided on a TTY human-output run, it prompts for password and confirmation. If password is provided while `auth.password.2fa_required=true`, the command must generate and enable TOTP and print the provisioning URI exactly once.
+- `bootstrap create-admin` must support password auth or passwordless OIDC provisioning by verified email when OIDC is enabled. It must not accept OIDC issuer or subject from a human. It accepts at most one explicit password source from `--password`, `--password-stdin`, `--password-env`, or `--password-file`; when no explicit source is provided on a TTY human-output run, it prompts for password and confirmation. A selected source that is missing or empty is an error, never a passwordless admin. If password is provided while `auth.password.2fa_required=true`, the command must generate and enable TOTP and print the provisioning URI exactly once.
 - `bootstrap create-issuer` must call the same issuer creation/update service rules as the User-authenticated issuer management API, except that the actor is system command authority.
-- `bootstrap create-dns-provider` must call the same DNS provider creation service rules as the User-authenticated DNS provider management API. Provider credentials are write-only, validated against the provider-specific typed schema, encrypted before storage, and never printed.
+- `bootstrap create-dns-provider` must call the same DNS provider creation service rules as the User-authenticated DNS provider management API. Provider credentials are write-only, validated against the provider-specific typed schema, encrypted before storage, and never printed. It requires exactly one token source from `--token`, `--token-stdin`, `--token-env`, or `--token-file`; with `--interactive` and no source it prompts for the token.
 - `bootstrap add-dns-provider-zone` is for manual-zone bootstrap. It must call the same service rules as the DNS provider zone management API.
 - `bootstrap refresh-dns-provider-zones` is for auto-zone bootstrap. It may call the DNS provider API using the configured outbound proxy policy and must call the same refresh service rules as the authenticated management API.
 - Direct database commands must be idempotent where the corresponding service operation is idempotent. When not idempotent, conflicts must be explicit and must not silently mutate unrelated records.
@@ -329,6 +331,7 @@ Interactive bootstrap mode:
 - If the interactive admin flow configures password login while `auth.password.2fa_required=true`, Certhub must generate a TOTP secret, display the provisioning URI exactly once, optionally render a terminal QR code derived from that URI, prompt the operator for a current TOTP code, and verify the code before committing the admin User.
 - If TOTP confirmation fails or the operator aborts before confirmation, Certhub must not create a password-enabled admin User with an unconfirmed TOTP secret. The command must roll back any partially prepared User/TOTP state.
 - If the interactive admin flow creates a passwordless OIDC-provisioned admin, Certhub-native TOTP is not required.
+- `--interactive` is incompatible with `--password-stdin` and `--token-stdin`, because the prompts read their answers from stdin.
 - `--interactive` is incompatible with `--json`; interactive output is human-oriented and must still avoid printing secrets except for one-time TOTP provisioning material.
 
 First self-certificate bootstrap through commands:
@@ -351,11 +354,11 @@ Process configuration requirements:
 - If `server.public_hostname` is non-empty, normal TCP API and web requests must reject effective `Host` values that do not match it. Host validation parses the request host as `hostname[:port]`, compares only the normalized DNS hostname portion, and rejects malformed hosts or IP literals. Host validation must run before route handling, authentication, request body parsing, and SPA fallback. Only trusted proxy headers may influence the effective host.
 - Generated web links (`invite.invite_url` from `POST /v1/users` and `password_reset.reset_url` from `POST /v1/users/{user_id}/password-reset-link`) use the effective scheme and the effective host. They keep the effective host's port when it is not the default port of the effective scheme (`443` for `https`, `80` for `http`) and omit default, missing, or invalid ports. The port always comes from the same value as the effective host: the request `Host`, or, from a trusted proxy only, the `host` parameter of the rightmost `Forwarded` element or the rightmost `X-Forwarded-Host` value, with the same precedence as the effective scheme (`Forwarded` before `X-Forwarded-*`). A forwarded host without a port gives a portless link; the port of the internal request `Host` is not used. If there is no effective host, the link uses the portless `server.public_hostname`; if that is also empty, the link is a relative path. Example: a request to `https://certhub.example.com:8443` gives `https://certhub.example.com:8443/signup?invite=...`, and a request to `https://certhub.example.com` or `https://certhub.example.com:443` gives `https://certhub.example.com/signup?invite=...`.
 - `tls.cert_file` and `tls.key_file` must either both be empty or both be configured. If configured, Certhub serves direct TLS from these local files. If omitted, deployments must use a trusted TLS-terminating proxy or explicit local-development HTTP mode.
-- TLS certificate files may point at `self_certificate.output_dir/current/fullchain.pem` and `self_certificate.output_dir/current/privkey.pem`. Normally, if direct TLS file paths are configured but files are missing or invalid, the direct TLS listener cannot serve traffic. Exception: when `self_certificate.sync_enabled=true` and `tls.cert_file`/`tls.key_file` point at those self-certificate `current` paths, missing files at startup are allowed. The backend must still start internal workers, and the direct TLS listener may start in a pending-certificate state until valid material is written.
+- TLS certificate files may point at `self_certificate.output_dir/current/fullchain.pem` and `self_certificate.output_dir/current/privkey.pem`. Normally, if direct TLS file paths are configured but files are missing or invalid, the direct TLS listener cannot serve traffic. Exception: when `self_certificate.sync_enabled=true` and `tls.cert_file`/`tls.key_file` point at those self-certificate `current` paths, missing files at startup are allowed. An invalid pair (malformed, mismatched, expired, not valid yet, or without `server.public_hostname`) is also allowed there when `current` is a symlink, as the self-certificate sync publishes it, because the sync can replace that pair only while the server runs. The backend must still start internal workers, and the direct TLS listener may start in a pending-certificate state until valid material is written. An invalid pair in any other place must stop the start.
 - When `self_certificate.sync_enabled=true`, `server.public_hostname`, `self_certificate.output_dir`, and `self_certificate.issuer` are required. The server must create needed private directories safely, reject unsafe symlinks and world/group-writable parent directories, and write private-key files with mode `0600`.
 - `self_certificate.issuer` must use `machine_name` format and must reference an active Lets Encrypt issuer in operational configuration before self-certificate issuance can succeed.
 - `self_certificate.key_type` must be one of the supported key types.
-- `http.trusted_proxy_cidrs` entries must be valid CIDRs. If empty, Certhub must ignore `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Proto`, and related headers.
+- `http.trusted_proxy_cidrs` entries must be valid CIDRs. An IPv4-mapped IPv6 entry, for example `::ffff:192.0.2.0/120`, is the same as its IPv4 form. If empty, Certhub must ignore `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Proto`, and related headers.
 - `outbound_http.proxies` keys must be unique `machine_name` values. A proxy entry must set exactly one of `url` or `url_env`.
 - `outbound_http.proxies.<name>.url` and env-provided proxy URLs must use `outbound_proxy_url` format. Both `http://` and `https://` proxy schemes are valid.
 - `outbound_http.*.proxy` references must be empty or match a configured proxy name.
@@ -418,6 +421,11 @@ Transport rules:
 - Requests for secret-bearing endpoints over effective plaintext HTTP must fail before authentication or request-body processing.
 - Deployments that terminate TLS outside Certhub must bind Certhub only to a trusted internal listener and configure `http.trusted_proxy_cidrs` for the TLS-terminating proxies.
 - `http.require_https=false` is allowed only for local development and isolated tests. Production deployments must not disable it.
+- After the Host and HTTPS checks and before authentication, Certhub must read the complete body of an API request into memory, up to 1 MiB. A client then cannot hold a request open after its access was checked and complete the write after its access was revoked.
+- At most 16 requests at a time can have more than 16 KiB of a body in memory, because a client needs no login to send a body. Another request with such a body waits for its turn. When the time for the complete request ends first, it gets the same answer as a request with an incomplete body.
+- The public listener and the metrics listener must limit each connection, because both accept clients without a login: 10 seconds for the request headers, 30 seconds for the complete request, 5 minutes for the handler and the response, 2 minutes without a request, and 64 KiB of request line and headers. The listener itself answers longer headers with `431`.
+- Both listeners must serve only HTTP/1.1. A connection then has one request at a time, so the limit for the connections also limits the requests, their bodies, and the responses that a client does not read.
+- The public listener must have at most 2048 open connections, and the metrics listener at most 256. New clients must not wait: above the limit, a new connection closes an old one. When one client address (an IPv6 `/64` counts as one) has more than an eighth of the connections, it is one of the address with the most, so a client that opens many connections loses its own, and users and the probes for `/healthz` and `/readyz` still get an answer. If not, all connections count together. In both cases it is the connection that waits longest without a request, or, when at most a quarter of them wait, the connection with the oldest request. Below the limit, Certhub must not close a connection for this reason.
 
 Source-IP rules:
 
@@ -425,6 +433,8 @@ Source-IP rules:
 - Certhub must parse `Forwarded`, `X-Forwarded-For`, and `X-Forwarded-Proto` only when the immediate socket peer is inside `http.trusted_proxy_cidrs`.
 - When parsing forwarded client IPs, Certhub must walk the chain from the socket peer toward the client and select the nearest untrusted IP as the effective client IP.
 - Malformed forwarded headers must be ignored for client IP and scheme derivation and should be logged as sanitized security events.
+- An IPv4-mapped IPv6 address in the socket peer or in a forwarded header, for example `::ffff:192.0.2.1`, must be handled and stored as its IPv4 form.
+- When a peer outside `http.trusted_proxy_cidrs` sends forwarded headers, Certhub ignores the headers and logs a `security.forwarded_headers_ignored` warning with the peer address and the configuration key, at most once in 10 minutes. The cause is usually a reverse proxy that is missing in the list.
 - Rate limiting, audit events, and request logs must use the derived effective `source_ip`.
 - Client-supplied forwarded headers from untrusted peers must not affect rate limits, audit metadata, logs, or HTTPS enforcement.
 - Application trusted source CIDR checks must use the same derived effective `source_ip`.
@@ -453,6 +463,10 @@ Rules:
 - An `https://` proxy means Certhub connects to the proxy over TLS and validates the proxy TLS certificate, then uses CONNECT for HTTPS upstream URLs.
 - Certhub must validate upstream TLS certificates normally after CONNECT. Proxy use must not disable certificate verification, skip hostname verification, or trust proxy-presented upstream certificates.
 - ACME, DNS provider, and OIDC upstream URLs must remain HTTPS unless a future explicit internal-provider exception is documented. Proxy configuration does not make plaintext upstreams acceptable.
+- The ACME client refuses a response body that is larger than 4 MiB after decompression.
+- The Vault client and the `doh` resolver never follow a redirect: they treat a `3xx` response as an error, also for a revoke.
+- Certhub waits for an upstream `Retry-After` of at most 60 seconds, or of at most `outbound_http.retry.max_backoff_seconds` when that is longer. When an upstream asks for more, Certhub must stop the retries and fail the operation at once, so that an upstream cannot hold a worker or a request. A durable job then runs again on its own schedule. The next attempt of an issuance job waits for the `Retry-After`, as described in `Issuance Flow`.
+- The response of a proxy to the `CONNECT` request of a `dot` resolver must not be larger than 64 KiB.
 - Proxy URLs containing credentials are secrets. They should be provided with `url_env`; if provided inline, they must be redacted everywhere secrets are redacted.
 - Logs, metrics, audit metadata, readiness details, and public errors may include the selected proxy name and upstream class, but must not include proxy credentials or full proxy URLs.
 - Proxy connection, authentication, DNS, TLS, and CONNECT failures must surface as sanitized upstream dependency errors and must not leak proxy credentials or upstream request bodies.
@@ -509,13 +523,14 @@ Static response cache rules:
 - `index.html` must use `Cache-Control: no-store` or a short revalidation policy so clients do not pin old asset references.
 - Hashed JavaScript, CSS, font, icon, and image assets may use long-lived immutable cache headers such as `Cache-Control: public, max-age=31536000, immutable`.
 - Non-hashed static assets must use `Cache-Control: no-store` or a short revalidation policy.
-- The same-origin runtime frontend config script must use `Cache-Control: no-store` and may expose only non-secret startup UI capability booleans such as whether OIDC login is enabled.
+- The same-origin runtime frontend config script must use `Cache-Control: no-store` and may expose only non-secret startup UI settings: whether OIDC login is enabled, and the return URL of an OIDC login that the web UI starts.
 - Backend API responses, auth responses, certificate material responses, and archive responses must never inherit static asset cache headers.
 
 Static response security headers:
 
 - Web UI responses must set `X-Content-Type-Options: nosniff`.
 - Web UI responses must set `Referrer-Policy: no-referrer` or `strict-origin-when-cross-origin`.
+- Web UI responses must set `Cross-Origin-Opener-Policy: same-origin`, so that a page of another site that opened the web UI cannot navigate its window during an SSO login.
 - Web UI responses must deny framing with `Content-Security-Policy: frame-ancestors 'none'` unless a future explicit embedding requirement changes this.
 - Web UI responses must use a restrictive `Content-Security-Policy` that allows scripts, styles, images, fonts, and connections only from the same origin by default. OIDC navigation/redirects are auth flows and must not require loading scripts or visual assets from the identity provider.
 - If `http.require_https=true`, web UI routes follow the same effective HTTPS requirement as secret-bearing API routes.
@@ -588,11 +603,24 @@ Password login rate limiting:
 - Every invalid password (`invalid_credentials`) and every invalid TOTP code (`invalid_2fa_code`) counts as one failure for both keys. Known and unknown emails use the same keys and counters.
 - The limit is checked before any User lookup or Argon2id work. Attempts in progress count against the limit, so parallel requests cannot pass it.
 - Only a completed login (`POST /v1/auth/login` with status `completed`, or a successful login-setup confirm) clears the normalized email plus source IP counter. A password step that returns `password_2fa_setup_required`, and successful authenticated 2FA confirm or disable requests, do not clear it. Nothing clears the source IP counter before its window ends.
-- `rate_limited` responses set `retry_after_seconds` and the `Retry-After` header to the seconds until the blocking window ends.
-- A rate-limited `POST /v1/auth/login` writes `user_login_failed` with reason `rate_limited` and no target User, because no User lookup is made.
+- `rate_limited` responses set `retry_after_seconds` and the `Retry-After` header to the seconds until the blocking window ends, or to 1 second when too many logins wait.
+- A rate-limited `POST /v1/auth/login` writes `user_login_failed` with reason `rate_limited` and no target User, within the limits in `Audit Events of Anonymous Failures`. The event must not depend on whether the email belongs to a User.
 - Counters are in memory in each server process. They are not shared between replicas and reset when the process restarts. A deployment with N replicas can accept up to N times the limits.
 - Each process tracks at most 100,000 keys. When it is full, it removes expired keys first and then evicts the least recently used keys. It never evicts keys of attempts in progress, and if no key can be evicted it returns `rate_limited`.
-- Argon2id password verifications, including the dummy verification for unknown or unusable accounts, run with at most `min(GOMAXPROCS, 4)` verifications at a time in each process. Each verification uses 64 MiB, so this bounds that memory. Waiting requests stop when the request context ends.
+- Argon2id password verifications, including the dummy verification for unknown or unusable accounts, run with at most `min(GOMAXPROCS, 4)` verifications at a time in each process. Each verification uses 64 MiB, so this bounds that memory. Waiting requests stop when the request context ends. At most 16 requests for each of these slots can wait; further ones get `429 rate_limited`.
+- Hashing a new password for a password reset or an invite signup uses the same slots, but only one at a time in each process. At most 16 of these requests can wait; further ones get `503 service_unavailable`.
+- Argon2id work must run without a database transaction and without a database connection. The write transaction then locks the User and checks that the password hash and the status did not change.
+
+### Audit Events of Anonymous Failures
+
+Audit events cannot be deleted. A client that needs neither a valid credential nor an Argon2id run for a failure could otherwise fill the database with them.
+
+- The limits apply to: a rate-limited login, a login while password auth is disabled, a refresh with a malformed or unknown access token, a repeated refresh with an old access token of a session that has ended, a failed OIDC callback, and an unknown OIDC handoff ID.
+- Each process writes at most 3 events for one reason and source, and at most 20 events for one reason from all sources, in 5 minutes. An IPv6 address counts as its `/64` prefix, and an IPv4-mapped IPv6 address counts as its IPv4 address.
+- The next event with the same reason has the number of events that were not written, from all sources, in the metadata field `suppressed_events`.
+- The limits do not change any response.
+- A wrong password, a wrong or missing TOTP code after a right password, and the token reuse that ends a session always write their own event.
+- A failure event is written also when the client has closed the request, so that no password is checked without a trace. A right password whose request ended before the login was complete writes `user_login_failed` with reason `request_canceled`.
 
 ### Token Hashing
 
@@ -681,7 +709,7 @@ User login session requirements:
 - User access tokens must be backend-generated random values with at least 128 bits of entropy; 256 bits is recommended.
 - Raw User access tokens are returned only by login, OIDC handoff, forced 2FA setup completion, and refresh. The database stores only token hashes.
 - Refresh must rotate the access token only before `access_expires_at`; expired access tokens cannot be refreshed and require login.
-- Reuse of an already-rotated access token must revoke the whole login session and return an authentication failure.
+- Reuse of an already-rotated access token in `POST /v1/auth/refresh` or `POST /v1/auth/logout` must revoke the whole login session and return an authentication failure. Other requests with such a token only fail, because a second browser tab can send the old token for a moment after a refresh.
 - Logout revokes the current login session and invalidates its current access token.
 - Disabled Users, revoked sessions, expired sessions, and expired access tokens cannot authenticate or refresh.
 
@@ -746,6 +774,7 @@ Server-managed local sync:
 - The server must use the same local material layout and atomic update semantics as the CLI: immutable release directories, safe staging, `current` symlink switch, `cert.pem`, `chain.pem`, `fullchain.pem`, `privkey.pem`, and `.certhub-material.json`.
 - The server must not call public `/v1/sync/...` endpoints or require an Application token for its own certificate. It reads through internal database/material services after normal startup dependencies are available.
 - If no valid CertificateVersion exists yet for the desired reserved Certificate, self-sync records a sanitized warning/metric and preserves the last local material unchanged.
+- Before `current` can switch to a pair, self-sync must check that pair with the same rules as a reload: it parses, the key matches, it is time-valid, and it includes `server.public_hostname`. Self-sync must refuse a bad pair, keep `current` unchanged, and report the sync as failed. A bad pair in the database stays refused until a new CertificateVersion replaces it; a change of `self_certificate.key_type` or `self_certificate.issuer` requests one before the next renewal.
 - Self-sync must never delete or overwrite a previously synced valid local certificate merely because the database is temporarily unavailable, decryption fails, issuance is pending, issuance fails, or the Certificate is revoked/deleted. It must stop publishing new material and surface the condition through logs, metrics, readiness details, and audit events where applicable.
 - If the reserved Certificate is revoked or deleted, the server must stop publishing new material. It may keep the last local files on disk for operator recovery, but must report the state clearly; operators decide when to remove files or disable direct TLS.
 - Each material-changing publish writes a `server_self_certificate_synced` audit event with `identity_type=system`, `scope_application_id`, `scope_certificate_id`, CertificateVersion ID, material ETag, and non-secret file target metadata. No-op syncs where the local `current` files already match the desired material must not emit this audit event.
@@ -814,6 +843,10 @@ Supported v1 User-to-Application grant roles:
 
 The global `admin` role bypasses per-Application grants.
 
+A User without a grant gets `404` from every `/v1/applications/{application_id}` endpoint, also from the admin-only ones, so that the response does not show whether the Application exists, is disabled, or is reserved. A User whose grant role is too low gets `403`.
+
+A write that a User starts on an Application reads the User's global role, status, and session, and the User's own grant, again inside the write transaction. The User row and the grant stay locked until the transaction ends. A demotion, disablement, or grant change that commits first refuses the write; a later one waits for the write. The grant lock is exclusive, because repeated share locks can hold off the removal of the grant.
+
 ### Domain Scope
 
 A domain scope defines which names an Application may request.
@@ -854,7 +887,7 @@ Each Application has an issuer allowlist (`application_issuers`). An Application
 Rules:
 
 - The check applies to every issuer, also when the request omits `issuer` and Certhub selects the active default issuer.
-- Certhub checks the allowlist at the same places as the domain scope check: certificate create and reuse, criteria-based material and metadata retrieval, manual renew, rotate-key, and reissue, and automatic renewal. A refused request fails with `403 issuer_not_authorized`; automatic renewal skips the Certificate.
+- Certhub checks the allowlist at the same places as the domain scope check: certificate create and reuse, criteria-based material and metadata retrieval, manual renew, rotate-key, and reissue, and automatic renewal. A queued issuance job checks both again before its first upstream call and fails without retry. A refused request fails with `403 issuer_not_authorized`; automatic renewal skips the Certificate.
 - The reserved `certhub_server` Application is exempt. Its issuer comes from `self_certificate.issuer` in the server config.
 - Only a global admin can add or remove allowlist entries. An admin or an Application manager can read the list.
 - Removing an entry does not revoke already issued CA certificates by itself.
@@ -955,6 +988,8 @@ User access for Certificate ID-based APIs is derived as follows:
 - Non-admin Users need at least `viewer` to inspect certificate metadata.
 - Non-admin Users need `certificate_reader` or `manager` to download certificate material.
 - Non-admin Users need `manager` to create Application-owned certificates through web-console APIs and to run lifecycle actions such as renew, key rotation, revocation, and deletion.
+- A certificate write that a User starts follows the rule for writes in `Application Access`: Certhub reads the User's role, status, session, and grant again in the write transaction and locks them.
+- When an admin disables an Application, Users cannot create Certificates for it or start renewal, key rotation, or reissue. They can still disable, revoke, and delete its Certificates. Automatic renewal goes on, so that its Certificates do not expire without notice.
 
 Default v1 values:
 
@@ -1166,6 +1201,7 @@ Description and notes:
 - Checks PostgreSQL connectivity, migration compatibility, encryption key availability, and required process configuration.
 - Does not require DNS providers or ACME to be healthy, because temporary provider failures should not remove all API capacity.
 - Returns only the ready flag. It must not return check names, secrets, or decrypted values. `GET /v1/readiness` returns the checks to a logged-in User.
+- Clients without a login must not be able to start parallel checks. All callers share one run of the checks, and its result answers them for one second. The checks end after two seconds, and no answer is older than two seconds.
 - The `503` body is `{"ready": false}`, not the standard error envelope. It is the only error response with a different body. The request log and `certhub_http_requests_total` record error code `service_unavailable`.
 
 ```http
@@ -1188,7 +1224,7 @@ Summary: Return the readiness checks of this server to a logged-in User.
 Description and notes:
 
 - Requires a User access token. Any logged-in User can read it; an Application token gets `403 user_token_required`.
-- Uses the same checks as `/readyz`. Check names and statuses are redacted like other public values.
+- Uses the same checks and the same shared result as `/readyz`. Check names and statuses are redacted like other public values.
 - Returns `200 OK` also when a check failed, so the web UI can show the failed check.
 - Used by the "Service health" card on the web UI Overview page.
 
@@ -1382,7 +1418,8 @@ Description and notes:
 
 - Requires `auth.oidc.enabled=true`.
 - Creates an OIDC state, nonce, and PKCE `code_verifier`.
-- Stores the pending login in `oidc_login_states` with an expiry and sanitized `return_url` when provided.
+- Stores the pending login in `oidc_login_states` with an expiry and sanitized `return_url` when provided. It then starts the deletion of expired `oidc_login_handoffs` and `oidc_login_states` rows. This runs outside of the request, one run at a time in each process, for at most 5 seconds.
+- Each process keeps the provider's discovery document for 5 minutes.
 - Returns or redirects to the provider authorization URL.
 - Authorization URL must use `response_type=code`, `code_challenge_method=S256`, and a `code_challenge` derived from the server-side `code_verifier`.
 - Must not create a User by itself.
@@ -1394,7 +1431,7 @@ GET /v1/auth/oidc/login
 
 Query params:
 
-- `return_url`: optional frontend return URL after login. Must be an allowed same-origin or configured return target. This is not the OIDC provider callback URL.
+- `return_url`: optional frontend return URL after login. Must be an allowed same-origin or configured return target. A configured target is also accepted with one added query parameter at its end, `login_id`, with 1 to 64 letters, digits, `-`, or `_`; the web UI uses it to recognize its own login. This is not the OIDC provider callback URL.
 
 Request body: None.
 
@@ -1414,7 +1451,8 @@ Description and notes:
 - Looks up the pending OIDC login by HMAC-hashing the returned `state` and redeems the authorization code with the stored PKCE `code_verifier`.
 - The token exchange must use exactly `auth.oidc.redirect_url` as the OIDC callback URI.
 - Rejects callbacks with missing, expired, consumed, reused, or unknown `state`.
-- Consumes or deletes the `oidc_login_states` row atomically before creating a login handoff.
+- Consumes the `oidc_login_states` row in its own committed transaction before it sends any request to the provider. A state works once, also when the login fails later; the User must then start a new login.
+- Sends the provider requests without a database transaction or connection. All provider requests of one callback, with their retries, must end within 30 seconds.
 - Rejects providers that do not honor PKCE `S256`.
 - Maps the identity to an existing active User as described in `Human Authentication and User Sessions`.
 - Creates a short-lived, single-use row in `oidc_login_handoffs` for the mapped User.
@@ -1489,7 +1527,7 @@ Description and notes:
 - Requires `access_expires_at > now` and `session_expires_at > now`; expired access tokens cannot be refreshed.
 - Returns a new short-lived User access token, `access_expires_at`, and the unchanged `session_expires_at`.
 - Reuse of an already-rotated access token is detected through `user_session_token_history` and must revoke the whole login session.
-- Must write `user_session_refreshed` on success and an audit failure event on invalid, expired, session-expired, or reused tokens.
+- Must write `user_session_refreshed` on success and an audit failure event on invalid, expired, session-expired, or reused tokens. `Audit Events of Anonymous Failures` limits the events for failures that a client can repeat.
 
 ```http
 POST /v1/auth/refresh
@@ -1520,6 +1558,7 @@ Description and notes:
 
 - Requires a valid User access token.
 - Revokes the current login session and invalidates its access token.
+- An access token that was already rotated also ends its login session, with `revoked_reason=token_reuse`, because one session must not continue with two clients. The response is still `401 invalid_token`.
 - Does not affect Application tokens.
 - Must write `user_session_revoked`.
 
@@ -1581,6 +1620,8 @@ Description and notes:
 - If the matching Certificate has no valid material and no issuing CertificateVersion, Certhub enqueues issuance when the Certificate state is eligible under the reissue rules.
 - If the matching Certificate is failed, Certhub returns Certificate metadata with `status=failed` and does not enqueue reissue.
 - If the matching Certificate is revoked and not eligible for Application-triggered reissue, Certhub returns Certificate metadata with `status=revoked` and does not enqueue issuance.
+- When the Application created as many Certificates in the last 24 hours as `workers.max_new_certificates_per_application_per_day` allows, a request for a new Certificate returns `409 conflict` with `retryable=true` and `Retry-After: 600`, and creates nothing. The limit never refuses an existing Certificate, its renewal, or another lifecycle action. Clients should retry later with the same criteria.
+- Certhub checks the token and the Application status again in the write transaction. A token that lost its access after the request was authenticated gets `401 invalid_token`.
 - Application readiness polling must use `POST /v1/sync/certificates/tls-material` or `POST /v1/sync/certificates/tls-archive`.
 
 ```http
@@ -1608,7 +1649,7 @@ Expected responses:
 - `400 Bad Request`: invalid domains, key type, or issuer.
 - `401 Unauthorized`: token is missing or invalid.
 - `403 Forbidden`: token is not an Application token, source IP is not trusted for the Application, or domains are not authorized.
-- `409 Conflict`: conflicting certificate identity state or issuer is not configured.
+- `409 Conflict`: conflicting certificate identity state, too many new Certificates in 24 hours, or issuer is not configured.
 
 #### POST /v1/applications/{application_id}/certificates
 
@@ -1630,6 +1671,7 @@ Description and notes:
 - If the matching Certificate has no valid material and no issuing CertificateVersion, Certhub enqueues issuance when the Certificate state is eligible under the reissue rules.
 - If the matching Certificate is failed, Certhub returns Certificate metadata with `status=failed` and does not enqueue reissue. The User must use an explicit lifecycle action to retry.
 - If the matching Certificate is revoked and not eligible for reissue, Certhub returns Certificate metadata with `status=revoked` and does not enqueue issuance.
+- When the Application created as many Certificates in the last 24 hours as `workers.max_new_certificates_per_application_per_day` allows, a request for a new Certificate returns `409 conflict` with `retryable=true` and `Retry-After: 600`, and creates nothing.
 - For the reserved `certhub_server` Application, this endpoint must return `409 system_managed_resource`. The backend reconcile loop creates and updates that Application's Certificate from process configuration.
 - Readiness should be checked from the web console by refreshing certificate metadata or by using the ID-based archive endpoint when the User has material access.
 
@@ -1658,8 +1700,8 @@ Expected responses:
 - `400 Bad Request`: invalid domains, key type, or issuer.
 - `401 Unauthorized`: token is missing or invalid.
 - `403 Forbidden`: token is not a User access token, User lacks `manager` access, or domains are not authorized for the Application.
-- `404 Not Found`: Application does not exist or is not visible to the User.
-- `409 Conflict`: conflicting certificate identity state, issuer is not configured, or the Application is the config-managed `certhub_server`.
+- `404 Not Found`: Application does not exist, is disabled, or is not visible to the User.
+- `409 Conflict`: conflicting certificate identity state, too many new Certificates in 24 hours, issuer is not configured, or the Application is the config-managed `certhub_server`.
 
 #### POST /v1/sync/certificates/tls-material
 
@@ -1673,6 +1715,7 @@ Description and notes:
 - The authenticated Application must be authorized for every requested SAN by its domain scopes.
 - A specified `issuer` may be `active` or `disabled`. An unknown issuer name returns `400 invalid_request`. An omitted `issuer` needs exactly one active default issuer; otherwise the endpoint returns `409 issuer_not_configured`.
 - Always returns the latest valid CertificateVersion for the exact matching certificate.
+- The statement that reads the material checks the token (hash, status, expiry) and the Application status again. A token that was revoked, rotated, or expired after the request was authenticated gets `401 invalid_token`, so it never reads a key that Certhub issued after the revocation.
 - Supports conditional retrieval with `If-None-Match`.
 - Must create a `private_key_read` audit event only when material is returned with `200 OK`.
 - If the certificate identity does not exist, return `404 certificate_not_found`; Application clients should then call `POST /v1/sync/certificates` once with the same criteria.
@@ -1807,10 +1850,10 @@ Query params:
 
 - `domain`: optional exact domain/SAN filter. It matches the full normalized SAN list.
 - `search`: optional case-insensitive substring match on any SAN, 1 to 255 characters. `%`, `_`, and `\` match only themselves.
-- `application`: optional Application machine name or ID filter.
+- `application`: optional Application machine name or ID filter. For a User who is not an admin, Certhub looks only among the Applications that the User can see: an unknown name, an unknown ID, and an Application without a grant all give the same empty list. For an admin, an unknown name returns `400`.
 - `status`: optional certificate status filter. Repeat the parameter to match one of up to 10 statuses, for example `status=pending&status=issuing`.
 - `enabled`: optional lifecycle enablement filter.
-- `issuer`: optional issuer name filter.
+- `issuer`: optional issuer name filter. Only admins can list issuers, so for other Users an unknown name gives the same empty list as an issuer without visible Certificates. For an admin, an unknown name returns `400`.
 - `key_type`: optional key type filter.
 - `expires_before`: optional timestamp filter on `not_after` of the newest `valid` CertificateVersion.
 - `needs_attention`: optional boolean. `true` returns only Certificates with at least one attention reason; `false` returns only Certificates without one.
@@ -1842,7 +1885,7 @@ Authorization: Bearer <user-access-token>
 
 Query params:
 
-- `application`: optional Application machine name or ID, the same as the list filter. A User without access to that Application gets zero counts.
+- `application`: optional Application machine name or ID, the same as the list filter. For a User who is not an admin, an unknown name, an unknown ID, and an Application without a grant all give zero counts.
 
 Request body: None.
 
@@ -1861,7 +1904,7 @@ Expected responses:
 - `400 Bad Request`: invalid query parameter.
 - `401 Unauthorized`: token is missing or invalid.
 - `403 Forbidden`: token is not a User access token.
-- `404 Not Found`: the `application` ID does not exist.
+- `404 Not Found`: the `application` ID does not exist (only for an admin).
 
 #### GET /v1/certificates/{certificate_id}
 
@@ -2022,6 +2065,7 @@ Description and notes:
 - If a Certificate has any other `status=issuing` CertificateVersion, such as initial issuance or key rotation, this endpoint returns `409 conflict` and does not create another version.
 - If creating a renewal could result in more than two valid, not-expired CertificateVersions, Certhub must reject the request with `409 renewal_overlap_exists` and must not create a CertificateVersion or job. `details` uses `RenewalOverlapDetails`: `certificate_id` and the current `valid_versions` metadata.
 - If the Certificate belongs to the reserved `certhub_server` Application, this endpoint must return `409 system_managed_resource`. The server reconcile and auto-renewal processes manage that Certificate.
+- If the Application is disabled, this endpoint returns `409 conflict` and does not create a CertificateVersion or job. This also applies when a CertificateVersion with `status=issuing` already exists.
 - If the Certificate's issuer is disabled, this endpoint returns `409 issuer_not_configured` and does not create a CertificateVersion or job. This also applies when a CertificateVersion with `status=issuing` already exists.
 
 ```http
@@ -2041,7 +2085,7 @@ Expected responses:
 - `401 Unauthorized`: token is missing or invalid.
 - `403 Forbidden`: User lacks lifecycle access or current Application domain scopes no longer cover the Certificate SANs.
 - `404 Not Found`: certificate does not exist or is not visible.
-- `409 Conflict`: certificate state does not allow renewal, including `renewal_overlap_exists`, `system_managed_resource`, or `issuer_not_configured`.
+- `409 Conflict`: certificate state does not allow renewal, including `renewal_overlap_exists`, `system_managed_resource`, or `issuer_not_configured`, or the Application is disabled (`conflict`).
 
 #### POST /v1/certificates/{certificate_id}/rotate-key
 
@@ -2059,6 +2103,7 @@ Description and notes:
 - If a Certificate has any other `status=issuing` CertificateVersion, this endpoint returns `409 conflict` and does not create another version.
 - If key rotation could result in more than two valid, not-expired CertificateVersions, Certhub must reject the request with `409 renewal_overlap_exists` and must not create a CertificateVersion or job.
 - If the Certificate belongs to the reserved `certhub_server` Application, this endpoint must return `409 system_managed_resource`. Change `self_certificate.key_type` to request a new key type for Certhub's own serving certificate.
+- If the Application is disabled, this endpoint returns `409 conflict` and does not create a CertificateVersion or job. This also applies when a CertificateVersion with `status=issuing` already exists.
 - If the Certificate's issuer is disabled, this endpoint returns `409 issuer_not_configured` and does not create a CertificateVersion or job. This also applies when a CertificateVersion with `status=issuing` already exists.
 
 ```http
@@ -2078,7 +2123,7 @@ Expected responses:
 - `401 Unauthorized`: token is missing or invalid.
 - `403 Forbidden`: User lacks lifecycle access or current Application domain scopes no longer cover the Certificate SANs.
 - `404 Not Found`: certificate does not exist or is not visible.
-- `409 Conflict`: certificate state does not allow key rotation, including `renewal_overlap_exists`, `system_managed_resource`, or `issuer_not_configured`.
+- `409 Conflict`: certificate state does not allow key rotation, including `renewal_overlap_exists`, `system_managed_resource`, or `issuer_not_configured`, or the Application is disabled (`conflict`).
 
 #### POST /v1/certificates/{certificate_id}/versions/{certificate_version_id}/revoke
 
@@ -2143,6 +2188,7 @@ Description and notes:
 - Clears parent Certificate revocation metadata when reissuing from a revoked parent; historical CertificateVersion revocation metadata remains intact.
 - Returns `409 conflict` when an active valid CertificateVersion exists or any CertificateVersion is already issuing; use renew or rotate-key for active certificates.
 - If the Certificate belongs to the reserved `certhub_server` Application, this endpoint must return `409 system_managed_resource`.
+- If the Application is disabled, this endpoint returns `409 conflict` and does not create a CertificateVersion or job. This also applies when a CertificateVersion with `status=issuing` already exists.
 - If the Certificate's issuer is disabled, this endpoint returns `409 issuer_not_configured` and does not create a CertificateVersion or job. This also applies when a CertificateVersion with `status=issuing` already exists.
 
 ```http
@@ -2160,7 +2206,7 @@ Expected responses:
 - `401 Unauthorized`: token is missing or invalid.
 - `403 Forbidden`: User lacks lifecycle access or current Application domain scopes no longer cover the Certificate SANs.
 - `404 Not Found`: certificate does not exist or is not visible.
-- `409 Conflict`: certificate state does not allow reissue, the Certificate is system-managed, or its issuer is disabled (`issuer_not_configured`).
+- `409 Conflict`: certificate state does not allow reissue, the Certificate is system-managed, the Application is disabled (`conflict`), or its issuer is disabled (`issuer_not_configured`).
 
 #### GET /v1/certificates/{certificate_id}/events
 
@@ -2262,6 +2308,7 @@ Description and notes:
 - Accepts the invited email and selected `global_role` only.
 - Generates a raw invite token once, stores only its HMAC token hash, and returns `invite.invite_url`, a signup URL `<scheme>://<host>[:<port>]/signup?invite=<token>` containing the raw token. The scheme, host, and non-default port come from the request as described for generated web links in the configuration rules for `server.public_hostname`.
 - The invite expires after `auth.user_invite_ttl_seconds`, default `86400`.
+- The invite carries the rights of the admin who creates it. It is valid only while this User is an active global `admin`. After that it cannot create a User, and it does not conflict with a new invite for the same email.
 - Creating an invite conflicts with an existing User email or an existing active unexpired invite for the same email.
 - User login sessions are created only by login endpoints, not by invite or User administration APIs.
 
@@ -2298,7 +2345,7 @@ Description and notes:
 
 - Public unauthenticated endpoint.
 - Returns email, selected global role, expiration time, and whether password 2FA is required by instance policy.
-- Missing, expired, consumed, and malformed invite tokens all return `invalid_invite`.
+- Missing, expired, consumed, and malformed invite tokens, and tokens of invites whose creator is no longer an active global `admin`, all return `invalid_invite`. The same rule applies to signup and to the 2FA confirmation.
 - Does not consume the invite.
 
 #### POST /v1/auth/user-invites/{invite_token}/signup
@@ -2310,6 +2357,7 @@ Description and notes:
 - Public unauthenticated endpoint.
 - Accepts `display_name` and `password`.
 - Validates password policy against the invited email and stores only a password hash.
+- Computes the password hash before the write transaction, then locks the invite and checks it again. Each server process accepts one signup at a time for one invite; a parallel signup returns `409 conflict`.
 - If `auth.password.2fa_required=false`, creates an active User and consumes the invite atomically.
 - If `auth.password.2fa_required=true`, stores pending signup state on the invite and returns TOTP provisioning data. The frontend must render the `provisioning_uri` as a QR code.
 - The invite is not consumed until the account is completed successfully.
@@ -2334,7 +2382,7 @@ Expected responses:
 - `401 Unauthorized`: invalid TOTP code for confirm.
 - `403 Forbidden`: password authentication is disabled.
 - `404 Not Found`: invite is invalid, expired, or already used.
-- `409 Conflict`: User email already exists.
+- `409 Conflict`: User email already exists, or another signup for the same invite is in progress.
 
 #### GET /v1/users/{user_id}
 
@@ -2371,7 +2419,9 @@ Description and notes:
 
 - Admin-only in v1.
 - Mutable fields include display name, global role, and status. OIDC link fields are internal provider-derived state and are not mutable through this endpoint.
-- Changing status to disabled prevents future authentication.
+- Changing status to disabled prevents future authentication. It completes also if the client closes the request, because the revocation of very many sessions can take longer than a client or proxy waits. In the same transaction Certhub revokes the active sessions with reason `disabled_user`, ends the unfinished logins of the User, and supersedes the active password reset links for the User. The access tokens then return `401 invalid_token`, also after an admin enables the User again.
+- When the User is disabled or loses the global role `admin`, the same transaction also sets the active invites that the User created to `expired` and supersedes the active password reset links that the User created.
+- `POST /v1/users` and this endpoint check in the write transaction that the acting User is still an active global `admin` with an active session. If not, they return `403` and change nothing.
 - Admin password changes use `POST /v1/users/{user_id}/password-reset-link`; direct plaintext password mutation is not accepted here.
 - Admin password 2FA reset uses `DELETE /v1/users/{user_id}/password-2fa`; direct TOTP provisioning or reset flags are not accepted here.
 - OIDC links must keep `(oidc_issuer, oidc_subject)` unique when written internally by the OIDC login flow.
@@ -2420,6 +2470,7 @@ Description and notes:
 
 - Admin-only in v1.
 - Clears active and pending TOTP state, sets `password_2fa_enabled=false`, revokes active sessions with reason `password_2fa_reset`, and returns updated User metadata.
+- This is a recovery of the account, so the same transaction also sets the active invites that the User created to `expired` and supersedes the active password reset links that the User created. A link that another admin created for the User stays active. The reset completes also if the client closes the request.
 - Idempotent when password 2FA is already disabled.
 - Must write `password_2fa_reset` without storing TOTP secrets or codes.
 
@@ -2432,14 +2483,16 @@ Expected responses:
 
 Summary: Preview a password reset link without consuming it.
 
-- Invalid, expired, consumed, or superseded links return `invalid_password_reset`.
+- Invalid, expired, consumed, or superseded links return `invalid_password_reset`. The same applies while the User who created the link is not an active admin, or the target User is not active.
 
 #### POST /v1/auth/password-resets/{reset_token}
 
 Summary: Complete a password reset.
 
-- Validates the password policy, updates only `password_hash`, consumes the reset link, revokes active sessions with reason `password_reset`, and does not clear password 2FA.
-- Invalid, expired, consumed, or superseded links return `invalid_password_reset`.
+- Validates the password policy, updates `password_hash`, removes an unfinished TOTP setup, consumes the reset link, revokes active sessions with reason `password_reset`, and does not clear password 2FA.
+- Invalid, expired, consumed, or superseded links return `invalid_password_reset`. The same applies while the User who created the link is not an active admin, or the target User is not active. The transaction that sets the password must check this again.
+- The same transaction sets the active invites that the User created to `expired` and supersedes the active password reset links that the User created, because they are older than the recovery of the account.
+- Each server process accepts one request at a time for one link; a parallel one returns `invalid_password_reset`. When the new password is hashed, the reset completes also if the client has closed the request.
 
 #### POST /v1/auth/password-2fa/login-setup/confirm
 
@@ -2593,7 +2646,7 @@ Expected responses:
 - `204 No Content`: Application and subordinate operational data deleted.
 - `401 Unauthorized`: token is missing or invalid.
 - `403 Forbidden`: User is not a global admin.
-- `404 Not Found`: Application does not exist.
+- `404 Not Found`: Application does not exist or is not visible.
 - `409 Conflict`: system-managed resource, active work, unclean challenges, or active usable Certificates block deletion.
 
 #### POST /v1/applications/{application_id}/tokens
@@ -2760,7 +2813,7 @@ Summary: List domain scopes for an Application.
 
 Description and notes:
 
-- Requires any explicit Application grant or global `admin`.
+- Requires Application `manager` grant or global `admin`.
 - Responses may include computed `kind`: `exact` or `wildcard`.
 - Stored domain scopes include `application_id` and `value`; `kind` is not persisted.
 
@@ -2778,7 +2831,7 @@ Expected responses:
 - `200 OK`: list of domain scopes.
 - `400 Bad Request`: invalid query parameter.
 - `401 Unauthorized`: token is missing or invalid.
-- `403 Forbidden`: token is not a User access token.
+- `403 Forbidden`: User lacks manager access.
 - `404 Not Found`: Application does not exist or is not visible.
 
 #### DELETE /v1/applications/{application_id}/domain-scopes/{scope_id}
@@ -2826,7 +2879,7 @@ Summary: Add an issuer to the issuer allowlist of an Application.
 - Request body: `{"issuer_id": "<uuid>"}`.
 - Writes an `application_issuer_added` audit event (target type `application_issuer`, target ID the issuer ID).
 - For the reserved `certhub_server` Application, returns `409 system_managed_resource`.
-- Expected responses: `201 Created` with `issuer`; `400`; `401`; `403`; `404` when the Application or the issuer does not exist; `409` when the issuer is already on the list.
+- Expected responses: `201 Created` with `issuer`; `400`; `401`; `403`; `404` when the Application does not exist or is not visible, or the issuer does not exist; `409` when the issuer is already on the list.
 
 #### DELETE /v1/applications/{application_id}/issuers/{issuer_id}
 
@@ -2834,7 +2887,7 @@ Summary: Remove an issuer from the issuer allowlist of an Application.
 
 - Requires a global `admin`.
 - Writes an `application_issuer_removed` audit event.
-- Expected responses: `204 No Content`; `401`; `403`; `404` when the entry does not exist; `409 system_managed_resource` for `certhub_server`.
+- Expected responses: `204 No Content`; `401`; `403`; `404` when the Application is not visible or the entry does not exist; `409 system_managed_resource` for `certhub_server`.
 
 #### GET /v1/applications/{application_id}/users
 
@@ -2896,7 +2949,7 @@ Expected responses:
 - `400 Bad Request`: invalid role.
 - `401 Unauthorized`: token is missing or invalid.
 - `403 Forbidden`: User lacks manager access.
-- `404 Not Found`: Application or target User does not exist.
+- `404 Not Found`: Application does not exist or is not visible, or the target User does not exist.
 - `409 Conflict`: grants are not allowed for the reserved system Application.
 
 #### DELETE /v1/applications/{application_id}/users/{user_id}
@@ -2924,7 +2977,7 @@ Expected responses:
 - `204 No Content`: grant removed or already absent.
 - `401 Unauthorized`: token is missing or invalid.
 - `403 Forbidden`: User lacks manager access.
-- `404 Not Found`: Application or target User does not exist.
+- `404 Not Found`: Application does not exist or is not visible.
 - `409 Conflict`: Application is system-managed.
 
 #### GET /v1/issuers
@@ -2961,7 +3014,7 @@ Summary: Create an ACME issuer or a Vault PKI issuer.
 Description and notes:
 
 - Admin-only in v1.
-- `type=acme`: Certhub registers or reuses the ACME account with the CA. An ACME issuer cannot be active unless a usable active ACME account exists. `renewal_window_seconds` may be omitted; Certhub stores default `2592000`.
+- `type=acme`: Certhub registers or reuses the ACME account with the CA before it stores the issuer. This takes at most 60 seconds in total. If the CA fails or is slower, the request returns `503 issuer_unavailable` and Certhub stores nothing. An ACME issuer cannot be active unless a usable active ACME account exists. `renewal_window_seconds` may be omitted; Certhub stores default `2592000`.
 - `type=vault`: the issuer signs leaves through the HashiCorp Vault PKI API. The request has a `vault` object with `address` (https URL), `mount`, `role`, and `auth` (`mount`, default `approle`; `role_id`; `secret_id`). `mount`, `role`, and `auth.mount` are single Vault path segments (`^[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,126}[A-Za-z0-9_])?$`).
   - Certhub tests an AppRole login with the given values, then revokes the token, before it stores the issuer. Vault refusing the login returns `400 invalid_request`; an unreachable or failing Vault returns `503 issuer_unavailable`.
   - `role_id` and `secret_id` are write-only. Certhub stores them together in one encrypted envelope and never returns them; responses return `vault.auth.updated_at`.
@@ -3052,7 +3105,7 @@ Description and notes:
 - Admin-only in v1.
 - Mutable fields are `default`, `status`, `renewal_window_seconds`, and `contact_email` for ACME issuers, and `status`, `renewal_window_seconds`, `vault.address`, `vault.role`, `vault.auth.mount`, and `vault.auth.role_id` with `vault.auth.secret_id` for vault issuers.
 - Immutable fields are `name`, `type`, `directory_url`, and `vault.mount`; changing them requires creating a new issuer. `vault.mount` stays immutable because revocation of existing CertificateVersions calls `POST /v1/<mount>/revoke` with the current mount.
-- Vault issuers refuse `default=true` and `contact_email`. `vault.auth.role_id` and `vault.auth.secret_id` must be replaced together; the replacement writes an `issuer_credentials_replaced` audit event without the credentials. A change of `vault.address`, `vault.auth.mount`, or the credentials is tested with an AppRole login before it is stored.
+- Vault issuers refuse `default=true` and `contact_email`. `vault.auth.role_id` and `vault.auth.secret_id` must be replaced together; the replacement writes an `issuer_credentials_replaced` audit event without the credentials. A change of `vault.address`, `vault.auth.mount`, or the credentials is tested with an AppRole login before it is stored. Certhub checks right before the test, and again when it stores the change, that the User is still an active admin with an active session.
 - A change of `vault.role` is checked only for its format. Certhub does not test it with Vault, because only a real sign call can test a role. The AppRole policy must allow `<mount>/sign/<new role>`, and the Vault VM reverse proxy must allow that path. The next issuance, renewal, reissue, or key rotation of the issuer signs with the new role; a wrong role shows as a failed job. Existing CertificateVersions do not change, and their revocation does not use the role.
 - Each PATCH that changes issuer fields writes one `issuer_updated` audit event. Its metadata holds `name`, `default`, `status`, and `changes`. `changes` maps each changed field (`default`, `status`, `renewal_window_seconds`, `contact_email`, `vault_address`, `vault_auth_mount`, `vault_role`) to `{"old": <value>, "new": <value>}`. Unchanged fields are not in `changes`; a PATCH without a real change gives an empty object. The update locks the issuer row before it reads the old values. Credentials never appear in `changes`.
 - Setting `status=active` on an ACME issuer requires a usable active ACME account.
@@ -3350,6 +3403,7 @@ Description and notes:
 - Non-admin Users may query only scoped audit events for Applications they can access and related resources, such as Certificates owned by those Applications.
 - Non-admin queries must include a scope filter such as `application_id` or `certificate_id`; unscoped global audit listing requires global `admin`.
 - Scoped responses must redact or omit targets, metadata, and identity details that are outside the User's visible resources.
+- A User whose grant role on the queried Application is below `manager` gets only events whose target is the Application, a Certificate, or a CertificateVersion. Events of User grants, Application tokens, domain scopes, and the issuer allowlist are left out, also from `pagination.total`, because only managers can read that data. In the returned events, `source_ip` is `null`, and `identity_id` is `null` for other Users; the `identity_id` filter does not match other Users. Managers and global admins get all events of the Application.
 - Audit events must include identity type, identity ID, action, target, timestamp, result, and HTTP metadata.
 - Required event names are defined in the `audit_events` data model section and must stay stable.
 - Each event includes `identity_label` and `target_label` (nullable strings) so that clients do not need to load every User, Application, Certificate, issuer, and DNS provider to show names. The server resolves them from the current rows, with the names in the event `metadata` as a fallback for deleted rows:
@@ -3385,11 +3439,16 @@ Worker rules:
 - Workers claim jobs through PostgreSQL row-level locking or an equivalent lease pattern, such as `SELECT ... FOR UPDATE SKIP LOCKED`.
 - Each claimed job must record `locked_by` and `locked_until`.
 - While a claimed issuance job is active, its worker must periodically extend `locked_until` with an owner-fenced update that requires the same `locked_by` value and an unexpired running lease. A worker that cannot renew its lease must cancel in-flight work and must not perform cleanup or terminal job writes under uncertain ownership.
+- One job attempt may work for at most three lease durations. One lease duration is `acme.order_timeout_seconds` + `dns.propagation_timeout_seconds` + 300 seconds. At this limit the worker cancels its upstream calls, cleans up its DNS challenge records in at most one more lease duration, and stops the heartbeat. The attempt fails with the retryable failure code `issuance_timeout`.
+- A job has at most five attempts. After a retryable failure the job becomes `pending` again and does not hold a worker. The next attempt starts after 30, 60, 120, or 240 seconds. When the CA, the DNS provider, or Vault refused a request of the failed attempt with a `Retry-After` header, the next attempt waits for that time instead, but at most one hour and never less than the normal delay.
+- Every upstream call must also have its own deadline, so that one CA or DNS provider cannot hold the shared workers. `acme.order_timeout_seconds` limits each step with the CA: create or load the order, fetch one authorization, accept one challenge, wait for the order, and finalize it. One DNS record change at a provider may take 5 minutes with all its retries. `dns.propagation_timeout_seconds` limits the wait for one TXT record, also when a lookup hangs. A DNS zone refresh job ends after 4 minutes, before its 5-minute lease.
 - Expired leases are reclaimable by another worker.
+- A claim must be fair, because one Application can queue many jobs: it takes a job of the Application with the fewest running jobs, and chooses at random between Applications with the same number. Inside one Application, the first attempt of a revocation retry, DNS cleanup, or renewal goes first, then the first attempt of a key rotation or reissue, then all other jobs. Half of the claims, chosen at random, also take the retries of the first group first. So renewals that fail again and again cannot hold back new Certificates, and many new Certificates cannot hold back these renewals. The oldest job goes first in each group.
 - Completed issuance steps must be idempotent when retried after a worker crash.
 - DNS challenge cleanup must use the recorded TXT record names and exact TXT values from the database, not recompute or guess them from current order state.
 - There must be at most one active issuance job for one CertificateVersion, and at most one CertificateVersion with `status=issuing` per Certificate.
-- Workers must append operational `certificate_events` as significant issuance steps occur, including CertificateVersion load/create/attach, private-key readiness, ACME order create/fetch/finalize, authorization fetch, DNS challenge record create/reuse, DNS presentation, DNS propagation, ACME challenge accept, DNS cleanup queueing, material storage, and failure points. These events must include non-secret structured metadata sufficient for operators to identify the failing provider, zone, authorization, job attempt, and root-cause phase. Failures caused by the active-valid-CertificateVersion limit must be recorded as an actionable version-overlap failure, including active/max version counts.
+- A job can wait in the queue while an admin withdraws a permission. So each attempt of an issuance, renewal, key rotation, or reissue job must check the Application again before any ACME order, DNS, or Vault work. The job fails without retry with failure code `domain_not_authorized` when the current domain scopes do not cover every SAN, `issuer_not_authorized` when the issuer is not on the allowlist, and `application_disabled` when the Application is disabled. A renewal also runs for a disabled Application, because its certificates must not expire without notice. The allowlist check exempts the reserved `certhub_server` Application. Revocation retries and DNS challenge cleanup do not check the Application.
+- Workers must append operational `certificate_events` as significant issuance steps occur, including CertificateVersion load/create/attach, private-key readiness, ACME order create/fetch/finalize, authorization fetch, DNS challenge record create/reuse, DNS presentation, DNS propagation, ACME challenge accept, DNS cleanup queueing, material storage, and failure points. These events must include non-secret structured metadata sufficient for operators to identify the failing provider, zone, authorization, job attempt, and root-cause phase. Failures caused by the active-valid-CertificateVersion limit must be recorded as an actionable version-overlap failure, including active/max version counts. Each text in the metadata has at most 2048 bytes, because a CA, a DNS server, or a proxy can choose it.
 
 1. Application client calls `POST /v1/sync/certificates/tls-material` or `POST /v1/sync/certificates/tls-archive` with the complete certificate criteria.
 2. Backend derives the Application from the token, normalizes domains, checks Application domain-scope coverage, and computes the certificate identity.
@@ -3402,13 +3461,13 @@ Worker rules:
 9. While issuance is pending, material/archive endpoints return `409 certificate_not_ready` with current status metadata and retry guidance.
 10. Issuer worker loads the Certhub-managed ACME account for the selected issuer.
 11. Issuer worker creates an ACME order through lego.
-12. For each ACME DNS-01 authorization, Certhub selects the DNS provider zone by longest normalized DNS-label-boundary suffix match against that authorization's DNS name.
+12. The worker fetches all authorizations of the order. It fails with `acme_authorization_invalid` before the first DNS write when the order has more authorizations than the Certificate has SANs, or when an authorization identifier, with its wildcard flag, is not one of the SANs or occurs twice. For each ACME DNS-01 authorization, Certhub selects the DNS provider zone by longest normalized DNS-label-boundary suffix match against that authorization's DNS name.
 13. One certificate order may use multiple DNS provider zones, provider accounts, or DNS provider implementations when SANs span zones. For example, a single Certificate may include one SAN whose authorization is presented through Cloudflare and another SAN whose authorization is presented through ArvanCloud. Every required authorization must have exactly one matching active zone, otherwise issuance fails with `dns_provider_not_found`.
 14. lego calls each selected DNS provider `Present` to create the required `_acme-challenge` TXT records through Cloudflare or ArvanCloud.
 15. Certhub must durably track each presented challenge record name, DNS provider, provider zone, and exact TXT value before validation is attempted.
-16. Issuer worker waits for DNS propagation with the resolver configured for the selected DNS provider type, records resolver metadata and sanitized lookup failures in CertificateVersion events, and then asks Let's Encrypt to validate.
-17. After accepting all required challenges, the issuer worker polls the ACME order within the configured order timeout until it reaches `ready`; it must not submit the finalize request while the order is `pending` or `processing`. A terminal `invalid` order fails issuance without retrying, while transient polling failures remain retryable. If a resumed order is already `valid`, the worker fetches its existing certificate instead of finalizing it again.
-18. Issuer worker finalizes a `ready` order and stores certificate material, including `material_etag`, in a new CertificateVersion.
+16. Issuer worker waits for DNS propagation with the resolver configured for the selected DNS provider type, records the resolver type, the proxy name, and sanitized lookup failures in CertificateVersion events, but not the address of the resolver, and then asks Let's Encrypt to validate.
+17. After accepting all required challenges, the issuer worker polls the ACME order within the configured order timeout until it reaches `ready`; it must not submit the finalize request while the order is `pending` or `processing`. A terminal `invalid` order fails issuance without retrying, while transient polling failures remain retryable. If a resumed order is already `valid`, the worker fetches its existing certificate instead of finalizing it again. If that certificate does not pass the check in step 18, the worker creates a new order.
+18. Issuer worker finalizes a `ready` order, checks the returned chain, and stores certificate material, including `material_etag`, in a new CertificateVersion. A CA can give one pending order to two CertificateVersions with the same SANs, and then only one of them gets its own certificate. So the leaf must have the public key of this CertificateVersion, must have exactly the SANs of the Certificate, and must be valid now (its `not_before` may be up to 5 minutes ahead); every chain entry must be a certificate (an RSA key may have at most 8192 bits), and at least one of the other certificates must sign the leaf. The order of the CA certificates is not checked: RFC 8555 only recommends one, and a private CA with a renewed intermediate can send the new and the old one. When a check fails, the worker stores nothing, the attempt fails with the retryable failure code `acme_certificate_invalid`, and the next attempt uses a new order.
 19. Issuer worker deletes DNS challenge records through lego `CleanUp` for each provider/zone used. Cleanup must remove only the exact TXT values Certhub presented for this order and must preserve unrelated `_acme-challenge` values.
 20. Certificate status becomes `ready`.
 21. The next material/archive retry returns the latest valid material or `204 No Content` if `If-None-Match` already matches.
@@ -3477,6 +3536,8 @@ Material/archive endpoints expose reconciliation state only as normal lookup res
 19. The background renewal scan must not select a Certificate that already has two valid, not-expired CertificateVersions (`status=valid` and `not_after` in the future, the same rule as the `certificate_versions` overlap trigger). Renewal for that Certificate starts on a later scan, after the older CertificateVersion expires or is revoked.
 20. The issuance worker must check the valid-version overlap limit before it creates or loads the ACME order for an issuing CertificateVersion, so that no CA issuance occurs when the issued material could not be stored. It must check the limit again before it stores material. A failure from either check uses failure code `certificate_version_overlap`; event metadata `phase` is `issuance_precheck` or `certificate_material_store`.
 21. Automatic renewal failure backoff: after a renewal CertificateVersion becomes `failed`, the background renewal scan must skip that Certificate until 1 hour after that version's `completed_at`. This limits CA and DNS work, and CA rate-limit use, when renewal fails repeatedly. Manual `POST /v1/certificates/{certificate_id}/renew` is not subject to this backoff.
+22. One background renewal scan starts at most 100 renewals of each Application, and those that expire first go first. The scan skips a due Certificate when the domain scopes or the issuer allowlist of the Application no longer cover it, when another issuance is in progress, or when the Application reached its number of renewals. A skipped Certificate stays due until it expires, so it must not take the place of another one: the scan reads further candidates instead. One scan reads at most 5000 candidates, and the next scan goes on behind them. The worker logs how many due Certificates each scan skipped, by reason. When the server stops after it created the CertificateVersion of a renewal and before it created its job, the next scan creates the job.
+23. A disabled Application does not stop the automatic renewal of its Certificates.
 
 ## Observability
 
@@ -3492,8 +3553,9 @@ Logging requirements:
 
 - Logs must be structured JSON.
 - Every HTTP request log must include timestamp, level, method, path template, status, latency, correlation ID, identity type, identity ID when authenticated, and error code when applicable.
+- The method in request logs and in `certhub_http_requests_total` is `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, or `OTHER`, because a client can send any text as the method. A text value of more than 1024 bytes is not logged; the log shows only its length.
 - When the client closes a request before the response (the request context is canceled and the request fails with `context.Canceled`), the request log and `certhub_http_requests_total` record status `499` with an empty error code, the log level is `warn`, and no error body is written. It is not a server error. A canceled server-side context or a deadline while the request is still open stays `500 internal_error`.
-- Every server outbound HTTP transport error and HTTP `4xx`/`5xx` attempt must emit a structured `outbound_http_request_failed` log with the sanitized destination and path, method, status or error, latency, proxy name, request ID when available, retryability, and parsed `Retry-After`. Outbound logs must omit headers, bodies, credentials, query strings, and proxy URLs.
+- Every server outbound HTTP transport error, refused redirect, and HTTP `4xx`/`5xx` attempt must emit a structured `outbound_http_request_failed` log with the sanitized destination and path, method, status or error, latency, proxy name, request ID when available, retryability, and parsed `Retry-After`. Outbound logs must omit headers, bodies, credentials, query strings, and proxy URLs.
 - Worker logs must include job type, Certificate ID, CertificateVersion ID when available, issuer ID, DNS provider ID when available, result, duration, correlation ID or job ID, and error code when applicable.
 - Logs must redact private keys, raw tokens, passwords, DNS provider credentials, ACME account keys, and encrypted secret payloads.
 
@@ -3501,6 +3563,7 @@ Secret redaction and external error sanitization:
 
 - Certhub must sanitize all externally sourced error strings before storing them in `failure_message`, audit metadata, logs, or public API responses.
 - Certificate issuance failures must persist the sanitized actual root-cause error text in `failure_message` on the failed job and failed CertificateVersion, and on the parent Certificate when no active valid material remains.
+- Viewers and Application tokens can read `failure_message`. So a network error (DNS lookup, connection, proxy, TLS, or timeout) is stored as a fixed text without host names, addresses, and ports, such as `connection refused`, `DNS lookup failed`, `TLS verification failed`, or `timeout`. The answer to a refused Vault request (`4xx`) stays in the message, but a Vault `5xx` answer keeps only its status, because it can hold a storage error with an internal address. The worker log has the full sanitized text. The certificate, CertificateVersion, state-error, and certificate-event responses apply the same rule again to the stored texts, and leave out the resolver address of an event.
 - `certificate_issuance_failed` audit events must include sanitized failure metadata sufficient for operators to troubleshoot: stable `failure_code`, sanitized `failure_message`, job reason, job attempt, retryable flag, and resulting job status.
 - Sanitization must redact Authorization and Cookie headers, raw Application tokens, raw User access tokens, passwords, TOTP codes, TOTP secrets, provisioning URIs, OIDC authorization codes, OIDC state values, OIDC code verifiers, private keys, ACME account keys, DNS provider credentials, and encrypted payloads.
 - Sanitization must apply before persistence, not only at render time.
@@ -3517,7 +3580,7 @@ Required metrics:
 - `certhub_worker_jobs_in_progress{job_type}`.
 - `certhub_worker_queue_depth{job_type}`.
 - `certhub_worker_oldest_queued_seconds{job_type}`.
-- `certhub_http_requests_total{method,path,status,error_code}` using route templates, not raw paths.
+- `certhub_http_requests_total{method,path,status,error_code}` using route templates, not raw paths, and `OTHER` for an unknown method.
 - `certhub_auth_attempts_total{method,result}`.
 - `certhub_private_key_reads_total{result}`.
 - `certhub_server_self_certificate_sync_total{result,reason}`.
@@ -3622,7 +3685,7 @@ One-time signup invitations created by admins.
 | `email` | string | Required, normalized email | Email address that will become the User email. |
 | `global_role` | enum | Required, one of `user`, `admin`; default `user` | Role assigned after signup completes. |
 | `token_hash` | string | Required, unique | HMAC-SHA-256 hash of the raw invite token. Raw invite tokens are never stored. |
-| `status` | enum | Required, one of `active`, `consumed`, `expired`; default `active` | Active invites may be used until expiry; consumed invites cannot be reused. |
+| `status` | enum | Required, one of `active`, `consumed`, `expired`; default `active` | Active invites may be used until expiry; consumed invites cannot be reused. An invite becomes `expired` when its creator is disabled, loses the global role `admin`, or gets the password or the password 2FA reset. |
 | `created_by_user_id` | UUID | Required, foreign key to `users.id` | Admin that generated the invite. |
 | `created_user_id` | UUID | Nullable, foreign key to `users.id` | User created when the invite is consumed. |
 | `pending_*` | mixed | Nullable | Pending display name, password hash, User ID, and encrypted TOTP secret for forced-2FA signup. |
@@ -3633,7 +3696,7 @@ One-time signup invitations created by admins.
 Constraints:
 
 - `token_hash` must be derived from the full raw invite token including the `cth_inv_v1_` prefix.
-- Pending signup state must be cleared when the invite is consumed.
+- Pending signup state must be cleared when the invite is consumed or set to `expired`.
 - Raw invite tokens, TOTP secrets, TOTP codes, and invite URLs must never be written to logs or audit metadata.
 
 ### `user_sessions`
@@ -3686,7 +3749,8 @@ Constraints:
 - Each User session may have at most one `active` token-history row.
 - `user_sessions.access_token_hash` must match the active row for the session.
 - On refresh, Certhub must mark the old active row `rotated`, insert a new active row, and update `user_sessions.access_token_hash` atomically.
-- If a presented access token matches a `rotated`, `revoked`, `reused`, or `expired` row, Certhub must revoke the parent `user_sessions` row with `revoked_reason=token_reuse`.
+- If an access token presented to `POST /v1/auth/refresh` or `POST /v1/auth/logout` matches a `rotated`, `revoked`, `reused`, or `expired` row, Certhub must revoke the parent `user_sessions` row with `revoked_reason=token_reuse`.
+- A transaction that changes a session and its history rows must lock the `user_sessions` row first.
 - History rows must not contain raw access tokens.
 
 ### `oidc_login_states`
@@ -3711,9 +3775,10 @@ Constraints:
 
 - Pending OIDC state is single-use. Callback must set `consumed_at` or delete the row atomically before issuing a User session.
 - Expired or consumed states must be rejected.
+- Certhub deletes states 1 minute after their expiry or later, when no handoff refers to them any more. It deletes handoffs after their expiry.
 - `state_hash` must be computed with `oidc_state_hash_key` and compared in constant time.
 - `code_verifier_encrypted` must never be logged or returned.
-- `frontend_return_url`, when provided, must match `auth.oidc.allowed_return_urls` or the default same-origin rule.
+- `frontend_return_url`, when provided, must match `auth.oidc.allowed_return_urls` (an added `login_id` is stored but not compared) or the default same-origin rule.
 
 ### `oidc_login_handoffs`
 
@@ -4193,6 +4258,7 @@ Visibility rules:
 - Non-admin Users may query only events scoped to Applications they can access and related resources, such as Application-owned Certificates.
 - Non-admin audit visibility must be computed from `scope_application_id` and `scope_certificate_id`, not from free-form `metadata`.
 - Scoped audit APIs must not reveal hidden resource IDs, hidden User details, secrets, or metadata for resources outside the User's Application grants.
+- Users below `manager` must not get through audit events what the manager-only endpoints of the Application refuse to them (see `GET /v1/audit-events`). A new `target_type` is hidden from them until it is allowed explicitly.
 - Every audit action must define which scope columns it populates. Events without an Application or Certificate scope are visible only to global `admin` unless a future spec grants another scoped view.
 
 Required audit actions include:
@@ -4364,7 +4430,7 @@ Rules:
 | `renewal_overlap_exists` | `409` | No | `1` | Show lifecycle conflict and current valid versions. |
 | `renewal_not_due` | `409` | No | `1` | Manual renewal was requested before the active CertificateVersion entered the issuer renewal window. |
 | `system_managed_resource` | `409` | No | `1` | The resource is owned by backend process configuration. Show read-only/config-managed state instead of retrying the write. |
-| `conflict` | `409` | No | `1` | Show conflict and require operator action. |
+| `conflict` | `409` | No; Yes when the Application created too many Certificates in 24 hours | `1` | Show conflict and require operator action. When `retryable=true`, retry after `Retry-After`. |
 | `issuer_not_configured` | `409` | No | `1` | Admin must configure exactly one active default issuer or select an active issuer explicitly. Lifecycle actions on a Certificate whose issuer is disabled also return this code; an admin must activate the issuer first. |
 | `service_unavailable` | `503` | Yes | `8` | Backend readiness, worker queue, or generic dependency is temporarily unavailable. Retry with backoff. |
 | `issuer_unavailable` | `503` | Yes | `8` | Transient issuer, ACME account, or issuer dependency outage. Retry with backoff. |
@@ -4402,11 +4468,12 @@ Required backend scenarios:
 - Outbound proxy tests prove `http://` and `https://` proxy URLs are both accepted, HTTPS proxy certificates are validated, and proxy URL credentials are redacted from logs, metrics, audit metadata, readiness details, and errors.
 - Outbound routing tests prove ACME/Lets Encrypt and Cloudflare requests use their configured proxy while ArvanCloud requests go direct when `outbound_http.dns_providers.arvancloud.proxy` is empty.
 - Outbound HTTPS tests prove upstream TLS verification remains enabled through HTTP CONNECT and fails closed on invalid upstream certificates or hostname mismatch.
+- Outbound client tests prove that a redirect of Vault or of a `doh` resolver, an ACME response over the size limit, and a `Retry-After` over the limit are refused.
 - Host allowlist tests prove requests with unconfigured effective hosts are rejected before routing, authentication, body parsing, side effects, and SPA fallback.
 - Generated invite and password-reset link tests prove a non-default effective port is kept, default ports (`443` for `https`, `80` for `http`) and missing ports give links without a port, trusted `Forwarded`/`X-Forwarded-Host` ports follow the forwarded host, and untrusted forwarded ports are ignored.
 - Backend startup rejects invalid `http.trusted_proxy_cidrs`.
 - Backend startup rejects partially configured direct TLS file settings and unsafe self-certificate output directories.
-- Backend startup allows missing direct TLS files only when `self_certificate.sync_enabled=true` and `tls.cert_file`/`tls.key_file` point at `self_certificate.output_dir/current/fullchain.pem` and `self_certificate.output_dir/current/privkey.pem`; otherwise missing configured TLS files fail startup.
+- Backend startup allows missing or invalid direct TLS files only when `self_certificate.sync_enabled=true` and `tls.cert_file`/`tls.key_file` point at `self_certificate.output_dir/current/fullchain.pem` and `self_certificate.output_dir/current/privkey.pem`; otherwise missing or invalid configured TLS files fail startup.
 - First-boot self-certificate tests prove operators can run direct database commands to migrate, create the first admin, configure issuer, configure DNS provider credentials, and configure or refresh DNS zones before the HTTPS API is reachable; after the server starts with pending direct TLS, it issues the `certhub_server` Certificate, publishes local material, and automatically enables successful future TCP TLS handshakes without a restart.
 - Server self-certificate reconcile tests create or protect `certhub_server`, derive its domain scope from `server.public_hostname`, create exactly one desired Certificate, enqueue issuance when needed, and preserve existing local material while the desired replacement is pending.
 - Server self-certificate reconcile tests prove changing the configured public hostname, issuer, or key type locally deletes the previous reserved Certificate row, creates a new one, and does not perform CA revocation unless an explicit internal policy requires it.
@@ -4421,7 +4488,7 @@ Required backend scenarios:
 - Secret-bearing TCP API endpoints reject effective plaintext HTTP when `http.require_https=true`.
 - HTTPS enforcement tests include large and malformed request bodies and prove body parsing, authentication, and handler side effects do not run before plaintext rejection.
 - Forwarded client IP and scheme headers are ignored from untrusted peers and accepted only from configured trusted proxies.
-- Trusted-proxy tests cover malformed chains, mixed IPv4/IPv6 hops, conflicting `Forwarded` and `X-Forwarded-*` headers, and proxy peers outside every configured CIDR.
+- Trusted-proxy tests cover malformed chains, mixed IPv4/IPv6 hops, IPv4-mapped IPv6 hops, conflicting `Forwarded` and `X-Forwarded-*` headers, and proxy peers outside every configured CIDR.
 - Embedded web UI serves `/` and frontend routes through `index.html` while `/v1/...`, `/healthz`, `/readyz`, and `/metrics` never use SPA fallback. The public listener returns the unknown-route `404` for `/metrics`.
 - Unknown API/backend route prefixes return backend-style errors instead of frontend HTML: `404` with error code `invalid_request` and message `Unknown API route.`, never `certificate_not_found`. Unknown sub-routes under authenticated API areas authenticate the User first, so unauthenticated requests still get `401`.
 - Reserved backend prefixes return backend errors even when requests send browser-like `Accept: text/html` headers.
@@ -4461,7 +4528,7 @@ Required backend scenarios:
 - Direct database command tests prove `certhub-server migrate` and every `certhub-server bootstrap ...` command runs without starting HTTP listeners, workers, metrics, web UI, TLS, User login, Application token authentication, or an already-running server process.
 - Direct database command tests prove commands load the same YAML config rules as the server process, connect directly to PostgreSQL, run migrations or fail closed, and acquire the same migration/service locks as the server.
 - Direct database command tests prove commands call the same service-layer functions as HTTP handlers by sharing validation failures, uniqueness conflicts, audit event construction, encryption behavior, password hashing behavior, DNS provider credential handling, and immutable-record behavior.
-- Direct database command tests prove commands do not accept secrets as positional arguments or ordinary command-line flags, and support secret input only from stdin, explicitly named environment variables, or protected files.
+- Direct database command tests prove commands do not accept secrets as positional arguments or ordinary command-line flags, except `--password` and `--token`, which print a warning, and support secret input from stdin, explicitly named environment variables, or protected files.
 - `certhub-server bootstrap create-admin` can create the first `admin` User with system authority while still enforcing field validation and unique email.
 - `certhub-server bootstrap create-admin` is rejected after an active admin exists unless `--allow-existing-admin` is set.
 - `certhub-server bootstrap create-admin` with password and default password-2FA policy generates and enables TOTP, returns the provisioning URI once, writes `bootstrap_admin_created`, and never logs or audits the TOTP secret.
@@ -4474,6 +4541,9 @@ Required backend scenarios:
 - Invite signup without forced 2FA creates one active User and consumes the invite exactly once.
 - Invite signup with forced 2FA returns TOTP provisioning data, requires the frontend QR-code setup step to validate a current TOTP code, and creates the User only after successful TOTP confirmation.
 - Consumed, expired, missing, and malformed invite tokens return `invalid_invite` and cannot create another User.
+- Invites of a User who is disabled or loses the global role `admin` return `invalid_invite`, also when the change happens during the signup.
+- Admin writes on Users return `403` when the acting admin was demoted, disabled, or logged out after the request was authenticated.
+- Disabling a User revokes all sessions of the User, and they stay revoked when the User is enabled again.
 - Password login succeeds for active Users with valid password hashes and returns a short-lived User access token plus a fixed session expiry.
 - Password login failures use `invalid_credentials` without revealing whether the email exists.
 - Password login for disabled Users, Users without password hashes, unknown emails, and wrong passwords all return the same generic `invalid_credentials`.
@@ -4521,7 +4591,7 @@ Required backend scenarios:
 - `POST /v1/auth/oidc/handoff` consumes a valid handoff exactly once and creates the User session.
 - Expired, consumed, reused, unknown, or malformed OIDC handoff IDs fail without creating a User session.
 - Raw OIDC handoff IDs are stored only as hashes and are removed from frontend URLs after exchange.
-- OIDC `return_url` is accepted only when it matches `auth.oidc.allowed_return_urls` or the default same-origin rule.
+- OIDC `return_url` is accepted only when it matches `auth.oidc.allowed_return_urls`, with or without an added `login_id`, or the default same-origin rule. No other change of a listed URL is accepted.
 - OIDC `return_url` rejects open-redirect payloads, protocol-relative URLs, username/password URLs, fragments, and lookalike origins.
 - OIDC login creates cryptographically random `state`, `nonce`, and PKCE `code_verifier`, sends only `code_challenge` with `code_challenge_method=S256`, and redeems the callback authorization code with the matching `code_verifier`.
 - OIDC token exchange always uses `auth.oidc.redirect_url`, never the frontend `return_url`.
@@ -4562,12 +4632,14 @@ Required backend scenarios:
 - Users with `certificate_reader` access can download certificates for that Application.
 - Users with `viewer` or `certificate_reader` access cannot create Certificates for that Application.
 - Users with `manager` access can create Certificates for that Application when every requested SAN is covered by that Application's domain scopes.
+- A write of an Application manager and a concurrent removal or demotion of the grant never overlap: the write commits first, or it is refused.
 - Users with `manager` access can resolve active target Users by exact email through `GET /v1/users/lookup` for Applications they manage, without receiving a global User list.
 - Non-admin User lookup without `application_id`, without manager access, or with non-exact/invalid email is rejected.
 - Users with global role `admin` can access all Applications.
 - Admin Users can create Certificates for any Application when every requested SAN is covered by that Application's domain scopes.
 - Admin Users can query global audit events.
 - Non-admin Users can query audit events only when scoped to Applications or Certificates they can access.
+- Users with `viewer` or `certificate_reader` access get no audit events of User grants, Application tokens, domain scopes, or the issuer allowlist, and no source IP or identity ID of other Users; pages and totals count only the events that they get.
 - Non-admin unscoped audit queries and audit queries for hidden Applications or Certificates return `403` or `404` without leaking hidden resource details.
 - Audit scoping tests assert non-admin visibility uses structured `scope_application_id` and `scope_certificate_id` columns, not free-form JSON metadata.
 - Criteria-based material retrieval returns an existing ready certificate without new ACME issuance.

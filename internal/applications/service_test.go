@@ -271,7 +271,7 @@ func TestDeleteApplicationAdminDeletesAndAuditsIdentityAndCounts(t *testing.T) {
 }
 
 func TestDeleteApplicationRequiresGlobalAdmin(t *testing.T) {
-	store := &serviceFakeStore{}
+	store := &serviceFakeStore{grantRole: GrantRoleManager}
 	auditRepo := &serviceFakeAudit{}
 	service := NewService(ServiceConfig{
 		Repository:      store,
@@ -334,12 +334,16 @@ type serviceFakeStore struct {
 	markedTokenID   string
 	createdToken    CreateTokenParams
 	rotatedToken    RotateTokenParams
-	accessibleAppID []string
 	deleteResult    DeleteApplicationResult
 	deleteErr       error
 	deletedAppID    string
 	attentionCounts map[string]int64
 	attentionIDs    []string
+	// grantRole is the role of the caller's grant. Without it the caller has
+	// no grant, or the read fails with grantErr.
+	grantRole     GrantRole
+	grantErr      error
+	upsertedGrant UpsertGrantParams
 }
 
 func (f *serviceFakeStore) CountAttentionCertificates(_ context.Context, ids []string) (map[string]int64, error) {
@@ -372,10 +376,6 @@ func (f *serviceFakeStore) ListVisible(context.Context, string, ListApplications
 
 func (f *serviceFakeStore) CountVisible(context.Context, string, ListApplicationsParams) (int64, error) {
 	return 1, nil
-}
-
-func (f *serviceFakeStore) ListAccessibleApplicationIDs(context.Context, string) ([]string, error) {
-	return append([]string(nil), f.accessibleAppID...), nil
 }
 
 func (f *serviceFakeStore) Update(context.Context, string, UpdateApplicationParams) (Application, error) {
@@ -449,8 +449,9 @@ func (f *serviceFakeStore) DeleteDomainScope(context.Context, string, string) (b
 	return false, errors.New("not implemented")
 }
 
-func (f *serviceFakeStore) UpsertGrant(context.Context, UpsertGrantParams) (UserGrant, error) {
-	return UserGrant{}, errors.New("not implemented")
+func (f *serviceFakeStore) UpsertGrant(_ context.Context, params UpsertGrantParams) (UserGrant, error) {
+	f.upsertedGrant = params
+	return UserGrant{ID: "72345678-1234-4234-9234-123456789abc", ApplicationID: params.ApplicationID, UserID: params.UserID, Role: params.Role}, nil
 }
 
 func (f *serviceFakeStore) ListGrants(context.Context, string, storage.ListOptions) ([]UserGrant, error) {
@@ -461,8 +462,14 @@ func (f *serviceFakeStore) CountGrants(context.Context, string, storage.ListOpti
 	return 0, errors.New("not implemented")
 }
 
-func (f *serviceFakeStore) GetGrant(context.Context, string, string) (UserGrant, error) {
-	return UserGrant{}, storage.ErrNoRows
+func (f *serviceFakeStore) GetGrant(_ context.Context, _, userID string) (UserGrant, error) {
+	if f.grantErr != nil {
+		return UserGrant{}, f.grantErr
+	}
+	if f.grantRole == "" {
+		return UserGrant{}, storage.ErrNoRows
+	}
+	return UserGrant{Role: f.grantRole}, nil
 }
 
 func (f *serviceFakeStore) DeleteGrant(context.Context, string, string) (bool, error) {

@@ -66,7 +66,7 @@ Spec fields:
 
 CRD validation:
 
-- `domains`: non-empty list; each item must match the backend `certificate_identifier` validation after backend normalization. The operator may prevalidate but the backend remains authoritative.
+- `domains`: non-empty list; each item must match the backend `certificate_identifier` validation after backend normalization. The operator may prevalidate but the backend remains authoritative. The CRD does not limit the length of the list, and the backend accepts at most 100 names: the operator reports a longer list as an invalid spec without a backend request.
 - `secretName`: valid Kubernetes Secret name using Kubernetes DNS label validation.
 - `secretName` updates are rejected by a CEL transition rule requiring
   `self == oldSelf`. Installing this rule during a CRD-first upgrade permits
@@ -118,8 +118,8 @@ that is already present to `False`:
 `lastTransitionTime` changes only when the condition status changes. The
 operator never removes a condition, and it never adds a failure condition that
 was not set before, so a Certificate that never failed keeps only `Accepted`,
-`Ready`, and `SecretSynced`. The `certhub_operator_condition` metric of a
-failure condition that is `False` is `0`.
+`Ready`, and `SecretSynced`. The optional `certhub_operator_condition` metric
+of a failure condition that is `False` is `0`.
 
 ## Kubernetes Secret
 
@@ -297,6 +297,22 @@ Manual retry:
 
 The operator must not create duplicate Certificates for repeated reconciles. It calls `POST /v1/sync/certificates` only after `404 certificate_not_found`, relies on backend idempotency, and stores the Certificate ID in status for observability only. `409 certificate_no_active_version` is terminal until User reissue or criteria change. Backend certificate readiness checking and material retrieval are always criteria-based.
 
+All namespaces share the issuance queue, the limit of new Certificates, and the
+CA account of one backend Application, so the operator limits the new
+Certificates of each namespace in 24 hours. A namespace can create half of them
+at once, and gets the other half back in equal steps over the day.
+`CERTHUB_MAX_NEW_CERTIFICATES_PER_NAMESPACE_PER_DAY` sets the number, and `0`
+means no limit. The default is 500, half of the default limit of the backend for
+one Application (`workers.max_new_certificates_per_application_per_day`). With
+exactly one watched namespace the default is no limit, because there is no other
+namespace to protect. So each operator needs its own Application, and the limits
+of all namespaces of one tenant must together stay below the limit of the
+backend. Only a `POST /v1/sync/certificates` that the backend
+accepts counts. Above the limit the operator does not send this request. It sets
+phase `Pending` and condition `Ready=False` with reason `CreationRateLimited`,
+and requeues the `CerthubCertificate`. A restart of the operator starts the
+limit again.
+
 Each backend request should include an `X-Request-ID` correlation ID tied to the current reconcile ID.
 
 ## Renewal Behavior
@@ -330,6 +346,16 @@ Scheduling:
   the earliest due entry. Reconciling one Certificate never reconciles another
   one, and a watch event in one namespace never moves the due time of a
   Certificate in another namespace.
+- At most five reconciles run at the same time, and at most two of them in one
+  namespace. Namespaces with a due entry take turns, so one namespace cannot
+  keep the other ones from being served. There is never more than one
+  reconcile of the same Certificate: a change that arrives during a reconcile
+  makes it due again at the end. A reconcile stops after twice
+  `CERTHUB_HTTP_TIMEOUT` plus 30 seconds and counts as a transient failure.
+  Watch events, lists, and shutdown do not wait for a reconcile.
+- For each entry the operator keeps a digest of the reconcile input and not the
+  input itself, so the size of a resource does not decide how much memory the
+  queue needs.
 - Before it reconciles a due entry, the operator reads that Certificate from
   the Kubernetes API. A Certificate that no longer exists leaves the queue and
   its condition metrics are cleared; it is never reconciled from a stale copy.
@@ -340,7 +366,10 @@ Scheduling:
 - After a successful reconcile, the next due time is the requeue delay of that
   result: `Retry-After` or `error.retry_after_seconds` when the backend sent
   one, `CERTHUB_RECONCILE_BACKOFF` while issuance is pending without one, and
-  the resync interval otherwise (including terminal failures).
+  the resync interval otherwise (including terminal failures). While a
+  Certificate stays pending, this delay doubles with each reconcile up to one
+  minute, or stays at the first delay if that is longer. A changed reconcile
+  input starts it again.
 - Transient failures (backend transport or retryable errors without a
   `Retry-After`, Secret read/write/delete failures, owner-reference and
   finalizer patch failures, status write failures, and Kubernetes read
@@ -349,7 +378,8 @@ Scheduling:
   32 times that value and at the resync interval (never below
   `CERTHUB_RECONCILE_BACKOFF`). The next successful reconcile resets it.
 - Every resync interval the operator lists each watched namespace again as a
-  safety net for missed watch events. New or changed Certificates become due
+  safety net for missed watch events. It requests pages of 50 Certificates and
+  processes one Certificate at a time. New or changed Certificates become due
   now, Certificates that are gone leave the queue, and unchanged Certificates
   keep their own due time, so the list itself does not call Certhub. A failed
   list is retried with the same exponential backoff.
@@ -370,6 +400,7 @@ If backend returns `domain_not_authorized`:
 - Set condition `AuthorizationFailed=False` with reason `Authorized` when a
   later reconcile makes the Certificate `Ready`.
 - Replay-safe Certhub and Kubernetes reads use configurable per-request retries (`CERTHUB_HTTP_RETRY_MAX_ATTEMPTS`, `CERTHUB_HTTP_RETRY_INITIAL_BACKOFF`, and `CERTHUB_HTTP_RETRY_MAX_BACKOFF`) defaulting to five attempts with 1s-to-8s jittered exponential backoff. Ambiguous mutations remain reconciliation-driven.
+- A reconcile does not sleep between two attempts. It ends, and the Certificate is due again after the backoff or the `Retry-After` of the failed request, so other Certificates can use the worker. Status and Events change only when the last attempt fails; then the per-Certificate failure backoff starts.
 
 If backend returns transient errors:
 
@@ -444,10 +475,12 @@ The operator must parse the backend standard error envelope and branch on `error
 The operator should expose:
 
 - Liveness and readiness probes.
-- Prometheus metrics for reconcile count, reconcile duration, backend request count by error code, Secret sync count, and current CR conditions.
+- Prometheus metrics for reconcile count, reconcile duration, backend request count by error code, Secret sync count, and current CR conditions. `certhub_operator_certificates` counts the CRs for each `condition` and `status`.
 - Structured logs with namespace, resource name, Certificate ID when known, backend error code, reconcile ID, and result.
 
 Logs and metrics must not include private keys, raw Application tokens, or full certificate material.
+
+The metrics endpoint has no authentication, so by default it exports no namespace and no CR name. `CERTHUB_METRICS_PER_CERTIFICATE=true` adds the metric `certhub_operator_condition` with the labels `namespace`, `name`, and `condition` for each CR. The metrics server must limit the time for reading a request, for writing a response, and for an idle connection, and the size of the request headers. It must have at most 256 open connections: above that, a new connection closes the one that waits longest, so the probes still get an answer. All requests within one second get the same metrics. A client that does not read its response, or that sends many requests, must not delay a reconcile.
 
 ## Upgrades and Argo CD
 
@@ -526,9 +559,9 @@ Required operator scenarios:
 - When a Certificate with `AuthorizationFailed=True`, `IssuanceFailed=True`, or
   `CertificateRevoked=True` becomes `Ready` through `200 OK` or
   `204 No Content`, that condition becomes `False` with its documented reason
-  and message, a new `lastTransitionTime`, and a `certhub_operator_condition`
-  metric value of `0`; later stable reconciles do not write status or move the
-  transition time.
+  and message, a new `lastTransitionTime`, and, when per-CR metrics are
+  enabled, a `certhub_operator_condition` metric value of `0`; later stable
+  reconciles do not write status or move the transition time.
 - A Certificate that never failed keeps exactly the `Accepted`, `Ready`, and
   `SecretSynced` conditions when it becomes `Ready`, and exports no failure
   condition metric.
@@ -583,6 +616,12 @@ Required operator scenarios:
   Ready states; only the final state is `Healthy`.
 - Status messages and Kubernetes Events sanitize backend failure messages before storing them in the Kubernetes API.
 - Repeated reconciles do not create duplicate logical Certificates.
+- Slow, failing, or numerous CRs of one namespace do not delay the watch
+  events, lists, and reconciles of another namespace, or shutdown.
+- A namespace above its limit of new Certificates waits without a
+  `POST /v1/sync/certificates`, and other namespaces are not affected.
+- Default metrics contain no namespace and no CR name, and a stalled metrics
+  client does not stop reconciliation.
 - Backend outage preserves existing Secret and retries with backoff.
 - Retryable backend errors use `Retry-After` or `retry_after_seconds` for requeue timing.
 - Operator logs and metrics include backend error codes without leaking Application tokens or certificate material.

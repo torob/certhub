@@ -89,10 +89,18 @@ func (r *SyncRunner) RunOnce(ctx context.Context) Summary {
 
 func (r *SyncRunner) syncOne(ctx context.Context, item PlanItem) ItemResult {
 	result := ItemResult{OutDir: item.OutDir, Domains: item.Criteria.Domains}
-	deadline := time.Now().Add(item.Timeout)
+	// One deadline covers all work for the item, also the waits between request
+	// retries, so that one item cannot stop the items after it.
+	ctx, cancel := context.WithTimeout(ctx, item.Timeout)
+	defer cancel()
+	// Polling ends a little earlier, so that the last request can still succeed.
+	deadline := time.Now().Add(item.Timeout - item.Timeout/10)
 	created := false
 	for {
-		metadata, _ := ReadMetadata(item.OutDir)
+		metadata, err := ReadMetadata(item.OutDir)
+		if err != nil {
+			return filesystemFailure(result, err)
+		}
 		ifNoneMatch := ""
 		if !item.Force && metadata.MaterialETag != "" {
 			ifNoneMatch = metadata.MaterialETag
@@ -108,11 +116,8 @@ func (r *SyncRunner) syncOne(ctx context.Context, item PlanItem) ItemResult {
 				result.MaterialETag = metadata.MaterialETag
 				return result
 			}
-			if err := PublishMaterial(item.OutDir, *material, time.Now().UTC()); err != nil {
-				result.ExitCode = ExitFilesystem
-				result.ErrorCode = "local_filesystem_write_failed"
-				result.ErrorMessage = err.Error()
-				return result
+			if err := PublishMaterial(ctx, item.OutDir, *material, time.Now().UTC()); err != nil {
+				return filesystemFailure(result, err)
 			}
 			result.Changed = true
 			result.CertificateID = material.CertificateID
@@ -125,7 +130,7 @@ func (r *SyncRunner) syncOne(ctx context.Context, item PlanItem) ItemResult {
 		if !stderrors.As(err, &apiErr) {
 			result.ExitCode = exitCodeForRequestError(err)
 			result.ErrorCode = "request_failed"
-			result.ErrorMessage = err.Error()
+			result.ErrorMessage = requestErrorMessage(ctx, err)
 			return result
 		}
 		result.ErrorCode = apiErr.Envelope.Code
@@ -139,7 +144,7 @@ func (r *SyncRunner) syncOne(ctx context.Context, item PlanItem) ItemResult {
 			}
 			if _, ensureMeta, ensureErr := r.client.EnsureCertificate(ctx, item.Criteria, certhubclient.RequestOptions{RequestID: newRequestID()}); ensureErr != nil {
 				result.RequestID = ensureMeta.RequestID
-				return resultFromError(item, ensureErr, ensureMeta.RequestID)
+				return resultFromError(ctx, item, ensureErr, ensureMeta.RequestID)
 			} else if seconds, ok := ensureMeta.RetryAfterSeconds(); ok {
 				if !sleepUntilRetry(ctx, item, time.Duration(seconds)*time.Second, deadline) {
 					result.ExitCode = ExitTimeout
@@ -167,7 +172,14 @@ func (r *SyncRunner) syncOne(ctx context.Context, item PlanItem) ItemResult {
 	}
 }
 
-func resultFromError(item PlanItem, err error, requestID string) ItemResult {
+func filesystemFailure(result ItemResult, err error) ItemResult {
+	result.ExitCode = ExitFilesystem
+	result.ErrorCode = "local_filesystem_write_failed"
+	result.ErrorMessage = err.Error()
+	return result
+}
+
+func resultFromError(ctx context.Context, item PlanItem, err error, requestID string) ItemResult {
 	result := ItemResult{OutDir: item.OutDir, Domains: item.Criteria.Domains, RequestID: requestID, ExitCode: exitCodeForError(err)}
 	var apiErr *certerrors.APIError
 	if stderrors.As(err, &apiErr) {
@@ -178,9 +190,18 @@ func resultFromError(item PlanItem, err error, requestID string) ItemResult {
 		}
 	} else {
 		result.ErrorCode = "request_failed"
-		result.ErrorMessage = err.Error()
+		result.ErrorMessage = requestErrorMessage(ctx, err)
 	}
 	return result
+}
+
+// requestErrorMessage names the setting when the deadline of the item ended the
+// request, because err shows only an exceeded deadline.
+func requestErrorMessage(ctx context.Context, err error) string {
+	if stderrors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return "per_certificate_timeout exceeded: " + err.Error()
+	}
+	return err.Error()
 }
 
 func exitCodeForRequestError(err error) int {

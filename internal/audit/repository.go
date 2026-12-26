@@ -103,7 +103,16 @@ type ListEventsParams struct {
 	// IncludeUserLabels allows user emails in the labels. Only admins may
 	// read them; for other readers every label that is a user email is nil.
 	IncludeUserLabels bool
+	// RestrictedReaderID is the User who reads the events with a grant role
+	// below manager. The list then has only restrictedReaderTargetTypes, no
+	// source IP, and no identity ID of another User.
+	RestrictedReaderID *string
 }
+
+// restrictedReaderTargetTypes are the targets that a role below manager may
+// see. The events of the other Application targets hold the User grants,
+// tokens, domain scopes, and issuer allowlist, which only managers can read.
+var restrictedReaderTargetTypes = []string{"application", "certificate", "certificate_version"}
 
 // MaxListActions is the largest number of action values in one list filter.
 const MaxListActions = 60
@@ -160,6 +169,9 @@ func (r Repository) List(ctx context.Context, params ListEventsParams) ([]Event,
 		event, err := scanEventWithLabels(rows)
 		if err != nil {
 			return nil, fmt.Errorf("list audit events: %w", err)
+		}
+		if params.RestrictedReaderID != nil {
+			event.redactFor(*params.RestrictedReaderID)
 		}
 		events = append(events, event)
 	}
@@ -265,6 +277,14 @@ func listWhere(params ListEventsParams) ([]string, []any) {
 	}
 	if len(params.VisibleApplicationIDs) > 0 {
 		add("scope_application_id = any($%d::uuid[])", params.VisibleApplicationIDs)
+	}
+	if params.RestrictedReaderID != nil {
+		add("target_type = any($%d::text[])", restrictedReaderTargetTypes)
+		if params.IdentityID != nil {
+			// The list hides the ID of another User, so the filter must not
+			// confirm it.
+			add("(identity_type <> 'user' or identity_id = $%d)", *params.RestrictedReaderID)
+		}
 	}
 	return where, args
 }
@@ -391,6 +411,14 @@ func scanEventWithLabels(row scanner) (Event, error) {
 	return event, nil
 }
 
+// redactFor removes the details that a reader below manager must not see.
+func (e *Event) redactFor(readerID string) {
+	e.SourceIP = nil
+	if e.IdentityType == IdentityTypeUser && e.IdentityID != nil && *e.IdentityID != readerID {
+		e.IdentityID = nil
+	}
+}
+
 func validateAppend(params *AppendEventParams) error {
 	if err := storage.ValidateUUID(params.ID, "audit_event_id"); err != nil {
 		return err
@@ -451,6 +479,7 @@ func validateList(params ListEventsParams) error {
 		"scope_user_id":         params.ScopeUserID,
 		"scope_dns_provider_id": params.ScopeDNSProviderID,
 		"application_token_id":  params.ApplicationTokenID,
+		"restricted_reader_id":  params.RestrictedReaderID,
 	} {
 		if value != nil {
 			if err := storage.ValidateUUID(*value, field); err != nil {

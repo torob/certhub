@@ -14,7 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-func TestRotateAccessTokenTxLocksHistoryAndSession(t *testing.T) {
+func TestRotateAccessTokenTxLocksSessionBeforeHistory(t *testing.T) {
 	now := time.Now()
 	oldHash := strings.Repeat("A", 43)
 	newAccessHash := strings.Repeat("B", 43)
@@ -22,6 +22,7 @@ func TestRotateAccessTokenTxLocksHistoryAndSession(t *testing.T) {
 		rows: []pgx.Row{
 			fakeRow{values: tokenRowValues(now, oldHash, SessionTokenStatusActive)},
 			fakeRow{values: sessionRowValues(now, oldHash, SessionStatusActive)},
+			fakeRow{values: tokenRowValues(now, oldHash, SessionTokenStatusActive)},
 			fakeRow{values: sessionRowValues(now, newAccessHash, SessionStatusActive)},
 		},
 	}
@@ -36,8 +37,10 @@ func TestRotateAccessTokenTxLocksHistoryAndSession(t *testing.T) {
 	if rotated.AccessTokenHash != newAccessHash {
 		t.Fatalf("rotated session access hash = %q", rotated.AccessTokenHash)
 	}
-	if len(db.queries) < 2 || !strings.Contains(db.queries[0], "for update") || !strings.Contains(db.queries[1], "for update") {
-		t.Fatalf("rotation did not lock token history and session: %#v", db.queries)
+	if len(db.queries) != 4 || strings.Contains(db.queries[0], "for update") ||
+		!strings.Contains(db.queries[1], "from user_sessions where id = $1 for update") ||
+		!strings.Contains(db.queries[2], "from user_session_token_history where id = $1 for update") {
+		t.Fatalf("rotation did not lock the session and then its token history: %#v", db.queries)
 	}
 	if len(db.execs) != 2 || !strings.Contains(db.execs[0], "status = 'rotated'") || !strings.Contains(db.execs[1], "insert into user_session_token_history") {
 		t.Fatalf("rotation execs = %#v", db.execs)
@@ -49,6 +52,8 @@ func TestRotateAccessTokenCommitsReuseRevocation(t *testing.T) {
 	oldHash := strings.Repeat("A", 43)
 	tx := &fakeTx{
 		rows: []pgx.Row{
+			fakeRow{values: tokenRowValues(now, oldHash, SessionTokenStatusRotated)},
+			fakeRow{values: sessionRowValues(now, strings.Repeat("C", 43), SessionStatusActive)},
 			fakeRow{values: tokenRowValues(now, oldHash, SessionTokenStatusRotated)},
 		},
 	}
@@ -76,6 +81,7 @@ func TestRotateAccessTokenRejectsExpiredAccessToken(t *testing.T) {
 		rows: []pgx.Row{
 			fakeRow{values: tokenRowValuesWithExpiry(now, oldHash, SessionTokenStatusActive, now.Add(-time.Second))},
 			fakeRow{values: sessionRowValues(now, oldHash, SessionStatusActive)},
+			fakeRow{values: tokenRowValuesWithExpiry(now, oldHash, SessionTokenStatusActive, now.Add(-time.Second))},
 		},
 	}
 	_, err := RotateAccessTokenTx(context.Background(), db, RotateAccessTokenParams{
@@ -98,6 +104,7 @@ func TestRotateAccessTokenRejectsExpiredSession(t *testing.T) {
 		rows: []pgx.Row{
 			fakeRow{values: tokenRowValues(now, oldHash, SessionTokenStatusActive)},
 			fakeRow{values: sessionRowValuesWithExpiry(now, oldHash, SessionStatusActive, now.Add(-time.Second))},
+			fakeRow{values: tokenRowValues(now, oldHash, SessionTokenStatusActive)},
 		},
 	}
 	_, err := RotateAccessTokenTx(context.Background(), db, RotateAccessTokenParams{

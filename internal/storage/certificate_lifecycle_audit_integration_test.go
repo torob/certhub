@@ -90,6 +90,10 @@ func TestCertificateLifecycleAuditWithPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if _, err := appRepo.AddApplicationIssuer(ctx, applications.AddApplicationIssuerParams{ApplicationID: app.ID, IssuerID: issuer.ID}); err != nil {
+		t.Fatal(err)
+	}
+
 	certRepo := certificates.NewRepository(tx)
 	// The service opens its own write transaction; savepoints nest it in the
 	// test transaction so a failed mutation really rolls back.

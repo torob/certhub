@@ -20,8 +20,14 @@ type EventStore interface {
 }
 
 type ApplicationVisibilityReader interface {
-	ListAccessibleApplicationIDs(context.Context, string) ([]string, error)
+	// ApplicationGrantRole returns the role of the User's grant on the
+	// Application. It is empty when the User has no grant.
+	ApplicationGrantRole(ctx context.Context, applicationID, userID string) (string, error)
 }
+
+// managerRole is the grant role that may read the grants, tokens, domain
+// scopes, and issuer allowlist of an Application.
+const managerRole = "manager"
 
 type Actor struct {
 	ID         string
@@ -63,6 +69,7 @@ func (s *Service) ListEvents(ctx context.Context, actor Actor, params ListEvents
 	}
 	params.Actions = dedupeStrings(params.Actions)
 	params.IncludeUserLabels = actor.admin()
+	params.RestrictedReaderID = nil
 	if !actor.admin() {
 		if s.visibility == nil {
 			return ListEventsResult{}, ErrAuditServiceUnavailable
@@ -70,14 +77,19 @@ func (s *Service) ListEvents(ctx context.Context, actor Actor, params ListEvents
 		if params.ScopeApplicationID == nil {
 			return ListEventsResult{}, ErrForbidden
 		}
-		ids, err := s.visibility.ListAccessibleApplicationIDs(ctx, actor.ID)
+		// The role counts for this Application only: the same User can be a
+		// manager of another one.
+		role, err := s.visibility.ApplicationGrantRole(ctx, *params.ScopeApplicationID, actor.ID)
 		if err != nil {
 			return ListEventsResult{}, err
 		}
-		if !containsString(ids, *params.ScopeApplicationID) {
+		if role == "" {
 			return ListEventsResult{}, ErrForbidden
 		}
 		params.VisibleApplicationIDs = []string{*params.ScopeApplicationID}
+		if role != managerRole {
+			params.RestrictedReaderID = &actor.ID
+		}
 	}
 	events, err := s.repo.List(ctx, params)
 	if err != nil {

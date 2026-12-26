@@ -32,6 +32,10 @@ certhub:
   # injected into the operator as CERTHUB_TOKEN without operator Secret RBAC.
   tokenSecretName: certhub-token
   tokenSecretKey: token
+  # Number of certificates that the operator creates in Certhub for one
+  # namespace in 24 hours. 0 means no limit. null uses the default of the
+  # operator: 500, or no limit when it watches only one namespace.
+  maxNewCertificatesPerNamespacePerDay: null
   # Periodic certificate resync; the operator accepts values of at least 30s.
   resyncInterval: 6h
   # Base of the per-Certificate exponential failure backoff.
@@ -53,6 +57,11 @@ certhub:
     key: ca.crt
 
 metrics:
+  # Add one certhub_operator_condition series for each CerthubCertificate and
+  # condition, with the namespace and name as labels. The metrics port has no
+  # authentication, so every client that can reach it can read these names.
+  # The number of Certificates per condition is always exported.
+  perCertificate: false
   service:
     enabled: true
     port: 8080
@@ -109,7 +118,9 @@ resources: {}
 # Additional operator container environment variables (Kubernetes EnvVar
 # list). Entries come after the chart variables. The chart rejects an entry
 # that redefines a variable it sets: CERTHUB_URL, CERTHUB_TOKEN,
-# WATCH_NAMESPACES, CERTHUB_METRICS_BIND_ADDR, CERTHUB_RESYNC_INTERVAL,
+# WATCH_NAMESPACES, CERTHUB_METRICS_BIND_ADDR,
+# CERTHUB_METRICS_PER_CERTIFICATE,
+# CERTHUB_MAX_NEW_CERTIFICATES_PER_NAMESPACE_PER_DAY, CERTHUB_RESYNC_INTERVAL,
 # CERTHUB_RECONCILE_BACKOFF, CERTHUB_HTTP_TIMEOUT,
 # CERTHUB_HTTP_RETRY_MAX_ATTEMPTS, CERTHUB_HTTP_RETRY_INITIAL_BACKOFF,
 # CERTHUB_HTTP_RETRY_MAX_BACKOFF, and SSL_CERT_DIR when certhub.caBundle is

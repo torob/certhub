@@ -38,6 +38,9 @@ func ValidateCertificateSpec(spec CerthubCertificateSpec) (certcriteria.Normaliz
 	if policy != PolicyRetain && policy != PolicyDelete {
 		return certcriteria.Normalized{}, errors.New("secretDeletionPolicy must be Retain or Delete")
 	}
+	if len(spec.Domains) > certcriteria.MaxDomains {
+		return certcriteria.Normalized{}, fmt.Errorf("domains must contain at most %d names", certcriteria.MaxDomains)
+	}
 	return certcriteria.Normalize(certcriteria.Criteria{
 		Domains: spec.Domains,
 		KeyType: spec.KeyType,

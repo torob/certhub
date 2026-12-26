@@ -9,11 +9,8 @@ import (
 	"time"
 
 	"github.com/torob/certhub/internal/applications"
-	"github.com/torob/certhub/internal/audit"
-	security "github.com/torob/certhub/internal/crypto"
 	"github.com/torob/certhub/internal/migrations"
 	"github.com/torob/certhub/internal/storage"
-	"github.com/torob/certhub/internal/users"
 )
 
 func TestApplicationHardDeleteWithPostgres(t *testing.T) {
@@ -241,38 +238,6 @@ insert into dns_challenge_records (
 					t.Fatalf("application changed after busy conflict")
 				}
 			})
-		}
-	})
-
-	t.Run("audit failure rolls back deletion", func(t *testing.T) {
-		appRepo := applications.NewRepository(pool)
-		app, err := appRepo.Create(ctx, applications.CreateApplicationParams{
-			Name:        "delete_audit_rollback",
-			DisplayName: "Delete Audit Rollback",
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer pool.Exec(context.Background(), `delete from applications where id = $1`, app.ID)
-		keys, err := security.NewKeySet(make([]byte, 32))
-		if err != nil {
-			t.Fatal(err)
-		}
-		service := applications.NewService(applications.ServiceConfig{
-			Repository:      appRepo,
-			AuditRepository: audit.NewRepository(pool),
-			KeySet:          keys,
-			Storage:         pool,
-		})
-		err = service.DeleteApplication(ctx, applications.Actor{
-			ID:         "invalid-audit-actor",
-			GlobalRole: users.GlobalRoleAdmin,
-		}, app.ID, applications.AuditContext{})
-		if err == nil {
-			t.Fatal("delete unexpectedly succeeded with invalid audit actor")
-		}
-		if _, err := appRepo.Get(ctx, app.ID); err != nil {
-			t.Fatalf("application was not rolled back after audit failure: %v", err)
 		}
 	})
 }

@@ -42,8 +42,8 @@ export const navPaths: Record<NavID, string> = {
 // Pages that only users with the admin global role see in the navigation.
 export const adminOnlyPages: NavID[] = ["users", "issuers", "dns", "audit"];
 
-export function parseRoute(): RouteState {
-  const url = new URL(window.location.href);
+export function parseRoute(href = window.location.href): RouteState {
+  const url = new URL(href);
   const path = url.pathname.replace(/\/+$/, "") || "/";
   const query = url.searchParams;
   const parts = path.split("/").filter(Boolean);

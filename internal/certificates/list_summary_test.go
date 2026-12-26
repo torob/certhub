@@ -2,6 +2,7 @@ package certificates
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -197,8 +198,28 @@ func (a summaryApps) Get(_ context.Context, id string) (appdomain.Application, e
 	return app, nil
 }
 
+func (a summaryApps) GetByName(_ context.Context, name string) (appdomain.Application, error) {
+	for _, app := range a.byID {
+		if app.Name == name {
+			return app, nil
+		}
+	}
+	return appdomain.Application{}, storage.ErrNoRows
+}
+
 func (a summaryApps) ListAccessibleApplicationIDs(context.Context, string) ([]string, error) {
 	return a.accessible, nil
+}
+
+// ListVisible matches a part of the name, like the application repository.
+func (a summaryApps) ListVisible(_ context.Context, _ string, params appdomain.ListApplicationsParams) ([]appdomain.Application, error) {
+	var out []appdomain.Application
+	for _, id := range a.accessible {
+		if app := a.byID[id]; strings.Contains(app.Name, params.Search) {
+			out = append(out, app)
+		}
+	}
+	return out, nil
 }
 
 func TestCertificateSummaryUsesListVisibility(t *testing.T) {
@@ -246,7 +267,105 @@ func TestCertificateSummaryUsesListVisibility(t *testing.T) {
 	}
 
 	service, _ = newService([]string{granted})
-	if _, err := service.CertificateSummary(context.Background(), user, SummaryParams{Application: "82345678-1234-4234-9234-123456789abc"}); err != ErrNotFound {
-		t.Fatalf("summary of an unknown application ID: err=%v, want ErrNotFound", err)
+	if _, err := service.CertificateSummary(context.Background(), admin, SummaryParams{Application: "82345678-1234-4234-9234-123456789abc"}); err != ErrNotFound {
+		t.Fatalf("admin summary of an unknown application ID: err=%v, want ErrNotFound", err)
+	}
+}
+
+// filterIssuers knows only the issuer vault_internal.
+type filterIssuers struct{ lifecycleIssuers }
+
+func (i filterIssuers) GetByName(_ context.Context, name string) (issuerdomain.Issuer, error) {
+	if name != i.issuer.Name {
+		return issuerdomain.Issuer{}, storage.ErrNoRows
+	}
+	return i.issuer, nil
+}
+
+func newFilterService() (*Service, *lifecycleStore) {
+	const granted, hidden = "22345678-1234-4234-9234-123456789abc", "62345678-1234-4234-9234-123456789abc"
+	store := &lifecycleStore{}
+	apps := summaryApps{
+		byID: map[string]appdomain.Application{
+			granted: {ID: granted, Name: "shop"},
+			hidden:  {ID: hidden, Name: "payments"},
+		},
+		accessible: []string{granted},
+	}
+	issuers := filterIssuers{lifecycleIssuers{issuer: issuerdomain.Issuer{ID: "32345678-1234-4234-9234-123456789abc", Name: "vault_internal"}}}
+	return NewService(ServiceConfig{Repository: store, ApplicationReader: apps, IssuerReader: issuers}), store
+}
+
+func TestFiltersDoNotTellAUserWhichHiddenApplicationsExist(t *testing.T) {
+	service, store := newFilterService()
+	user := Actor{ID: "72345678-1234-4234-9234-123456789abc", GlobalRole: userdomain.GlobalRoleUser}
+	for name, selector := range map[string]string{
+		"hidden name":  "payments",
+		"unknown name": "billing",
+		// The visible application shop contains this text, but has another name.
+		"part of a visible name": "sho",
+		"hidden ID":              "62345678-1234-4234-9234-123456789abc",
+		"unknown ID":             "82345678-1234-4234-9234-123456789abc",
+	} {
+		t.Run(name, func(t *testing.T) {
+			list, err := service.ListCertificates(context.Background(), user, ListParams{Application: selector})
+			if err != nil || len(list.Certificates) != 0 || list.Total != 0 || list.Limit != storage.DefaultListLimit {
+				t.Fatalf("list = %#v, %v, want the empty list", list, err)
+			}
+			summary, err := service.CertificateSummary(context.Background(), user, SummaryParams{Application: selector})
+			if err != nil || summary.Total != 0 || len(summary.ByStatus) != 9 {
+				t.Fatalf("summary = %#v, %v, want zero counts", summary, err)
+			}
+			// Another invalid filter must not make the answers differ either.
+			if _, err := service.ListCertificates(context.Background(), user, ListParams{Application: selector, Domain: "not a domain"}); !errors.Is(err, ErrInvalidRequest) {
+				t.Fatalf("list with an invalid domain: err = %v, want ErrInvalidRequest", err)
+			}
+		})
+	}
+	if len(store.listParams) != 0 || len(store.summaryParams) != 0 {
+		t.Fatalf("a filter without a visible application reached the store: %#v %#v", store.listParams, store.summaryParams)
+	}
+
+	for _, selector := range []string{"shop", "22345678-1234-4234-9234-123456789abc"} {
+		if _, err := service.ListCertificates(context.Background(), user, ListParams{Application: selector}); err != nil {
+			t.Fatal(err)
+		}
+		got := store.listParams[len(store.listParams)-1]
+		if got.ApplicationID == nil || *got.ApplicationID != "22345678-1234-4234-9234-123456789abc" {
+			t.Fatalf("filter for the visible application %s = %#v", selector, got)
+		}
+	}
+	if _, err := service.ListCertificates(context.Background(), user, ListParams{Application: "Not A Name"}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("malformed name: err = %v, want ErrInvalidRequest", err)
+	}
+
+	admin := Actor{ID: user.ID, GlobalRole: userdomain.GlobalRoleAdmin}
+	if _, err := service.ListCertificates(context.Background(), admin, ListParams{Application: "billing"}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("admin with an unknown name: err = %v, want ErrInvalidRequest", err)
+	}
+	if _, err := service.ListCertificates(context.Background(), admin, ListParams{Application: "82345678-1234-4234-9234-123456789abc"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("admin with an unknown ID: err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestIssuerFilterDoesNotTellAUserWhichIssuersExist(t *testing.T) {
+	service, store := newFilterService()
+	user := Actor{ID: "72345678-1234-4234-9234-123456789abc", GlobalRole: userdomain.GlobalRoleUser}
+	for _, issuer := range []string{"vault_internal", "vault_guess"} {
+		if _, err := service.ListCertificates(context.Background(), user, ListParams{Issuer: issuer}); err != nil {
+			t.Fatalf("issuer %s: err = %v, want the normal list", issuer, err)
+		}
+	}
+	known, unknown := store.listParams[0], store.listParams[1]
+	if known.IssuerID == nil || *known.IssuerID != "32345678-1234-4234-9234-123456789abc" {
+		t.Fatalf("filter for the known issuer = %#v", known)
+	}
+	if unknown.IssuerID == nil || *unknown.IssuerID == *known.IssuerID || len(unknown.ApplicationIDs) != 1 {
+		t.Fatalf("filter for the unknown issuer = %#v, want the ID of no issuer", unknown)
+	}
+
+	admin := Actor{ID: user.ID, GlobalRole: userdomain.GlobalRoleAdmin}
+	if _, err := service.ListCertificates(context.Background(), admin, ListParams{Issuer: "vault_guess"}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("admin with an unknown issuer: err = %v, want ErrInvalidRequest", err)
 	}
 }

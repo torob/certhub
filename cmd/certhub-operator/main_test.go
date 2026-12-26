@@ -20,7 +20,7 @@ func TestOperatorHelpSurfaces(t *testing.T) {
 		{
 			name:     "run help",
 			args:     []string{"run", "--help"},
-			contains: []string{"Usage:", "certhub-operator run", "CERTHUB_TOKEN", "WATCH_NAMESPACES"},
+			contains: []string{"Usage:", "certhub-operator run", "CERTHUB_TOKEN", "WATCH_NAMESPACES", "CERTHUB_METRICS_PER_CERTIFICATE"},
 		},
 		{
 			name:     "help run",

@@ -149,7 +149,7 @@ func (l *TLSCertificateLoader) loadInitial() error {
 	if err != nil {
 		if l.allowPending && errors.Is(err, errTLSFileMissing) {
 			if err := validatePartialTLSFiles(l.certFile, l.keyFile); err != nil {
-				return err
+				return l.pendingUntilSync(err)
 			}
 			return nil
 		}
@@ -157,9 +157,24 @@ func (l *TLSCertificateLoader) loadInitial() error {
 	}
 	cert, err := loadTLSCertificatePair(l.certFile, l.keyFile, l.hostname, time.Now())
 	if err != nil {
-		return err
+		return l.pendingUntilSync(err)
 	}
 	l.store(cert, certInfo, keyInfo)
+	return nil
+}
+
+// pendingUntilSync accepts an invalid pair at startup when the self-certificate
+// sync manages it, because the sync can replace the pair only while the server
+// runs. The sync publishes `current` as a symlink. A directory there was made by
+// hand and blocks the sync, so its invalid pair stays an error.
+func (l *TLSCertificateLoader) pendingUntilSync(err error) error {
+	invalid := errors.Is(err, errTLSFileMalformed) || errors.Is(err, errTLSFileMismatched) || errors.Is(err, errTLSCertInvalid)
+	if !l.allowPending || !invalid {
+		return err
+	}
+	if info, statErr := os.Lstat(filepath.Dir(l.certFile)); statErr != nil || info.Mode()&os.ModeSymlink == 0 {
+		return err
+	}
 	return nil
 }
 
@@ -283,6 +298,18 @@ func loadTLSCertificatePair(certFile, keyFile, hostname string, now time.Time) (
 	if err != nil {
 		return tls.Certificate{}, tlsValidationError("tls.key_file", fileAccessReason(err), fileAccessSentinel(err))
 	}
+	return parseTLSCertificatePair(certPEM, keyPEM, hostname, now)
+}
+
+// ValidateTLSCertificatePair applies the checks of the TLS loader to a pair
+// that is not live yet: it parses, the key matches the certificate, and the
+// certificate is valid at now and for hostname.
+func ValidateTLSCertificatePair(certPEM, keyPEM []byte, hostname string, now time.Time) error {
+	_, err := parseTLSCertificatePair(certPEM, keyPEM, hostname, now)
+	return err
+}
+
+func parseTLSCertificatePair(certPEM, keyPEM []byte, hostname string, now time.Time) (tls.Certificate, error) {
 	cert, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		reason := "is malformed"

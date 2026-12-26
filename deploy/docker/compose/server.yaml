@@ -4,6 +4,8 @@ encryption:
   key_env: "CERTHUB_ENCRYPTION_KEY"
 http:
   bind_addr: ":8080"
+  # Plain HTTP is only for a trial on this host. Set true for remote use, see
+  # "TLS for remote use" in README.md.
   require_https: false
   trusted_proxy_cidrs: []
 server:
