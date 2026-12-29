@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
@@ -50,7 +52,7 @@ type scenario struct {
 
 	certCF    string // Cloudflare zone, ecdsa-p256, apex and wildcard
 	certArvan string // ArvanCloud zone, rsa-2048
-	certCLI   string // Cloudflare zone, ecdsa-p384, issued by certhub-cli
+	certCLI   string // Cloudflare zone, default key type, issued by certhub-cli
 	certVault string // Vault issuer, ecdsa-p256
 
 	vaultIssuerID string
@@ -290,7 +292,6 @@ sync:
   poll_interval: 2s
 certificates:
   - domains: [%q]
-    key_type: "ecdsa-p384"
     out_dir: %q
 `, s.h.serverURL, domainsCLI[0], outDir)), 0o600)
 	cmd := exec.Command(s.h.binary("certhub-cli"), "run", "--once", "--config", configPath)
@@ -311,11 +312,20 @@ certificates:
 	}
 	certPEM, _ := os.ReadFile(filepath.Join(current, "cert.pem"))
 	chainPEM, _ := os.ReadFile(filepath.Join(current, "chain.pem"))
-	verifyChain(s.t, string(certPEM), string(chainPEM), s.pebbleRoots, domainsCLI[0])
+	leaf := verifyChain(s.t, string(certPEM), string(chainPEM), s.pebbleRoots, domainsCLI[0])
+	if key, ok := leaf.PublicKey.(*ecdsa.PublicKey); !ok || key.Curve != elliptic.P384() {
+		s.t.Fatalf("the default key type of certhub-cli gave a %T, want ECDSA P-384", leaf.PublicKey)
+	}
 	if strings.Contains(s.cliOutput, s.appToken) {
 		s.t.Fatal("certhub-cli output shows the application token")
 	}
 	s.certCLI = s.certificateIDFor(domainsCLI)
+	// The server and the CLI have the same default, so a request without a key
+	// type gets the certificate of the CLI.
+	same := obj(s.app.must(http.MethodPost, "/v1/sync/certificates", map[string]any{"domains": domainsCLI}, http.StatusOK).JSON, "certificate")
+	if str(same, "id") != s.certCLI || str(same, "key_type") != "ecdsa-p384" {
+		s.t.Fatalf("a request without a key type selected %v, want certificate %s with ecdsa-p384", same, s.certCLI)
+	}
 	s.waitTXTCleanup()
 }
 

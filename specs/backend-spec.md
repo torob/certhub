@@ -103,7 +103,7 @@ Configuration keys:
 | `self_certificate.sync_enabled` | No | boolean | `false` | Enables server-managed local filesystem sync for Certhub's own serving certificate from the reserved `certhub_server` Application. |
 | `self_certificate.output_dir` | Required when self-certificate sync is enabled | filesystem path | None | Local directory where the server writes Certhub's own certificate material atomically. |
 | `self_certificate.issuer` | Required when self-certificate sync is enabled | `machine_name` | None | Issuer name used for Certhub's config-managed serving certificate. |
-| `self_certificate.key_type` | No | enum | `ecdsa-p256` | Key type used for Certhub's config-managed serving certificate. |
+| `self_certificate.key_type` | No | enum | `ecdsa-p384` | Key type used for Certhub's config-managed serving certificate. |
 | `self_certificate.sync_interval_seconds` | No | integer | `300` | Periodic self-certificate sync interval. Must be positive. |
 | `log.level` | No | enum | `info` | One of `debug`, `info`, `warn`, `error`. |
 | `workers.concurrency` | No | integer | `4` | Maximum concurrent issuer worker jobs. Must be positive. |
@@ -159,7 +159,7 @@ self_certificate:
   sync_enabled: false
   output_dir: ""
   issuer: ""
-  key_type: "ecdsa-p256"
+  key_type: "ecdsa-p384"
   sync_interval_seconds: 300
 log:
   level: "info"
@@ -993,9 +993,15 @@ User access for Certificate ID-based APIs is derived as follows:
 
 Default v1 values:
 
-- `key_type`: `ecdsa-p256`.
+- `key_type`: `ecdsa-p384`.
 - `issuer`: omitted requests use the single active issuer with `default=true`.
 - `issuers.renewal_window_seconds`: `2592000` seconds, 30 days before expiry.
+
+Default key type rules:
+
+- An omitted `key_type` is the same as an explicit `ecdsa-p384`. Because `key_type` is part of the Certificate identity, a request without it never selects a Certificate with another key type. A material lookup returns `404 certificate_not_found` when only such a Certificate exists.
+- `certhub-cli` and the Kubernetes operator apply the default themselves and always send `key_type`. The version of the client decides the default of its requests.
+- Before the default became `ecdsa-p384`, it was `ecdsa-p256`. Certhub does not convert or disable Certificates that the earlier default created. They continue to renew until a User disables or deletes them. To keep such a Certificate, a client must set `ecdsa-p256` explicitly.
 
 Allowed v1 `key_type` values:
 
@@ -1637,7 +1643,7 @@ Request body:
 ```json
 {
   "domains": ["api.torob.dev", "*.torob.dev"],
-  "key_type": "ecdsa-p256",
+  "key_type": "ecdsa-p384",
   "issuer": "letsencrypt_production"
 }
 ```
@@ -1688,7 +1694,7 @@ Request body:
 ```json
 {
   "domains": ["api.torob.dev", "*.torob.dev"],
-  "key_type": "ecdsa-p256",
+  "key_type": "ecdsa-p384",
   "issuer": "letsencrypt_production"
 }
 ```
@@ -1737,7 +1743,7 @@ Request body:
 ```json
 {
   "domains": ["api.torob.dev", "*.torob.dev"],
-  "key_type": "ecdsa-p256",
+  "key_type": "ecdsa-p384",
   "issuer": "letsencrypt_production"
 }
 ```

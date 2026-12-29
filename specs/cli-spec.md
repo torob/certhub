@@ -80,7 +80,7 @@ certificates:
   - domains:
       - api.torob.dev
       - "*.torob.dev"
-    key_type: ecdsa-p256
+    key_type: ecdsa-p384
     issuer: letsencrypt_production
     out_dir: /etc/certhub/api
   - domains:
@@ -105,7 +105,8 @@ Rules:
 - `certificates` is the preferred config shape for multi-certificate sync.
 - Each configured certificate entry must have non-empty `domains` and `out_dir`.
 - Configured certificate entries do not have names in v1. `certhub-cli run` syncs every configured certificate entry during each sync cycle.
-- `key_type` and `issuer` are optional per certificate entry.
+- `key_type` and `issuer` are optional per certificate entry. `key_type` defaults to `ecdsa-p384`; the CLI applies this default and always sends `key_type` to the backend.
+- `key_type` is part of the Certificate identity. Before the default became `ecdsa-p384`, it was `ecdsa-p256`. After an upgrade from such a CLI, an entry without `key_type` creates a new Certificate, and the CLI replaces the files in `out_dir` only when its material is ready. To keep the earlier Certificate, set `key_type: ecdsa-p256` before the upgrade.
 - Top-level `sync` contains default sync behavior for every configured certificate.
 - `sync.per_certificate_timeout` defaults to `5m` and bounds each configured certificate entry's full sync workflow within a cycle, including request retries, the waits between them, and the wait for the `out_dir` lock. One entry must not stop the entries after it.
 - `sync.request_timeout` defaults to `30s` and bounds each individual backend HTTP request attempt, including connection setup and response header wait.
@@ -222,7 +223,7 @@ Metadata file:
 ```json
 {
   "domains": ["*.torob.dev", "api.torob.dev"],
-  "key_type": "ecdsa-p256",
+  "key_type": "ecdsa-p384",
   "issuer": "letsencrypt_production",
   "certificate_id": "018f6a8e-4f7d-7c2b-a4b9-7c771a4f1d41",
   "version": 3,

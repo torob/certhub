@@ -217,6 +217,40 @@ func TestReconcileDesiredStateUsesInternalStoresAndEnqueuesInitialIssuance(t *te
 	}
 }
 
+// The key type is part of the identity, so a new key type replaces the
+// certificate also when the hostname and the issuer stay the same.
+func TestReconcileDesiredStateReplacesCertificateWithOtherKeyType(t *testing.T) {
+	certs := &fakeCertificates{
+		certs: []certificates.Certificate{{
+			ID:             "52345678-1234-4234-9234-123456789abc",
+			ApplicationID:  testAppID,
+			IssuerID:       testIssuerID,
+			NormalizedSANs: []string{"certhub.example.com"},
+			KeyType:        certificates.KeyTypeECDSAP256,
+			Status:         certificates.StatusReady,
+		}},
+	}
+	reconciler := Reconciler{
+		Runtime: RuntimeConfig{Enabled: true, Hostname: "certhub.example.com", Issuer: "lets_encrypt", KeyType: "ecdsa-p384"},
+		Apps:    &fakeApplications{},
+		Certs:   certs,
+		Issuers: fakeIssuers{issuer: issuers.Issuer{ID: testIssuerID, Name: "lets_encrypt", Status: issuers.StatusActive}},
+	}
+	desired, err := reconciler.ReconcileDesired(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(certs.deleted) != 1 || certs.deleted[0] != "52345678-1234-4234-9234-123456789abc" {
+		t.Fatalf("deleted = %#v", certs.deleted)
+	}
+	if !certs.created || certs.createdParams.KeyType != certificates.KeyTypeECDSAP384 || desired.Certificate.KeyType != certificates.KeyTypeECDSAP384 {
+		t.Fatalf("created params = %#v", certs.createdParams)
+	}
+	if !certs.versionCreated || !certs.jobCreated {
+		t.Fatalf("initial issuance was not enqueued")
+	}
+}
+
 func TestReconcileDesiredStateEnqueuesRenewalInsideWindow(t *testing.T) {
 	apps := &fakeApplications{}
 	notBefore := time.Now().UTC().Add(-24 * time.Hour)

@@ -3718,8 +3718,9 @@ components:
       nullable: true
     KeyType:
       type: string
+      description: Key type of a certificate. It is part of the certificate identity, so certificate criteria without a key type select the certificate with the default key type.
       enum: [rsa-2048, rsa-3072, rsa-4096, ecdsa-p256, ecdsa-p384]
-      default: ecdsa-p256
+      default: ecdsa-p384
     GlobalRole:
       type: string
       enum: [user, admin]
@@ -5995,7 +5996,7 @@ components:
           normalized_sans:
             - '*.torob.dev'
             - api.torob.dev
-          key_type: ecdsa-p256
+          key_type: ecdsa-p384
           issuer_id: 018f6a8e-4f7d-7c2b-a4b9-7c771a4f1d43
           issuer_name: letsencrypt_production
           status: ready
@@ -6031,7 +6032,7 @@ components:
           normalized_sans:
             - '*.torob.dev'
             - api.torob.dev
-          key_type: ecdsa-p256
+          key_type: ecdsa-p384
           issuer_id: 018f6a8e-4f7d-7c2b-a4b9-7c771a4f1d43
           issuer_name: letsencrypt_production
           status: pending
@@ -6053,7 +6054,7 @@ components:
             normalized_sans:
               - '*.torob.dev'
               - api.torob.dev
-            key_type: ecdsa-p256
+            key_type: ecdsa-p384
             issuer_id: 018f6a8e-4f7d-7c2b-a4b9-7c771a4f1d43
             issuer_name: letsencrypt_production
             status: ready
@@ -6683,7 +6684,7 @@ components:
         domains:
           - api.torob.dev
           - '*.torob.dev'
-        key_type: ecdsa-p256
+        key_type: ecdsa-p384
         issuer: letsencrypt_production
     TLSMaterialResponse:
       value:
@@ -6692,7 +6693,7 @@ components:
         domains:
           - '*.torob.dev'
           - api.torob.dev
-        key_type: ecdsa-p256
+        key_type: ecdsa-p384
         issuer_id: 018f6a8e-4f7d-7c2b-a4b9-7c771a4f1d43
         issuer_name: letsencrypt_production
         version: 3
@@ -6716,7 +6717,7 @@ components:
         domains:
           - api.torob.dev
           - '*.torob.dev'
-        key_type: ecdsa-p256
+        key_type: ecdsa-p384
         issuer: letsencrypt_production
     InvalidRequestError:
       value:

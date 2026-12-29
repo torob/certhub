@@ -337,6 +337,21 @@ Wait for the CRD update to succeed before upgrading the operator Deployment.
 Existing `v0.10.0` Secrets are then adopted in place; their UID and TLS data
 are preserved.
 
+The default `spec.keyType` is `ecdsa-p384`. In releases up to `v0.18.1` it was
+`ecdsa-p256`. The key type is part of the certificate identity, so after an
+upgrade from these releases a `CerthubCertificate` without `keyType` gets a new
+certificate in Certhub:
+
+- The resource is `Issuing` and not `Ready` until the new certificate is ready.
+  The Secret keeps the old certificate until then.
+- New certificates count against the [limits](#limits).
+- The old certificate stays in Certhub and continues to renew. Disable or delete
+  it there when nothing uses it.
+- If the new certificate fails, the Secret keeps the old certificate but gets no
+  more renewals of it. Correct the failure before the old certificate expires.
+
+To keep the old certificate, set `spec.keyType: ecdsa-p256` before the upgrade.
+
 ## Argo CD health and resource tree
 
 The packaged `argocd/argocd-cm-patch.yaml` adds a health assessment for

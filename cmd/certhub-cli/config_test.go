@@ -147,7 +147,7 @@ func TestBuildPlanRejectsMixedShapesAndNormalizes(t *testing.T) {
 	if got := plan[0].Criteria.Domains; len(got) != 2 || got[0] != "*.example.com" || got[1] != "www.example.com" {
 		t.Fatalf("domains = %#v", got)
 	}
-	if plan[0].Criteria.KeyType != "ecdsa-p256" || !plan[0].Wait {
+	if plan[0].Criteria.KeyType != "ecdsa-p384" || !plan[0].Wait {
 		t.Fatalf("plan = %#v", plan[0])
 	}
 

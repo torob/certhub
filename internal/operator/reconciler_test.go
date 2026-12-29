@@ -196,6 +196,30 @@ func TestNoContentMigratesOwnerlessSecretWithoutChangingMaterialOrIdentity(t *te
 	}
 }
 
+func TestOmittedKeyTypeSendsDefaultToCerthub(t *testing.T) {
+	backend := &fakeBackend{
+		materials: []materialResponse{{err: apiError(http.StatusNotFound, certerrors.CodeCertificateNotFound, false, nil)}},
+		ensures:   []ensureResponse{{value: &certhubclient.CertificateResponse{}, meta: certhubclient.ResponseMeta{StatusCode: http.StatusAccepted}}},
+	}
+	cert := testCertificate()
+	cert.Spec.KeyType = ""
+
+	if _, err := testReconciler(newFakeKube(), backend).Reconcile(context.Background(), cert); err != nil {
+		t.Fatal(err)
+	}
+	if len(backend.criteria) != 2 {
+		t.Fatalf("backend calls = %v", backend.calls)
+	}
+	for i, criteria := range backend.criteria {
+		if criteria.KeyType != "ecdsa-p384" {
+			t.Fatalf("%s key type = %q, want ecdsa-p384", backend.calls[i], criteria.KeyType)
+		}
+	}
+	if cert.Spec.KeyType != "" {
+		t.Fatalf("the operator changed the spec: keyType = %q", cert.Spec.KeyType)
+	}
+}
+
 func TestNotFoundEnsuresCertificateOnlyOnce(t *testing.T) {
 	kube := newFakeKube()
 	backend := &fakeBackend{
@@ -2114,12 +2138,14 @@ type fakeBackend struct {
 	materials   []materialResponse
 	ensures     []ensureResponse
 	ifNoneMatch string
+	criteria    []certhubclient.CertificateCriteria
 }
 
-func (f *fakeBackend) GetTLSMaterial(_ context.Context, _ certhubclient.CertificateCriteria, opts certhubclient.RequestOptions) (*material.TLSMaterial, certhubclient.ResponseMeta, error) {
+func (f *fakeBackend) GetTLSMaterial(_ context.Context, criteria certhubclient.CertificateCriteria, opts certhubclient.RequestOptions) (*material.TLSMaterial, certhubclient.ResponseMeta, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, "GetTLSMaterial")
+	f.criteria = append(f.criteria, criteria)
 	f.ifNoneMatch = opts.IfNoneMatch
 	if len(f.materials) == 0 {
 		return nil, certhubclient.ResponseMeta{}, stderrors.New("unexpected material call")
@@ -2129,10 +2155,11 @@ func (f *fakeBackend) GetTLSMaterial(_ context.Context, _ certhubclient.Certific
 	return next.value, next.meta, next.err
 }
 
-func (f *fakeBackend) EnsureCertificate(_ context.Context, _ certhubclient.CertificateCriteria, _ certhubclient.RequestOptions) (*certhubclient.CertificateResponse, certhubclient.ResponseMeta, error) {
+func (f *fakeBackend) EnsureCertificate(_ context.Context, criteria certhubclient.CertificateCriteria, _ certhubclient.RequestOptions) (*certhubclient.CertificateResponse, certhubclient.ResponseMeta, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, "EnsureCertificate")
+	f.criteria = append(f.criteria, criteria)
 	if len(f.ensures) == 0 {
 		return nil, certhubclient.ResponseMeta{}, stderrors.New("unexpected ensure call")
 	}

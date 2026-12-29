@@ -50,7 +50,7 @@ spec:
     - api.torob.dev
     - "*.torob.dev"
   secretName: gateway-tls
-  keyType: ecdsa-p256
+  keyType: ecdsa-p384
   issuer: letsencrypt_production
   secretDeletionPolicy: Retain
 ```
@@ -60,7 +60,7 @@ Spec fields:
 - `domains`: required list of requested certificate SANs.
 - `secretName`: required immutable target Kubernetes Secret name. Moving to a
   different target requires a new `CerthubCertificate` resource.
-- `keyType`: optional, default `ecdsa-p256`.
+- `keyType`: optional, default `ecdsa-p384`. The operator applies this default and always sends the key type to Certhub. The CRD has no default, so the resource does not show it.
 - `issuer`: optional. When omitted, the operator omits issuer from Certhub requests and the backend selects the single active default issuer.
 - `secretDeletionPolicy`: optional enum `Retain` or `Delete`, default `Retain`. Controls what happens to an operator-owned target Secret when the `CerthubCertificate` is deleted.
 
@@ -492,6 +492,13 @@ operator adds owner references in place to existing managed Secrets whose
 Certificate uses `secretDeletionPolicy=Delete`, after each Certificate
 finalizer is persisted, and removes owner references from managed Secrets
 whose Certificate uses `Retain`.
+
+The key type is part of the Certificate identity in Certhub. Before the default
+`keyType` became `ecdsa-p384`, it was `ecdsa-p256`. After an upgrade from such
+an operator, a resource without `keyType` requests a new Certificate. The
+resource is `Issuing` and not `Ready` until that Certificate has material. The
+operator does not change the existing Secret before that. The creation limit
+applies. A resource with `keyType: ecdsa-p256` keeps its Certificate.
 
 The chart packages, but does not install or own, an `argocd-cm` health
 customization. Platform administrators merge it into their existing Argo CD

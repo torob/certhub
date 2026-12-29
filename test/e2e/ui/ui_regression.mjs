@@ -324,6 +324,7 @@ await step("create certificate offers only allowed issuers and every key type fo
   await expect(radio(new RegExp(`^${escapeRegExp(vault.issuerName)}\\b`))).toHaveCount(1);
   await expect(radio(new RegExp(`^${escapeRegExp(acmeIssuerName)}\\b`))).toHaveCount(1);
   await expect(radio(/vault_ui_e2e/)).toHaveCount(0);
+  await expect(radio(/^ECDSA P-384/)).toHaveAttribute("aria-checked", "true");
   // The Vault role decides the key types, so an RSA key stays selected.
   await radio(/^RSA 2048/).click();
   await radio(new RegExp(`^${escapeRegExp(vault.issuerName)}\\b`)).click();

@@ -7,7 +7,10 @@ import (
 	"github.com/torob/certhub/internal/storage"
 )
 
-const DefaultKeyType = "ecdsa-p256"
+// DefaultKeyType is the key type of a request that names none. It is part of the
+// identity of a certificate, so a new value selects other certificates. The CLI
+// and the operator apply it before they send a request.
+const DefaultKeyType = "ecdsa-p384"
 
 // MaxDomains is the highest number of names in one certificate. The server
 // stores no certificate with more names. Normalize does not check it: the CLI

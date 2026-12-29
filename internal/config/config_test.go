@@ -50,7 +50,7 @@ func TestLoadAppliesDefaultsAndEnvSecrets(t *testing.T) {
 	if cfg.Auth.Password.Enabled != true || cfg.Auth.Password.TwoFARequired != true {
 		t.Fatalf("password auth defaults not applied: %+v", cfg.Auth.Password)
 	}
-	if cfg.SelfCertificate.KeyType != "ecdsa-p256" {
+	if cfg.SelfCertificate.KeyType != "ecdsa-p384" {
 		t.Fatalf("self certificate key type default = %q", cfg.SelfCertificate.KeyType)
 	}
 }

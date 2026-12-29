@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/torob/certhub/internal/storage"
+	"github.com/torob/certhub/pkg/certcriteria"
 )
 
 var (
@@ -59,7 +60,7 @@ func validateCreateOrReuse(params *CreateOrReuseCertificateParams) error {
 	}
 	params.NormalizedSANs = sans
 	if params.KeyType == "" {
-		params.KeyType = KeyTypeECDSAP256
+		params.KeyType = KeyType(certcriteria.DefaultKeyType)
 	}
 	if err := validateKeyType(params.KeyType); err != nil {
 		return err

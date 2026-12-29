@@ -7,7 +7,7 @@ func TestNormalizeSortsSANsAndDefaultsKeyType(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.KeyType != DefaultKeyType {
+	if got.KeyType != "ecdsa-p384" {
 		t.Fatalf("key type = %q", got.KeyType)
 	}
 	want := []string{"*.example.com", "www.example.com"}
@@ -17,6 +17,16 @@ func TestNormalizeSortsSANsAndDefaultsKeyType(t *testing.T) {
 	for i := range want {
 		if got.Domains[i] != want[i] {
 			t.Fatalf("domains = %#v want %#v", got.Domains, want)
+		}
+	}
+}
+
+// The default never replaces a key type that the request names.
+func TestNormalizeKeepsExplicitKeyType(t *testing.T) {
+	for _, keyType := range []string{"rsa-2048", "rsa-3072", "rsa-4096", "ecdsa-p256", "ecdsa-p384"} {
+		got, err := Normalize(Criteria{Domains: []string{"api.example.com"}, KeyType: keyType})
+		if err != nil || got.KeyType != keyType {
+			t.Fatalf("%s: key type = %q, %v", keyType, got.KeyType, err)
 		}
 	}
 }

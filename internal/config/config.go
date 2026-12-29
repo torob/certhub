@@ -15,6 +15,7 @@ import (
 	"time"
 
 	security "github.com/torob/certhub/internal/crypto"
+	"github.com/torob/certhub/pkg/certcriteria"
 	"github.com/torob/certhub/pkg/netretry"
 	"go.yaml.in/yaml/v4"
 )
@@ -348,7 +349,7 @@ func normalize(raw rawConfig, path string, env func(string) (string, bool)) (*Co
 		Path: path,
 		HTTP: HTTPConfig{BindAddr: ":8080", RequireHTTPS: true},
 		SelfCertificate: SelfCertificateConfig{
-			KeyType:             "ecdsa-p256",
+			KeyType:             certcriteria.DefaultKeyType,
 			SyncIntervalSeconds: 300,
 		},
 		Log:     LogConfig{Level: "info"},

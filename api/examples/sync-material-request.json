@@ -3,6 +3,6 @@
     "api.torob.dev",
     "*.torob.dev"
   ],
-  "key_type": "ecdsa-p256",
+  "key_type": "ecdsa-p384",
   "issuer": "letsencrypt_production"
 }

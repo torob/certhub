@@ -34,6 +34,9 @@ func TestCreateOrReuseNormalizesIdentityAndUsesPartialConflict(t *testing.T) {
 	if got := db.args[3].([]string); got[0] != "api.example.com" || got[1] != "www.example.com" {
 		t.Fatalf("normalized args = %#v", db.args)
 	}
+	if db.args[4] != string(KeyTypeECDSAP384) {
+		t.Fatalf("default key type arg = %#v", db.args)
+	}
 	for _, required := range []string{
 		"on conflict (application_id, normalized_sans, key_type, issuer_id) where deleted_at is null",
 		"returning id, enabled, normalized_sans",

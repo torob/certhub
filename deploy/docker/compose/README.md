@@ -154,6 +154,18 @@ the database first.
 The earlier steps also made a `.env` that other local users can read. Run
 `chmod 0600 .env`.
 
+The default key type is `ecdsa-p384`. In releases up to `0.18.1` it was
+`ecdsa-p256`. The key type is part of the certificate identity:
+
+- If `self_certificate.sync_enabled` is `true` and `self_certificate.key_type` is
+  not set, the new server replaces its own certificate with a P-384 certificate.
+  It uses the old files until the new ones are ready. To keep the old key type,
+  set `key_type: "ecdsa-p256"` before the upgrade.
+- API clients that send no `key_type` select the P-384 certificate. They get
+  `certificate_not_found` for its material until they request the certificate.
+- The old P-256 certificates of the applications continue to renew. Disable or
+  delete them when nothing uses them.
+
 ## Upgrade PostgreSQL to a new major version
 
 This example uses PostgreSQL 19. Earlier versions of it used PostgreSQL 16 and

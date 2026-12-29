@@ -1358,7 +1358,8 @@ export interface components {
         HumanName: string;
         HumanDescription: string | null;
         /**
-         * @default ecdsa-p256
+         * @description Key type of a certificate. It is part of the certificate identity, so certificate criteria without a key type select the certificate with the default key type.
+         * @default ecdsa-p384
          * @enum {string}
          */
         KeyType: "rsa-2048" | "rsa-3072" | "rsa-4096" | "ecdsa-p256" | "ecdsa-p384";

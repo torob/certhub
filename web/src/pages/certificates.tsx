@@ -21,7 +21,7 @@ import { AuditTable, certificateColumns } from "./common";
 
 type View = "all" | "attention" | "expiring" | "progress" | "failed";
 const progressStatuses = ["pending", "validating_dns", "issuing", "renewing", "rotating_key"];
-const keyTypeOptions = [["ecdsa-p256", "ECDSA P-256"], ["ecdsa-p384", "ECDSA P-384"], ["rsa-2048", "RSA 2048"], ["rsa-3072", "RSA 3072"], ["rsa-4096", "RSA 4096"]];
+const keyTypeOptions = [["ecdsa-p384", "ECDSA P-384"], ["ecdsa-p256", "ECDSA P-256"], ["rsa-2048", "RSA 2048"], ["rsa-3072", "RSA 3072"], ["rsa-4096", "RSA 4096"]];
 
 /* ================= List ================= */
 
@@ -621,7 +621,7 @@ export function CertificateCreatePage(props: PageProps) {
   const applications = rowsOf(appList).filter((app) => canManageApplication(app, props.session) && !isSystemApplication(app));
   const [applicationID, setApplicationID] = useState(lockedID);
   const [domains, setDomains] = useState<string[]>([]);
-  const [keyType, setKeyType] = useState("ecdsa-p256");
+  const [keyType, setKeyType] = useState("ecdsa-p384");
   const [issuer, setIssuer] = useState("");
   const [pending, setPending] = useState(false);
   const allowed = useAllPages<{ issuers: any[] }>(props.session, applicationID ? `/v1/applications/${applicationID}/issuers?limit=100` : "", [applicationID]);
@@ -704,10 +704,10 @@ export function CertificateCreatePage(props: PageProps) {
               hideLabel
               value={keyType}
               onChange={setKeyType}
-              help={vault ? "The Vault role decides which key types it signs. If it refuses this key type, issuance fails and the certificate page shows the Vault error." : "ECDSA P-256 is the recommended key type."}
+              help={vault ? "The Vault role decides which key types it signs. If it refuses this key type, issuance fails and the certificate page shows the Vault error." : "ECDSA P-384 is the recommended key type."}
               options={[
-                { value: "ecdsa-p256", title: "ECDSA P-256", text: "Recommended" },
-                { value: "ecdsa-p384", title: "ECDSA P-384", text: "Larger key" },
+                { value: "ecdsa-p384", title: "ECDSA P-384", text: "Recommended" },
+                { value: "ecdsa-p256", title: "ECDSA P-256", text: "Smaller key" },
                 { value: "rsa-2048", title: "RSA 2048", text: "For old clients" },
                 { value: "rsa-3072", title: "RSA 3072" },
                 { value: "rsa-4096", title: "RSA 4096" }
